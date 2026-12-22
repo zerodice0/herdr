@@ -792,6 +792,17 @@ impl HeadlessServer {
                 }
             };
 
+            if let Some((_, _, _, graphics, delivery, sources)) = &mut surface_parts {
+                let new_view = self.clients.get(&client_id).is_some_and(|client| {
+                    client
+                        .render_state
+                        .last_pane_surface()
+                        .is_none_or(|last| last.projection_revision != shell_projection_revision)
+                });
+                if new_view {
+                    self.send_text_before_large_images(client_id, graphics, delivery, sources);
+                }
+            }
             if surface_parts
                 .as_ref()
                 .is_some_and(|(_, _, _, graphics, _, _)| {

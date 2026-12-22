@@ -11,6 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::kitty_graphics::surface::NATIVE_TRANSFER_BIT as NATIVE_BIT;
+/// Inline pixels above this size noticeably delay text sent in the same message.
+const LARGE_INLINE_IMAGE_BYTES: u64 = 256 * 1024;
 const MAX_FILE: usize = 16 * 1024 * 1024;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -309,6 +311,33 @@ impl HeadlessServer {
             client.defer_full_render();
         }
         true
+    }
+
+    /// Leaves large inline images for the next render, so new text does not wait for their
+    /// pixels to be encoded and transferred. The scene keeps their placements, which clients
+    /// show once the pixels arrive. A second delay is never added while images are pending.
+    pub(super) fn send_text_before_large_images(
+        &mut self,
+        client: u64,
+        scene: &mut SurfaceGraphicsScene,
+        delivery: &mut DeliveryCache,
+        sources: &mut SourceFiles,
+    ) {
+        let size: u64 = scene.assets.iter().map(|asset| asset.key.data_len).sum();
+        if size < LARGE_INLINE_IMAGE_BYTES
+            || self.client_supports_direct_graphics(client)
+            || self.native_graphics.is_pending(client)
+            || self
+                .clients
+                .get(&client)
+                .is_none_or(|client| client.shell_graphics_delivery.has_pending())
+        {
+            return;
+        }
+        for asset in scene.assets.drain(..) {
+            sources.remove(&asset.key);
+            delivery.forget_asset(&asset.key);
+        }
     }
 
     fn materialize_native_sources(

@@ -56,6 +56,15 @@ impl ClientShellState {
         };
     }
 
+    /// Image output for an update that kept the composed layout and overlays.
+    pub(crate) fn retained_graphics_output(&mut self) -> crate::kitty_graphics::GraphicsOutput {
+        let (cols, rows) = self.last_composed_size.unwrap_or_default();
+        let occlusion = std::mem::take(&mut self.last_occlusion);
+        let output = self.compose_graphics(self.layout(cols, rows), &occlusion);
+        self.last_occlusion = occlusion;
+        output
+    }
+
     pub(super) fn compose_graphics(
         &mut self,
         layout: ClientShellLayout,

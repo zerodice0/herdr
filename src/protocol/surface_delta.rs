@@ -110,6 +110,69 @@ fn encoded_size(value: &impl Serialize) -> Result<usize, String> {
     Ok(writer.bytes_written)
 }
 
+fn has_graphics(surface: &PaneSurfaceFrame) -> bool {
+    !surface.graphics.assets.is_empty()
+        || !surface.graphics.placements.is_empty()
+        || !surface.graphics.retained_assets.is_empty()
+}
+
+fn frame_limit(surface: &PaneSurfaceFrame) -> usize {
+    if has_graphics(surface) {
+        super::MAX_GRAPHICS_FRAME_SIZE
+    } else {
+        super::MAX_FRAME_SIZE
+    }
+}
+
+/// A cell always encodes its symbol length, one symbol byte, two colors, modifier, skip,
+/// and link option, so this never exceeds a complete surface's cell bytes.
+const MIN_CELL_BYTES: usize = 7;
+
+/// Encodes an update whose changed rows are already known, so neither grid is copied or
+/// compared. `surface` carries everything except its cells. Returns `None` when a complete
+/// surface could be smaller.
+pub(crate) fn message_from_rows(
+    last: &PaneSurfaceFrame,
+    surface: &PaneSurfaceFrame,
+    rows: &[PaneSurfacePatchRow],
+) -> Result<Option<ServerMessage>, String> {
+    if last.boot_id != surface.boot_id
+        || last.frame.width != surface.frame.width
+        || last.frame.height != surface.frame.height
+        || surface.popup.is_some()
+        || !surface.frame.cells.is_empty()
+        || rows.len() > MAX_SPANS
+        || !decode::metadata_without_cells_fits(surface)
+    {
+        return Ok(None);
+    }
+    let asset_bytes: usize = surface
+        .graphics
+        .assets
+        .iter()
+        .map(|asset| asset.data.len())
+        .sum();
+    let limit = frame_limit(surface)
+        .min(asset_bytes.saturating_add(last.frame.cells.len() * MIN_CELL_BYTES));
+    let delta = SurfaceDelta {
+        base_projection_revision: last.projection_revision,
+        base_surface_revision: last.surface_revision,
+        surface,
+        rows,
+        popup_cells: None::<GridUpdate>,
+    };
+    if base64::encoded_len(encoded_size(&delta)?, false).is_none_or(|size| size > limit) {
+        return Ok(None);
+    }
+    let bytes = bincode::serde::encode_to_vec(&delta, bincode::config::standard())
+        .map_err(|error| error.to_string())?;
+    let message = ServerMessage::EndpointControl {
+        kind: MESSAGE_KIND.into(),
+        data: STANDARD_NO_PAD.encode(bytes),
+    };
+    Ok((encoded_size(&message)? <= limit).then_some(message))
+}
+
 pub(crate) fn message(
     last: &PaneSurfaceFrame,
     full: &mut ServerMessage,
@@ -130,14 +193,7 @@ pub(crate) fn message(
     let ServerMessage::PaneSurface(surface) = full else {
         return Ok(None);
     };
-    let max = if surface.graphics.assets.is_empty()
-        && surface.graphics.placements.is_empty()
-        && surface.graphics.retained_assets.is_empty()
-    {
-        super::MAX_FRAME_SIZE
-    } else {
-        super::MAX_GRAPHICS_FRAME_SIZE
-    };
+    let max = frame_limit(surface);
     let cells = std::mem::take(&mut surface.frame.cells);
     let popup_grid = surface
         .popup

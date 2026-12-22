@@ -551,3 +551,121 @@ fn popup_terminal_keeps_own_graphics_and_hides_only_background_overlap() {
     ));
     assert!(!String::from_utf8_lossy(&frame.graphics.clone().into_inline_bytes()).contains("a=t"));
 }
+
+#[test]
+fn image_surface_update_matches_a_complete_composition() {
+    let new_state = || {
+        let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+        state.set_snapshot(Box::new(snapshot()));
+        state
+    };
+    let (mut updated, mut composed) = (new_state(), new_state());
+    let layout = updated.layout(106, 20);
+    let origin = (layout.pane_surface.x, layout.pane_surface.y);
+    let mut base = surface();
+    add_main_image(&mut base, layout, origin, 1);
+    let mut screen = None;
+    for state in [&mut updated, &mut composed] {
+        state.set_pane_surface(base.clone());
+        screen = state.compose(106, 20);
+    }
+    let mut screen = screen.unwrap().frame;
+
+    // Text next to the image, then a moved image with a new one, then no images.
+    let mut next = base;
+    next.graphics.assets.clear();
+    for step in 0..3 {
+        next.surface_revision += 1;
+        next.frame.cells[1].symbol = format!("{step}").into();
+        next.frame.cursor.as_mut().unwrap().x = step;
+        match step {
+            1 => {
+                next.graphics.placements[0].y = 1;
+                add_main_image(&mut next, layout, (origin.0 + 2, origin.1), 2);
+            }
+            2 => next.graphics = Default::default(),
+            _ => {}
+        }
+        let patch = updated
+            .apply_pane_surface_update(&mut next.clone())
+            .expect("retained update");
+        assert!(patch.rows.len() <= 1, "only changed text is repainted");
+        let graphics = updated.retained_graphics_output();
+        composed.set_pane_surface(next.clone());
+        let expected = composed.compose(106, 20).unwrap();
+        screen = apply_composed_surface_patch(&screen, patch).unwrap();
+        assert_eq!(screen, expected.frame, "step {step}");
+        assert_eq!(
+            graphics.into_inline_bytes(),
+            expected.graphics.into_inline_bytes(),
+            "step {step}"
+        );
+        next.graphics.assets.clear();
+    }
+
+    // An overlay needs the complete composition and must receive the whole scene.
+    next.surface_revision += 1;
+    add_main_image(&mut next, layout, origin, 3);
+    updated.overlay = Some(ClientShellOverlay::Onboarding);
+    let before = next.clone();
+    assert!(updated.apply_pane_surface_update(&mut next).is_none());
+    assert_eq!(next, before);
+}
+
+#[test]
+fn image_surface_update_keeps_covered_images_hidden() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(snapshot()));
+    let layout = state.layout(106, 20);
+    let origin = (layout.pane_surface.x, layout.pane_surface.y);
+    let mut surface = surface();
+    add_main_image(&mut surface, layout, origin, 1);
+    state.set_pane_surface(surface.clone());
+    state.compose(106, 20).unwrap();
+    // The composed frame decides what covers images until the next composition.
+    state
+        .last_occlusion
+        .cover(Rect::new(origin.0, origin.1, 1, 1));
+    surface.graphics.assets.clear();
+    surface.surface_revision += 1;
+    surface.frame.cells[3].symbol = "x".into();
+    assert!(state.apply_pane_surface_update(&mut surface).is_some());
+    let bytes = state.retained_graphics_output().into_inline_bytes();
+    assert!(!is_placed(&bytes, origin));
+}
+
+#[test]
+fn image_update_that_cannot_be_presented_keeps_its_upload() {
+    let mut client = crate::client::state::ClientState::test_new();
+    client.kitty_graphics_enabled = true;
+    let state = client.shell.as_mut().unwrap();
+    state.set_snapshot(Box::new(snapshot()));
+    let layout = state.layout(106, 20);
+    let mut surface = surface();
+    state.set_pane_surface(surface.clone());
+    let frame = state.compose(106, 20).unwrap();
+    surface.surface_revision += 1;
+    let origin = (layout.pane_surface.x, layout.pane_surface.y);
+    add_main_image(&mut surface, layout, origin, 1);
+    let patch = state.apply_pane_surface_update(&mut surface).unwrap();
+
+    // Nothing was presented yet, so the rows have no frame to patch.
+    let mut output = Vec::new();
+    assert!(!client
+        .present_surface_patch_to(&mut output, patch.clone(), true)
+        .unwrap());
+    assert!(output.is_empty());
+    assert!(client.try_present_frame_to(&mut output, frame));
+
+    output.clear();
+    assert!(client
+        .present_surface_patch_to(&mut output, patch, true)
+        .unwrap());
+    let text = String::from_utf8_lossy(&output);
+    let (begin, upload, end) = (
+        text.find("\x1b[?2026h").unwrap(),
+        text.find("a=t").unwrap(),
+        text.find("\x1b[?2026l").unwrap(),
+    );
+    assert!(begin < upload && upload < end);
+}

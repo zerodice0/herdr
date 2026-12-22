@@ -191,6 +191,11 @@ async fn surface_delta_preserves_graphics_baseline_through_queue_recovery() {
     let text_update = decode_surface_message(&mut decoder, text_message);
     assert_eq!(text_update.graphics.placements, image.graphics.placements);
     assert!(text_update.graphics.assets.is_empty());
+    assert!(frame_text(&text_update.frame).contains("updated text"));
+    assert_eq!(
+        &text_update,
+        server.clients[&1].render_state.last_pane_surface().unwrap()
+    );
 
     let baseline_before_queue = server.clients[&1]
         .render_state

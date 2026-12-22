@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct ClientComposedSurfacePatch {
     pub(crate) rows: Vec<crate::protocol::PaneSurfacePatchRow>,
     pub(crate) cursor: Option<crate::protocol::CursorState>,
@@ -105,7 +106,118 @@ fn pane_geometry_matches(
         && left.pixel_height == right.pixel_height
 }
 
+/// Spans covering every changed cell, or `None` when a change lies outside pane content.
+fn changed_pane_rows(
+    current: &crate::protocol::PaneSurfaceFrame,
+    next: &crate::protocol::PaneSurfaceFrame,
+) -> Option<Vec<crate::protocol::PaneSurfacePatchRow>> {
+    let width = usize::from(next.frame.width);
+    if width == 0 || current.frame.cells.len() != next.frame.cells.len() {
+        return None;
+    }
+    let areas = || {
+        next.panes
+            .iter()
+            .chain(&current.panes)
+            .flat_map(|pane| std::iter::once(pane.inner_rect).chain(pane.scrollbar_rect))
+    };
+    let mut rows = Vec::new();
+    for (y, (old, new)) in (0u16..).zip(
+        current
+            .frame
+            .cells
+            .chunks(width)
+            .zip(next.frame.cells.chunks(width)),
+    ) {
+        let mut x = 0;
+        while let Some(offset) = old[x..].iter().zip(&new[x..]).position(|(a, b)| a != b) {
+            let start = x + offset;
+            let end = areas().find_map(|area| {
+                let end = usize::from(area.x) + usize::from(area.width);
+                (y >= area.y
+                    && y - area.y < area.height
+                    && start >= usize::from(area.x)
+                    && start < end)
+                    .then_some(end.min(width))
+            })?;
+            let last = (start..end).rfind(|&x| old[x] != new[x])?;
+            // Repaint the next cell too: a wide glyph may have covered it.
+            let stop = (last + 2).min(end);
+            rows.push(crate::protocol::PaneSurfacePatchRow {
+                x: start as u16,
+                y,
+                cells: new[start..stop].to_vec(),
+            });
+            x = end;
+        }
+    }
+    Some(rows)
+}
+
 impl ClientShellState {
+    /// Applies a surface that only changes cells, the cursor, pane state, or images of the
+    /// presented one, so visible images do not force every update to recompose the screen.
+    /// The caller presents the images from [`Self::retained_graphics_output`]. Returns `None`,
+    /// leaving `surface` intact, when it needs a complete composition.
+    pub(crate) fn apply_pane_surface_update(
+        &mut self,
+        surface: &mut crate::protocol::PaneSurfaceFrame,
+    ) -> Option<ClientComposedSurfacePatch> {
+        let patch = self.surface_update_patch(surface)?;
+        // Acknowledging an agent changes the sidebar.
+        if self.acknowledge_active_surface_agents(surface) {
+            return None;
+        }
+        match self.apply_pane_surface_patch(patch) {
+            ClientPaneSurfacePatchOutcome::Applied(Some(composed)) => {
+                self.graphics
+                    .set_scene(std::mem::take(&mut surface.graphics));
+                Some(composed)
+            }
+            _ => None,
+        }
+    }
+
+    fn surface_update_patch(
+        &self,
+        surface: &crate::protocol::PaneSurfaceFrame,
+    ) -> Option<crate::protocol::PaneSurfacePatch> {
+        let current = self.pane_surface.as_ref()?;
+        if self.pending_pane_surface.is_some()
+            || self.snapshot.as_ref()?.revision != surface.projection_revision
+            || surface.projection_revision != current.projection_revision
+            || surface.popup.is_some()
+            || surface.splits != current.splits
+            || surface.frame.width != current.frame.width
+            || surface.frame.height != current.frame.height
+            || surface.frame.hyperlinks != current.frame.hyperlinks
+            || !surface.frame.graphics.is_empty()
+            || surface.panes.len() != current.panes.len()
+            || !surface
+                .panes
+                .iter()
+                .zip(&current.panes)
+                .all(|(next, current)| pane_geometry_matches(current, next))
+        {
+            return None;
+        }
+        let mut patch = crate::protocol::PaneSurfacePatch {
+            boot_id: surface.boot_id.clone(),
+            projection_revision: surface.projection_revision,
+            base_surface_revision: current.surface_revision,
+            surface_revision: surface.surface_revision,
+            rows: Vec::new(),
+            panes: surface.panes.clone(),
+            cursor: surface.frame.cursor.clone(),
+        };
+        if let Some(reason) = fast_path_blocker(self, &patch) {
+            crate::render_prof::event(reason);
+            return None;
+        }
+        patch.rows = changed_pane_rows(current, surface)?;
+        Some(patch)
+    }
+
     pub(crate) fn apply_pane_surface_patch(
         &mut self,
         patch: crate::protocol::PaneSurfacePatch,

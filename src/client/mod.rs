@@ -1565,6 +1565,21 @@ async fn run_client_loop(
                         if !endpoint_active {
                             continue;
                         }
+                        let mut surface = surface;
+                        let updated = state
+                            .shell
+                            .as_mut()
+                            .and_then(|shell| shell.apply_pane_surface_update(&mut surface));
+                        if updated.is_some() {
+                            present_patch_or_compose(
+                                &mut state,
+                                updated,
+                                true,
+                                &mut prefix_input_source,
+                            );
+                            crate::render_prof::flush_if_due();
+                            continue;
+                        }
                         let composed = if let Some(shell) = &mut state.shell {
                             shell.set_pane_surface(surface);
                             shell.compose(state.reported_size.0, state.reported_size.1)
@@ -1590,31 +1605,19 @@ async fn run_client_loop(
                             "client_surface_patch.apply",
                             apply_started,
                         );
-                        let compose_fallback = match outcome {
-                            Some(shell::ClientPaneSurfacePatchOutcome::Applied(Some(patch))) => {
-                                match state.present_surface_patch(patch) {
-                                    Ok(presented) => !presented,
-                                    Err(error) => {
-                                        warn!(%error, "failed to present retained pane surface patch");
-                                        state.request_repaint();
-                                        false
-                                    }
-                                }
-                            }
-                            Some(shell::ClientPaneSurfacePatchOutcome::Applied(None)) => true,
-                            Some(shell::ClientPaneSurfacePatchOutcome::Rejected) | None => false,
-                        };
-                        apply_client_shell_input_source_changes(
-                            &mut state,
-                            &mut prefix_input_source,
-                        );
-                        if compose_fallback {
-                            let composed = state.shell.as_mut().and_then(|shell| {
-                                shell.compose(state.reported_size.0, state.reported_size.1)
-                            });
-                            if let Some(frame) = composed {
-                                state.present_frame(frame);
-                            }
+                        if let Some(shell::ClientPaneSurfacePatchOutcome::Applied(patch)) = outcome
+                        {
+                            present_patch_or_compose(
+                                &mut state,
+                                patch,
+                                false,
+                                &mut prefix_input_source,
+                            );
+                        } else {
+                            apply_client_shell_input_source_changes(
+                                &mut state,
+                                &mut prefix_input_source,
+                            );
                         }
                         crate::render_prof::duration_since(
                             "client_surface_patch.total",

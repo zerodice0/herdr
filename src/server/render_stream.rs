@@ -241,6 +241,84 @@ impl ClientRenderState {
         })
     }
 
+    /// Prepares retained rows together with an image scene. Clients that support deltas get
+    /// one built from the known rows; others need the complete surface.
+    pub(crate) fn prepare_pane_surface_update(
+        &mut self,
+        mut patch: PaneSurfacePatch,
+        mut graphics: SurfaceGraphicsScene,
+        has_file_upload: bool,
+    ) -> Option<PreparedRender> {
+        if let Self::Semantic {
+            last_surface: Some(last),
+            surface_revision,
+            surface_delta: true,
+            recompute_pending: false,
+            ..
+        } = &*self
+        {
+            if last.boot_id != patch.boot_id
+                || last.projection_revision != patch.projection_revision
+                || last.surface_revision != patch.base_surface_revision
+            {
+                return None;
+            }
+            let mut panes = last.panes.clone();
+            for pane in &mut panes {
+                if let Some(updated) = patch.panes.iter().find(|new| new.pane_id == pane.pane_id) {
+                    pane.clone_from(updated);
+                }
+            }
+            if !has_file_upload
+                && patch.rows.is_empty()
+                && patch.cursor == last.frame.cursor
+                && panes == last.panes
+                && graphics == last.graphics
+            {
+                return None;
+            }
+            patch.surface_revision = surface_revision.saturating_add(1);
+            let mut surface = PaneSurfaceFrame {
+                boot_id: last.boot_id.clone(),
+                projection_revision: last.projection_revision,
+                surface_revision: patch.surface_revision,
+                frame: FrameData {
+                    cells: Vec::new(),
+                    width: last.frame.width,
+                    height: last.frame.height,
+                    cursor: patch.cursor.clone(),
+                    hyperlinks: last.frame.hyperlinks.clone(),
+                    graphics: Vec::new(),
+                },
+                panes,
+                splits: last.splits.clone(),
+                popup: None,
+                graphics,
+            };
+            match crate::protocol::surface_delta::message_from_rows(last, &surface, &patch.rows) {
+                Ok(Some(message)) => {
+                    let queued_graphics_assets = std::mem::take(&mut surface.graphics.assets)
+                        .into_iter()
+                        .map(|asset| asset.key)
+                        .collect();
+                    return Some(PreparedRender::SemanticUpdate {
+                        message,
+                        patch: Box::new(patch),
+                        graphics: surface.graphics,
+                        queued_graphics_assets,
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "failed to encode retained surface delta"),
+            }
+            graphics = surface.graphics;
+        }
+        let mut surface = self.last_pane_surface()?.clone();
+        apply_pane_surface_patch(&mut surface, &patch);
+        surface.graphics = graphics;
+        self.prepare_pane_surface_with_file(surface, has_file_upload)
+    }
+
     pub(crate) fn prepare_pane_surface_patch(
         &self,
         mut patch: PaneSurfacePatch,
@@ -318,6 +396,23 @@ impl ClientRenderState {
                 *surface_revision = patch.surface_revision;
             }
             (
+                Self::Semantic {
+                    last_surface,
+                    surface_revision,
+                    ..
+                },
+                PreparedRender::SemanticUpdate {
+                    patch, graphics, ..
+                },
+            ) => {
+                let surface = last_surface
+                    .as_deref_mut()
+                    .expect("prepared update baseline");
+                apply_pane_surface_patch(surface, &patch);
+                surface.graphics = graphics;
+                *surface_revision = patch.surface_revision;
+            }
+            (
                 Self::TerminalAnsi {
                     blit_encoder,
                     seq,
@@ -340,7 +435,7 @@ impl ClientRenderState {
 
 // Planning validates all rows and pane IDs before any send. The server does not yield
 // between planning and commit, so applying the accepted patch cannot fail partway through.
-pub(super) fn apply_pane_surface_patch(surface: &mut PaneSurfaceFrame, patch: &PaneSurfacePatch) {
+fn apply_pane_surface_patch(surface: &mut PaneSurfaceFrame, patch: &PaneSurfacePatch) {
     debug_assert_eq!(surface.boot_id, patch.boot_id);
     debug_assert_eq!(surface.projection_revision, patch.projection_revision);
     debug_assert_eq!(surface.surface_revision, patch.base_surface_revision);
@@ -384,6 +479,14 @@ pub(crate) enum PreparedRender {
         /// The pane patch a compact `message` encodes; `None` when `message` is that patch.
         encoded: Option<Box<PaneSurfacePatch>>,
     },
+    /// Retained rows plus an image scene, encoded as one delta.
+    SemanticUpdate {
+        message: ServerMessage,
+        patch: Box<PaneSurfacePatch>,
+        /// The scene without pixel payloads.
+        graphics: SurfaceGraphicsScene,
+        queued_graphics_assets: Vec<SurfaceGraphicsAssetKey>,
+    },
     TerminalAnsi {
         message: ServerMessage,
         frame: FrameData,
@@ -396,6 +499,7 @@ impl PreparedRender {
         match self {
             Self::Semantic { message, .. }
             | Self::SemanticPatch { message, .. }
+            | Self::SemanticUpdate { message, .. }
             | Self::TerminalAnsi { message, .. } => message,
         }
     }
@@ -412,6 +516,11 @@ impl PreparedRender {
                 queued_graphics_assets,
                 ..
             } => Some((&committed_surface.graphics, queued_graphics_assets)),
+            Self::SemanticUpdate {
+                graphics,
+                queued_graphics_assets,
+                ..
+            } => Some((graphics, queued_graphics_assets)),
             Self::SemanticPatch { .. } | Self::TerminalAnsi { .. } => None,
         }
     }

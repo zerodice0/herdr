@@ -146,6 +146,34 @@ pub(super) fn clear_endpoint_host_effects(
     let _ = crate::terminal_effects::write_window_title(&mut std::io::stdout(), None);
 }
 
+/// Presents applied rows, or composes the whole screen when they cannot be shown alone.
+pub(super) fn present_patch_or_compose(
+    state: &mut ClientState,
+    patch: Option<shell::ClientComposedSurfacePatch>,
+    with_graphics: bool,
+    prefix_input_source: &mut impl crate::platform::PrefixInputSource,
+) {
+    let presented = match patch.map(|patch| state.present_surface_patch(patch, with_graphics)) {
+        Some(Ok(presented)) => presented,
+        Some(Err(error)) => {
+            warn!(%error, "failed to present retained pane surface patch");
+            state.request_repaint();
+            true
+        }
+        None => false,
+    };
+    apply_client_shell_input_source_changes(state, prefix_input_source);
+    if !presented {
+        let composed = state
+            .shell
+            .as_mut()
+            .and_then(|shell| shell.compose(state.reported_size.0, state.reported_size.1));
+        if let Some(frame) = composed {
+            state.present_frame(frame);
+        }
+    }
+}
+
 pub(super) fn apply_client_shell_input_source_changes(
     state: &mut ClientState,
     prefix_input_source: &mut impl crate::platform::PrefixInputSource,

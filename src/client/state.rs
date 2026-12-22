@@ -322,9 +322,20 @@ impl ClientState {
         let _ = stdout.flush();
     }
 
+    /// `with_graphics` also presents the images of a surface applied as a patch.
     pub(super) fn present_surface_patch(
         &mut self,
         patch: shell::ClientComposedSurfacePatch,
+        with_graphics: bool,
+    ) -> io::Result<bool> {
+        self.present_surface_patch_to(&mut io::stdout(), patch, with_graphics)
+    }
+
+    pub(super) fn present_surface_patch_to(
+        &mut self,
+        writer: &mut impl io::Write,
+        patch: shell::ClientComposedSurfacePatch,
+        with_graphics: bool,
     ) -> io::Result<bool> {
         if self.presentation_frozen
             || self.repaint_pending
@@ -361,10 +372,22 @@ impl ClientState {
         };
         crate::render_prof::duration_since("client_surface_patch.encode", encode_started);
         let write_started = crate::render_prof::timer();
-        if !encoded.bytes.is_empty() {
-            let mut stdout = io::stdout();
-            stdout.write_all(&encoded.bytes)?;
-            stdout.flush()?;
+        // Encoding images records them as shown, so do it only once the rows can be presented.
+        let graphics = with_graphics
+            .then_some(self.shell.as_mut())
+            .flatten()
+            .map(|shell| shell.retained_graphics_output())
+            .filter(|graphics| self.kitty_graphics_enabled && !graphics.is_empty());
+        if let Some(graphics) = graphics {
+            let text = if encoded.bytes.is_empty() {
+                b"\x1b[?2026h\x1b[?2026l"
+            } else {
+                encoded.bytes.as_slice()
+            };
+            self.write_composed_output(writer, text, graphics)?;
+        } else if !encoded.bytes.is_empty() {
+            writer.write_all(&encoded.bytes)?;
+            writer.flush()?;
         }
         crate::render_prof::duration_since("client_surface_patch.write", write_started);
         let committed = self.blit_encoder.commit_patch(&rows, patch.cursor, encoded);

@@ -152,6 +152,54 @@ async fn first_kitty_image_updates_retained_surface_without_full_redraw() {
     assert_eq!(recovered.graphics.assets[0].data, [255, 0, 0, 255]);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn text_does_not_wait_for_the_pixels_of_a_large_new_image() {
+    let (mut server, _control_rx, client_rx, pane_id) =
+        retained_test_server_with_control(b"before");
+    let client = server.clients.get_mut(&1).unwrap();
+    client.mode = ClientConnectionMode::ClientShell;
+    client.render_state =
+        crate::server::render_stream::ClientRenderState::new(RenderEncoding::SemanticFrame);
+    client.direct_graphics = false;
+    client.cell_size = crate::kitty_graphics::HostCellSize {
+        width_px: 10,
+        height_px: 20,
+    };
+    let sources = HashSet::from([pane_id]);
+    let receive = || {
+        let ServerMessage::PaneSurface(surface) =
+            read_server_message(receive_render(&client_rx, Duration::from_millis(500)))
+        else {
+            panic!("expected a pane surface");
+        };
+        surface
+    };
+    server.render_and_stream();
+    receive();
+
+    let pixels = vec![7; 300 * 300 * 4];
+    super::native_graphics::write_chunked_test_image(&mut server, pane_id, 7, 300, &pixels);
+    write_shared_test_pane(&mut server, pane_id, b"\rtyped");
+    assert!(server.render_retained_pane_surface_and_stream(&sources));
+    let text = receive();
+    assert!(frame_text(&text.frame).contains("typed"));
+    assert_eq!(text.graphics.placements.len(), 1);
+    assert!(text.graphics.assets.is_empty());
+    let client = server.clients.get_mut(&1).unwrap();
+    assert_eq!(client.take_deferred_render(), DeferredRender::Full);
+
+    // More typing must not postpone the pixels again.
+    write_shared_test_pane(&mut server, pane_id, b"\rtyped more");
+    server.render_and_stream();
+    let image = receive();
+    assert!(frame_text(&image.frame).contains("typed more"));
+    assert_eq!(image.graphics.assets.len(), 1);
+    assert_eq!(image.graphics.assets[0].data, pixels);
+    assert_eq!(server.clients[&1].deferred_render(), DeferredRender::None);
+    shutdown_test_runtimes(&mut server);
+}
+
 #[tokio::test]
 async fn offscreen_images_keep_text_updates_on_the_retained_path() {
     let (mut server, _control_rx, client_rx, pane_id) = retained_test_server_with_control(

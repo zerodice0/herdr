@@ -721,6 +721,7 @@ impl ClientShellState {
             self.hits.popup = None;
         }
         let graphics = self.compose_graphics(layout, &occlusion);
+        self.last_occlusion = occlusion;
         Some(crate::client::frame_output::ComposedFrame { frame, graphics })
     }
 }

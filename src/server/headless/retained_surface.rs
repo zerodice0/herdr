@@ -204,7 +204,7 @@ struct RetainedRecipientUpdate {
     client_id: u64,
     patch: protocol::PaneSurfacePatch,
     graphics: Option<(
-        protocol::PaneSurfaceFrame,
+        protocol::SurfaceGraphicsScene,
         crate::kitty_graphics::surface::DeliveryCache,
         crate::kitty_graphics::surface::SourceFiles,
     )>,
@@ -466,12 +466,6 @@ impl HeadlessServer {
             if patch.rows.is_empty() && !cursor_changed && !metadata_changed && !graphics_changed {
                 continue;
             }
-            let graphics = graphics.map(|(graphics, delivery, sources)| {
-                let mut next_surface = surface.clone();
-                crate::server::render_stream::apply_pane_surface_patch(&mut next_surface, &patch);
-                next_surface.graphics = graphics;
-                (next_surface, delivery, sources)
-            });
             updates.push(RetainedRecipientUpdate {
                 client_id,
                 patch,
@@ -497,14 +491,20 @@ impl HeadlessServer {
                 patch,
                 mut graphics,
             } = update;
-            if graphics.as_ref().is_some_and(|(surface, _, _)| {
-                self.defer_changed_native_geometry(client_id, &surface.graphics)
-            }) {
+            if let Some((scene, delivery, sources)) = &mut graphics {
+                if !patch.rows.is_empty() {
+                    self.send_text_before_large_images(client_id, scene, delivery, sources);
+                }
+            }
+            if graphics
+                .as_ref()
+                .is_some_and(|(scene, _, _)| self.defer_changed_native_geometry(client_id, scene))
+            {
                 deferred += 1;
                 continue;
             }
-            let native_upload = graphics.as_mut().and_then(|(surface, delivery, sources)| {
-                self.prepare_native_scene(client_id, &mut surface.graphics, delivery, sources)
+            let native_upload = graphics.as_mut().and_then(|(scene, delivery, sources)| {
+                self.prepare_native_scene(client_id, scene, delivery, sources)
             });
             let Some(client) = self.clients.get_mut(&client_id) else {
                 continue;
@@ -514,13 +514,16 @@ impl HeadlessServer {
                 deferred += 1;
                 continue;
             };
-            // The published row patch cannot carry images. Reuse the retained text/layout
+            // The published row patch cannot carry images, and published clients drop theirs
+            // when a patch arrives under an overlay. Reuse the retained text/layout
             // in a graphics-capable surface message rather than invoking the full renderer.
-            let (prepared, graphics_delivery) = if let Some((surface, delivery, _)) = graphics {
+            let (prepared, graphics_delivery) = if let Some((scene, delivery, _)) = graphics {
                 (
-                    client
-                        .render_state
-                        .prepare_pane_surface_with_file(surface, native_upload.is_some()),
+                    client.render_state.prepare_pane_surface_update(
+                        patch,
+                        scene,
+                        native_upload.is_some(),
+                    ),
                     Some(delivery),
                 )
             } else {

@@ -541,7 +541,7 @@ fn drain_native_render_messages(writer: &ClientWriter) -> Vec<ServerMessage> {
     messages
 }
 
-fn write_chunked_test_image(
+pub(super) fn write_chunked_test_image(
     server: &mut HeadlessServer,
     pane: crate::layout::PaneId,
     image_id: u32,
@@ -1138,9 +1138,22 @@ async fn native_file_render_scale_profile() {
                         assert!(!std::path::Path::new(path).exists());
                     }
                 } else {
+                    // Large inline pixels follow the text in the next render.
                     assert!(files.is_empty());
-                    assert_eq!(graphics.assets.len(), 1);
-                    assert_eq!(graphics.assets[0].data, rgba);
+                    assert!(graphics.assets.is_empty());
+                    let client = server.clients.get_mut(&1).unwrap();
+                    assert_eq!(client.take_deferred_render(), DeferredRender::Full);
+                    server.render_and_stream();
+                    let pixels = drain_native_render_messages(&writer)
+                        .into_iter()
+                        .find_map(|message| match message {
+                            ServerMessage::PaneSurface(surface) => {
+                                surface.graphics.assets.into_iter().next()
+                            }
+                            _ => None,
+                        })
+                        .expect("deferred pixels");
+                    assert_eq!(pixels.data, rgba);
                 }
                 assert!(!server.native_graphics.is_pending(1));
                 assert_eq!(server.clients[&1].deferred_render(), DeferredRender::None);

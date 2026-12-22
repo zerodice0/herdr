@@ -868,6 +868,8 @@ pub(crate) struct ClientShellState {
     /// pane surface always remains an exact snapshot pair.
     pub(super) pending_pane_surface: Option<PaneSurfaceFrame>,
     pub(super) graphics: crate::kitty_graphics::surface::ClientState,
+    /// What covered images in the last composed frame.
+    pub(super) last_occlusion: crate::kitty_graphics::surface::Occlusion,
     pub(super) graphics_cell_size: crate::kitty_graphics::HostCellSize,
     pub(super) popup_terminal_id: Option<String>,
     pub(super) sidebar_collapsed: bool,
@@ -1039,6 +1041,7 @@ impl ClientShellState {
             pane_surface: None,
             pending_pane_surface: None,
             graphics: crate::kitty_graphics::surface::ClientState::new(),
+            last_occlusion: Default::default(),
             graphics_cell_size: crate::kitty_graphics::HostCellSize {
                 width_px: 1,
                 height_px: 1,

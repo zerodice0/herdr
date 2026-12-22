@@ -422,6 +422,19 @@ fn checked_grid_size(width: u16, height: u16) -> Result<usize, DecodeError> {
 /// Mirrors all decoder-side metadata limits. The sparse sender must fall back
 /// to the full-frame codec when this returns false.
 pub(super) fn metadata_fits(surface: &PaneSurfaceFrame) -> bool {
+    grid_fits(&surface.frame)
+        && surface
+            .popup
+            .as_deref()
+            .is_none_or(|popup| grid_fits(&popup.frame))
+        && metadata_without_cells_fits(surface)
+}
+
+fn grid_fits(frame: &FrameData) -> bool {
+    checked_grid_size(frame.width, frame.height).is_ok_and(|cells| frame.cells.len() == cells)
+}
+
+pub(super) fn metadata_without_cells_fits(surface: &PaneSurfaceFrame) -> bool {
     frame_metadata_fits(&surface.frame)
         && surface.panes.len() <= MAX_PANES
         && surface.splits.len() <= MAX_SPLITS
@@ -444,7 +457,7 @@ pub(super) fn metadata_fits(surface: &PaneSurfaceFrame) -> bool {
 }
 
 fn frame_metadata_fits(frame: &FrameData) -> bool {
-    checked_grid_size(frame.width, frame.height).is_ok_and(|cells| frame.cells.len() == cells)
+    checked_grid_size(frame.width, frame.height).is_ok()
         && frame.hyperlinks.len() <= MAX_HYPERLINKS
         && frame.graphics.len() <= MAX_GRAPHICS_FRAME_SIZE
 }
