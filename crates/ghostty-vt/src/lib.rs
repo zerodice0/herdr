@@ -1308,8 +1308,7 @@ impl Terminal {
         let mut graphemes = Vec::new();
         for x in 0..cols {
             grid_ref.x = x;
-            let wide = grid_ref_wide(&grid_ref)?;
-            grid_ref_graphemes_into(&grid_ref, &mut graphemes)?;
+            let wide = grid_ref_text_into(&grid_ref, &mut graphemes)?;
             visit(wide, &graphemes);
         }
         Ok(())
@@ -2353,6 +2352,10 @@ fn grid_ref_graphemes(grid_ref: &ffi::GhosttyGridRef) -> Result<Vec<u32>, Error>
     Ok(buffer)
 }
 
+/// Packed cell bits 0..44 hold content, style id, and width; bit 45 is the hyperlink flag.
+/// Protection (44) and OSC 133 semantic marks (46..48) do not change how a cell renders.
+const CELL_PRESENTATION_BITS: u64 = ((1 << 44) - 1) | (1 << 45);
+
 fn grid_ref_graphemes_into(
     grid_ref: &ffi::GhosttyGridRef,
     buffer: &mut Vec<u32>,
@@ -2373,6 +2376,56 @@ fn grid_ref_graphemes_into(
     }
     buffer.truncate(required);
     Ok(())
+}
+
+/// Reads one cell's width and text with a single grid lookup unless it holds a cluster.
+fn grid_ref_text_into(
+    grid_ref: &ffi::GhosttyGridRef,
+    graphemes: &mut Vec<u32>,
+) -> Result<CellWide, Error> {
+    graphemes.clear();
+    let mut raw = ffi::GhosttyCell::default();
+    unsafe {
+        ffi::ghostty_grid_ref_cell(grid_ref, &mut raw).into_result()?;
+    }
+    if raw & CELL_PRESENTATION_BITS == 0 {
+        return Ok(CellWide::Narrow);
+    }
+
+    let mut wide = ffi::GhosttyCellWide_GHOSTTY_CELL_WIDE_NARROW;
+    let mut has_text = false;
+    let mut tag = ffi::GhosttyCellContentTag_GHOSTTY_CELL_CONTENT_CODEPOINT;
+    let mut codepoint = 0u32;
+    let keys = [
+        ffi::GhosttyCellData_GHOSTTY_CELL_DATA_WIDE,
+        ffi::GhosttyCellData_GHOSTTY_CELL_DATA_HAS_TEXT,
+        ffi::GhosttyCellData_GHOSTTY_CELL_DATA_CONTENT_TAG,
+        ffi::GhosttyCellData_GHOSTTY_CELL_DATA_CODEPOINT,
+    ];
+    let mut values = [
+        (&mut wide as *mut ffi::GhosttyCellWide).cast::<c_void>(),
+        (&mut has_text as *mut bool).cast::<c_void>(),
+        (&mut tag as *mut ffi::GhosttyCellContentTag).cast::<c_void>(),
+        (&mut codepoint as *mut u32).cast::<c_void>(),
+    ];
+    let mut written = 0usize;
+    // SAFETY: each value pointer has the type its key documents and outlives the call.
+    unsafe {
+        ffi::ghostty_cell_get_multi(
+            raw,
+            keys.len(),
+            keys.as_ptr(),
+            values.as_mut_ptr(),
+            &mut written,
+        )
+        .into_result()?;
+    }
+    if tag == ffi::GhosttyCellContentTag_GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME {
+        grid_ref_graphemes_into(grid_ref, graphemes)?;
+    } else if has_text {
+        graphemes.push(codepoint);
+    }
+    Ok(CellWide::from_raw(wide))
 }
 
 fn grid_ref_wide(grid_ref: &ffi::GhosttyGridRef) -> Result<CellWide, Error> {
@@ -3480,11 +3533,7 @@ impl<'a> RowCellIter<'a> {
     /// narrow, and no hyperlink. One read replaces the style and text lookups
     /// for the blank cells that fill most wide panes.
     pub fn is_default_blank(&self) -> Result<bool, Error> {
-        // Packed cell bits 0..44 hold content, style id, and width; bit 45 is
-        // the hyperlink flag. Protection (44) and OSC 133 semantic marks
-        // (46..48) do not change how a cell renders.
-        const PRESENTATION_BITS: u64 = ((1 << 44) - 1) | (1 << 45);
-        Ok(self.raw_cell()? & PRESENTATION_BITS == 0)
+        Ok(self.raw_cell()? & CELL_PRESENTATION_BITS == 0)
     }
 
     fn raw_cell(&self) -> Result<ffi::GhosttyCell, Error> {

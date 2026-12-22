@@ -308,6 +308,12 @@ impl HeadlessServer {
     }
 
     pub(super) fn sync_immediate_pty_sources(&self) {
+        self.app
+            .render_dirty
+            .set_immediate_pty_sources(self.panes_visible_to_render_targets());
+    }
+
+    fn panes_visible_to_render_targets(&self) -> HashSet<crate::layout::PaneId> {
         let (has_app_target, direct_terminal_targets) = self.pty_render_targets();
         let mut pane_ids = HashSet::new();
         if has_app_target {
@@ -355,7 +361,7 @@ impl HeadlessServer {
                 }
             }
         }
-        self.app.render_dirty.set_immediate_pty_sources(pane_ids);
+        pane_ids
     }
 
     fn pty_render_targets(&self) -> (bool, HashSet<&str>) {
@@ -381,17 +387,6 @@ impl HeadlessServer {
         (has_app_target, direct_terminal_targets)
     }
 
-    fn pty_source_visible_to_render_targets(
-        &self,
-        pane_id: crate::layout::PaneId,
-        has_app_target: bool,
-        direct_terminal_targets: &HashSet<&str>,
-    ) -> bool {
-        let terminal_id = self.terminal_id_for_pane(pane_id);
-        (has_app_target && (terminal_id.is_none() || self.any_shell_surface_contains_pane(pane_id)))
-            || terminal_id.is_none_or(|source| direct_terminal_targets.contains(source.as_str()))
-    }
-
     pub(super) fn pty_sources_visible_to_any_render_target(
         &self,
         sources: &HashSet<crate::layout::PaneId>,
@@ -400,62 +395,30 @@ impl HeadlessServer {
         if !has_app_target && direct_terminal_targets.is_empty() {
             return false;
         }
+        if !self.panes_visible_to_render_targets().is_disjoint(sources) {
+            return true;
+        }
 
-        sources.iter().copied().any(|pane_id| {
-            self.pty_source_visible_to_render_targets(
-                pane_id,
-                has_app_target,
-                &direct_terminal_targets,
-            )
-        })
-    }
-
-    fn terminal_id_for_pane(
-        &self,
-        pane_id: crate::layout::PaneId,
-    ) -> Option<&crate::terminal::TerminalId> {
-        if let Some(popup) = self
+        // A source that no longer belongs to any tab counts as visible. Walk the
+        // panes once instead of searching every tab for each source.
+        let popup = self
             .app
             .state
             .popup_pane
             .as_ref()
-            .filter(|popup| popup.pane_id == pane_id)
-        {
-            return Some(&popup.terminal_id);
-        }
-        self.app
-            .find_pane(pane_id)
-            .map(|(_, pane)| &pane.attached_terminal_id)
-    }
-
-    fn any_shell_surface_contains_pane(&self, pane_id: crate::layout::PaneId) -> bool {
-        self.clients.iter().any(|(&client_id, client)| {
-            if !client.is_active_shell_client() || client.writer.is_none() {
-                return false;
-            }
-            if self
-                .app
-                .state
-                .popup_pane
-                .as_ref()
-                .is_some_and(|popup| popup.pane_id == pane_id)
-            {
-                return self.popup_owner_tab_id == self.shell_tab_id_for_client(client_id);
-            }
-            let Some(target) = self.shell_target_for_client(client_id) else {
-                return false;
-            };
-            let Some(tab) = self
-                .app
-                .state
-                .workspaces
-                .get(target.workspace_index)
-                .and_then(|workspace| workspace.tabs.get(target.tab_index))
-            else {
-                return false;
-            };
-            tab.panes.contains_key(&pane_id) && (!tab.zoomed || tab.layout.focused() == pane_id)
-        })
+            .map(|popup| popup.pane_id);
+        let known = self
+            .app
+            .state
+            .workspaces
+            .iter()
+            .flat_map(|workspace| &workspace.tabs)
+            .flat_map(|tab| tab.panes.keys().copied())
+            .filter(|pane_id| Some(*pane_id) != popup)
+            .chain(popup)
+            .filter(|pane_id| sources.contains(pane_id))
+            .count();
+        known < sources.len()
     }
 
     pub(super) fn render_and_stream(&mut self) {

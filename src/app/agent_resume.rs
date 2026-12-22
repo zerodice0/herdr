@@ -54,6 +54,11 @@ impl App {
         if self.next_agent_resume_at.is_some_and(|next| now < next) {
             return false;
         }
+        if !self.has_pending_agent_resumes() {
+            self.pending_agent_resume_deadline = None;
+            self.next_agent_resume_at = None;
+            return false;
+        }
         let pending = self.pending_agent_resume_candidates();
         let mut changed = false;
         for PendingAgentResumeCandidate {

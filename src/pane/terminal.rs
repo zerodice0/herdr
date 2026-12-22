@@ -584,8 +584,11 @@ impl PaneTerminal {
     }
 
     /// The flag permits reuse only when a later read cannot refresh Windows fallback text.
-    pub(crate) fn detection_text_for_cache(&self) -> (String, bool) {
-        self.ghostty.detection_text_for_cache()
+    pub(crate) fn detection_text_for_cache(
+        &self,
+        agent: Option<crate::detect::Agent>,
+    ) -> (String, bool) {
+        self.ghostty.detection_text_for_cache(agent)
     }
 
     pub(crate) fn try_compression_activity(&self) -> Result<Option<u64>, crate::ghostty::Error> {
@@ -2273,17 +2276,33 @@ impl GhosttyPaneTerminal {
     }
 
     pub fn detection_text(&self) -> String {
-        self.detection_text_for_cache().0
+        self.core
+            .lock()
+            .ok()
+            .and_then(|mut core| ghostty_detection_text(&mut core).ok())
+            .unwrap_or_default()
     }
 
-    pub(crate) fn detection_text_for_cache(&self) -> (String, bool) {
+    /// Without an agent the text only answers whether the screen changed, so it
+    /// skips the exact row layout that manifests match against.
+    pub(crate) fn detection_text_for_cache(
+        &self,
+        agent: Option<crate::detect::Agent>,
+    ) -> (String, bool) {
         #[cfg(all(test, unix))]
         self.detection_text_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.core
             .lock()
             .ok()
-            .and_then(|mut core| ghostty_detection_text_for_cache(&mut core).ok())
+            .and_then(|mut core| {
+                // Windows reads must keep refreshing deferred ConPTY history.
+                if agent.is_none() && !cfg!(windows) {
+                    ghostty_active_text(&core).map(|text| (text, true)).ok()
+                } else {
+                    ghostty_detection_text_for_cache(&mut core).ok()
+                }
+            })
             .unwrap_or_default()
     }
 
@@ -2965,6 +2984,20 @@ fn ghostty_detection_text(core: &mut GhosttyPaneCore) -> Result<String, crate::g
     ghostty_detection_text_for_cache(core).map(|(text, _)| text)
 }
 
+fn ghostty_active_text(core: &GhosttyPaneCore) -> Result<String, crate::ghostty::Error> {
+    let total_rows = core.terminal.total_rows()?;
+    let rows = usize::from(core.terminal.rows()?);
+    let cols = core.terminal.cols()?;
+    if total_rows == 0 || rows == 0 || cols == 0 {
+        return Ok(String::new());
+    }
+    core.terminal.read_text_screen(
+        (0, total_rows.saturating_sub(rows) as u32),
+        (cols - 1, (total_rows - 1) as u32),
+        false,
+    )
+}
+
 fn ghostty_detection_text_for_cache(
     core: &mut GhosttyPaneCore,
 ) -> Result<(String, bool), crate::ghostty::Error> {
@@ -3224,6 +3257,8 @@ fn ghostty_screen_row(
     y: u32,
 ) -> Result<String, crate::ghostty::Error> {
     let mut line = String::new();
+    // Most of a row is blank, so write spaces only once text follows them.
+    let mut blanks = 0;
     // Keep one page lookup per row and reuse grapheme storage across its cells.
     terminal.for_each_screen_row_cell(y, |wide, graphemes| {
         if wide == crate::ghostty::CellWide::SpacerTail {
@@ -3232,8 +3267,9 @@ fn ghostty_screen_row(
         if graphemes.is_empty()
             || graphemes.first().copied() == Some(crate::ghostty::KITTY_UNICODE_PLACEHOLDER)
         {
-            line.push(' ');
+            blanks += 1;
         } else {
+            line.extend(std::iter::repeat_n(' ', std::mem::take(&mut blanks)));
             for &codepoint in graphemes {
                 if let Some(ch) = char::from_u32(codepoint) {
                     line.push(ch);
@@ -3241,7 +3277,8 @@ fn ghostty_screen_row(
             }
         }
     })?;
-    Ok(line.trim_end().to_string())
+    line.truncate(line.trim_end().len());
+    Ok(line)
 }
 
 fn ghostty_line_from_cells(

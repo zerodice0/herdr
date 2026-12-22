@@ -1235,8 +1235,9 @@ fn spawn_basic_detection_task(
                 DetectionScreenReadDecision::Skip => continue,
             }
 
-            let content_changed = last_detection_text
-                .refresh(agent, &content_seq, || terminal.detection_text_for_cache());
+            let content_changed = last_detection_text.refresh(agent, &content_seq, || {
+                terminal.detection_text_for_cache(agent)
+            });
             let content = &last_detection_text.text;
             last_screen_scan_detection_content_seq = current_detection_content_seq;
             let osc_title = terminal.agent_osc_title();
@@ -3278,7 +3279,7 @@ impl PaneRuntime {
 
                     let content_changed =
                         last_detection_text.refresh(agent, &text_content_seq, || {
-                            terminal.detection_text_for_cache()
+                            terminal.detection_text_for_cache(agent)
                         });
                     let content = &last_detection_text.text;
                     last_screen_scan_detection_content_seq = current_detection_content_seq;
@@ -3976,7 +3977,6 @@ impl PaneRuntime {
         #[cfg(unix)]
         {
             let pid = self.child_pid.load(Ordering::Acquire);
-            let shell_cwd = absolute_process_cwd(pid);
             let foreground_pgid = self
                 .io
                 .foreground_process_group_id()
@@ -3987,8 +3987,10 @@ impl PaneRuntime {
             // process that chdirs elsewhere inside the same foreground group
             // must not override it. Scan other members only when the leader's
             // cwd cannot be read at all.
-            leader_cwd
-                .or_else(|| foreground_member_cwd_different_from_shell(pid, shell_cwd.as_ref()))
+            leader_cwd.or_else(|| {
+                let shell_cwd = absolute_process_cwd(pid);
+                foreground_member_cwd_different_from_shell(pid, shell_cwd.as_ref())
+            })
         }
 
         #[cfg(not(unix))]
@@ -4218,11 +4220,12 @@ mod tests {
             b"old\r\nold\r\nabcdefghijklmnop\r\nprompt",
         );
         let mut cache = DetectionTextCache::default();
+        let fresh = |runtime: &PaneRuntime| runtime.terminal.detection_text_for_cache(None).0;
         let reads = Cell::new(0);
         let refresh = |cache: &mut DetectionTextCache| {
             cache.refresh(None, &runtime.content_seq, || {
                 reads.set(reads.get() + 1);
-                runtime.terminal.detection_text_for_cache()
+                runtime.terminal.detection_text_for_cache(None)
             })
         };
         assert!(
@@ -4237,7 +4240,7 @@ mod tests {
             1,
             "viewport scrolling must not rebuild bottom text"
         );
-        assert_eq!(cache.text, runtime.detection_text());
+        assert_eq!(cache.text, fresh(&runtime));
 
         // Control-only and fragmented output still invalidate the physical read,
         // but do not manufacture a text change for acquisition scheduling.
@@ -4247,26 +4250,26 @@ mod tests {
         runtime.test_process_pty_bytes(b"2J\x1b[Hupdated");
         assert!(refresh(&mut cache));
         assert_eq!(reads.get(), 3);
-        assert_eq!(cache.text, runtime.detection_text());
+        assert_eq!(cache.text, fresh(&runtime));
 
         runtime.resize(4, 8, 0, 0);
         refresh(&mut cache);
         assert_eq!(reads.get(), 4);
-        assert_eq!(cache.text, runtime.detection_text());
+        assert_eq!(cache.text, fresh(&runtime));
         runtime.clear_screen().unwrap();
         refresh(&mut cache);
         assert_eq!(reads.get(), 5);
-        assert_eq!(cache.text, runtime.detection_text());
+        assert_eq!(cache.text, fresh(&runtime));
         runtime.test_process_pty_bytes(b"\x1b[?1049halt");
         assert!(refresh(&mut cache));
         assert_eq!(reads.get(), 6);
-        assert_eq!(cache.text, runtime.detection_text());
+        assert_eq!(cache.text, fresh(&runtime));
         assert!(!refresh(&mut cache));
         assert_eq!(reads.get(), 6);
         runtime.test_process_pty_bytes(b"\x1b[?1049l");
         assert!(refresh(&mut cache));
         assert_eq!(reads.get(), 7);
-        assert_eq!(cache.text, runtime.detection_text());
+        assert_eq!(cache.text, fresh(&runtime));
         assert!(!cache.text.contains("alt"));
         assert!(!refresh(&mut cache));
         assert_eq!(reads.get(), 7);
