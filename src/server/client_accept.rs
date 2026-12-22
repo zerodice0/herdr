@@ -8,6 +8,36 @@ use tracing::{debug, error, warn};
 use crate::ipc::LocalListener;
 use crate::server::client_transport::{self, ServerEvent};
 
+/// Wakes the server loop when a client connection is pending on the nonblocking listener.
+pub(crate) struct ListenerReadiness(Option<tokio::io::unix::AsyncFd<std::os::fd::RawFd>>);
+
+impl ListenerReadiness {
+    /// Must be called inside the runtime, and dropped before `listener` closes.
+    pub(crate) fn new(listener: &LocalListener) -> Self {
+        use std::os::fd::{AsFd as _, AsRawFd as _};
+        let LocalListener::UdSocket(socket) = listener;
+        let registered = tokio::io::unix::AsyncFd::with_interest(
+            socket.as_fd().as_raw_fd(),
+            tokio::io::Interest::READABLE,
+        );
+        if let Err(err) = &registered {
+            warn!(err = %err, "client listener readiness unavailable; polling for connections");
+        }
+        Self(registered.ok())
+    }
+
+    /// Resolves once per arrival. The caller must then accept until the listener would block.
+    pub(crate) async fn ready(&self) {
+        if let Some(listener) = &self.0 {
+            if let Ok(mut guard) = listener.readable().await {
+                guard.clear_ready();
+                return;
+            }
+        }
+        std::future::pending().await
+    }
+}
+
 /// Accepts pending thin-client connections and starts their handshake readers.
 pub(crate) fn accept_pending_client_connections(
     listener: &LocalListener,

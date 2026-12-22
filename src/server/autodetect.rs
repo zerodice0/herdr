@@ -19,8 +19,10 @@ use super::socket_paths::client_socket_path;
 /// after spawning the server process.
 const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Poll interval when waiting for the server socket to appear.
-const SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// First and longest poll intervals when waiting for the server socket to appear.
+/// A server is usually ready within a few milliseconds; a slow start backs off.
+const SOCKET_POLL_INITIAL_INTERVAL: Duration = Duration::from_millis(1);
+const SOCKET_POLL_MAX_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Timeout for checking the stable JSON API before attaching to the binary protocol socket.
 const STATUS_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
@@ -256,11 +258,12 @@ fn build_server_daemon_command(exe: PathBuf) -> Command {
 
 /// Waits for the server's client socket to become ready for connections.
 ///
-/// Polls the socket path at regular intervals until a connection succeeds
+/// Polls the socket path with increasing intervals until a connection succeeds
 /// or the timeout elapses. Returns an error if the server doesn't become
 /// ready within the timeout.
 pub fn wait_for_server_socket(socket_path: &Path, timeout: Duration) -> io::Result<()> {
     let deadline = std::time::Instant::now() + timeout;
+    let mut poll_interval = SOCKET_POLL_INITIAL_INTERVAL;
 
     while std::time::Instant::now() < deadline {
         #[cfg(windows)]
@@ -274,7 +277,8 @@ pub fn wait_for_server_socket(socket_path: &Path, timeout: Duration) -> io::Resu
             info!(path = %socket_path.display(), "server socket ready");
             return Ok(());
         }
-        std::thread::sleep(SOCKET_POLL_INTERVAL);
+        std::thread::sleep(poll_interval);
+        poll_interval = (poll_interval * 2).min(SOCKET_POLL_MAX_INTERVAL);
     }
 
     Err(io::Error::new(

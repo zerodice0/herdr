@@ -48,7 +48,7 @@ use crate::protocol::{
 };
 #[cfg(unix)]
 use crate::server::client_accept::{
-    accept_pending_client_connections, reject_pending_client_connections,
+    accept_pending_client_connections, reject_pending_client_connections, ListenerReadiness,
 };
 use crate::server::client_shell::{
     render_pane_surface as render_client_shell_pane_surface,
@@ -137,6 +137,7 @@ enum LoopEvent {
     Api(Box<api::ApiRequestMessage>),
     ServerEvent(ServerEvent),
     RenderRequested,
+    ClientPending,
 }
 
 /// Presentation work caused by a server event.
@@ -160,10 +161,10 @@ const SHUTDOWN_API_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the idle headless loop wakes to poll the local listener for new
 /// client connections.
 ///
-/// The listener is non-blocking and not integrated into `tokio::select!`, so
-/// a low-frequency wake is required to notice new thin-client attaches while
-/// otherwise idle. Keep this much slower than the old resize-poll cadence to
-/// avoid reintroducing the idle CPU spin.
+/// `ListenerReadiness` normally wakes the loop as soon as a client connects. This
+/// low-frequency wake covers connections left pending by a failed accept, and
+/// platforms or errors without readiness. Keep it much slower than the old
+/// resize-poll cadence to avoid reintroducing the idle CPU spin.
 const CLIENT_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 // Split shell redraws need several early updates; sustained output still coalesces.
@@ -196,6 +197,9 @@ pub struct HeadlessServer {
     // Kept on every platform so dropping HeadlessServer owns API server shutdown.
     #[cfg_attr(windows, allow(dead_code))]
     api_server: Option<api::ServerHandle>,
+    // Declared before the listener so its registration drops first.
+    #[cfg(unix)]
+    client_listener_readiness: Option<ListenerReadiness>,
     #[cfg(unix)]
     client_listener: LocalListener,
     client_socket_path: PathBuf,
@@ -260,6 +264,17 @@ pub struct HeadlessServer {
     server_event_rx: mpsc::Receiver<ServerEvent>,
     /// Sender for server events (cloned for each client thread).
     server_event_tx: mpsc::Sender<ServerEvent>,
+}
+
+/// The accept thread reports Windows clients, so its loop has no listener to watch.
+#[cfg(windows)]
+struct ListenerReadiness;
+
+#[cfg(windows)]
+impl ListenerReadiness {
+    async fn ready(&self) {
+        std::future::pending().await
+    }
 }
 
 #[cfg(windows)]
@@ -353,6 +368,8 @@ impl HeadlessServer {
             #[cfg(unix)]
             api_tx,
             api_server,
+            #[cfg(unix)]
+            client_listener_readiness: None,
             #[cfg(unix)]
             client_listener: listener,
             client_socket_path: client_path,
@@ -624,6 +641,12 @@ impl HeadlessServer {
                 .fold(next_deadline, |deadline, pending| {
                     Some(deadline.map_or(pending, |current| current.min(pending)))
                 });
+            #[cfg(unix)]
+            let client_listener = self
+                .client_listener_readiness
+                .get_or_insert_with(|| ListenerReadiness::new(&self.client_listener));
+            #[cfg(windows)]
+            let client_listener = ListenerReadiness;
             let event = {
                 tokio::select! {
                     maybe_api = self.app.api_rx.recv() => match maybe_api {
@@ -640,6 +663,7 @@ impl HeadlessServer {
                     },
                     _ = sleep_until_or_pending(next_deadline) => LoopEvent::Timer,
                     _ = self.app.render_notify.notified() => LoopEvent::RenderRequested,
+                    _ = client_listener.ready() => LoopEvent::ClientPending,
                 }
             };
 
@@ -666,7 +690,8 @@ impl HeadlessServer {
             }
 
             match event {
-                LoopEvent::Timer => {}
+                // The next pass accepts every pending connection.
+                LoopEvent::Timer | LoopEvent::ClientPending => {}
                 LoopEvent::Internal(ev) => {
                     if self.handle_internal_event_with_forwarding(ev) {
                         needs_render = true;

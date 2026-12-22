@@ -59,6 +59,8 @@ portable-pty = { path = "vendor/portable-pty" }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
+# AsyncFd wakes the server loop for pending client connections.
+tokio = { version = "1", features = ["net"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # logind's delay inhibitor lets the server save before host shutdown kills panes.

@@ -258,6 +258,8 @@ impl HeadlessServer {
         listener.set_nonblocking(ListenerNonblockingMode::Accept)?;
 
         self.api_server = Some(api_server);
+        // The loop registers the new listener; the old registration must not outlive its fd.
+        self.client_listener_readiness = None;
         self.client_listener = listener;
         self.client_socket_path = client_path;
         self.client_socket_identity = client_socket_identity;

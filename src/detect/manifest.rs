@@ -1,6 +1,9 @@
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock, RwLock,
+    },
 };
 
 use regex::Regex;
@@ -123,8 +126,6 @@ pub struct RuleEvidence {
 #[derive(Debug, Clone)]
 struct LoadedManifest {
     manifest: AgentManifest,
-    // Keep Regex search caches warm across manifest loads and pane polling.
-    compiled_rules: Arc<[CompiledRule]>,
     source: ManifestSource,
     warning: Option<String>,
     cached_remote_version: Option<String>,
@@ -133,7 +134,7 @@ struct LoadedManifest {
 
 #[derive(Debug, Clone)]
 struct ManifestCache {
-    manifests: Vec<(Agent, Option<LoadedManifest>)>,
+    manifests: Vec<(Agent, Option<Arc<LoadedManifest>>)>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -148,6 +149,10 @@ pub(crate) struct AgentManifest {
     aliases: Vec<String>,
     #[serde(default)]
     rules: Vec<ManifestRule>,
+    /// Compiled by [`parse_manifest`] in `rules` order. Shared so Regex search caches stay
+    /// warm across manifest loads and pane polling.
+    #[serde(skip)]
+    compiled_rules: Arc<[CompiledRule]>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -300,7 +305,7 @@ pub(crate) fn reload_manifests_for_agents(agents: &[Agent]) {
     let replacements = Agent::SCREEN_MANIFEST_AGENTS
         .into_iter()
         .filter(|agent| agents.contains(agent))
-        .map(|agent| (agent, load_manifest_uncached(agent)))
+        .map(|agent| (agent, load_manifest_uncached(agent).map(Arc::new)))
         .collect::<Vec<_>>();
     let mut cache = match lock.write() {
         Ok(guard) => guard,
@@ -322,12 +327,39 @@ fn manifest_cache() -> &'static RwLock<ManifestCache> {
 }
 
 fn build_manifest_cache() -> ManifestCache {
-    ManifestCache {
-        manifests: Agent::SCREEN_MANIFEST_AGENTS
-            .into_iter()
-            .map(|agent| (agent, load_manifest_uncached(agent)))
-            .collect(),
-    }
+    // Compiling every agent's regexes dominates server startup, so spread it over the
+    // available cores. The calling thread takes part, which also covers failed spawns.
+    let agents = Agent::SCREEN_MANIFEST_AGENTS;
+    let next = AtomicUsize::new(0);
+    let loaded = Mutex::new(Vec::with_capacity(agents.len()));
+    let work = || {
+        while let Some(&agent) = agents.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let manifest = load_manifest_uncached(agent).map(Arc::new);
+            loaded
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((agent, manifest));
+        }
+    };
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    std::thread::scope(|scope| {
+        for _ in 1..workers.min(4).min(agents.len()) {
+            if std::thread::Builder::new()
+                .name("herdr-manifest-load".into())
+                .spawn_scoped(scope, work)
+                .is_err()
+            {
+                break;
+            }
+        }
+        work();
+    });
+    let mut manifests = loaded
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Workers finish in any order; summaries keep the declared one.
+    manifests.sort_by_key(|(agent, _)| agents.iter().position(|declared| declared == agent));
+    ManifestCache { manifests }
 }
 
 fn manifest_summaries_from_cache(cache: &ManifestCache) -> Vec<AgentManifestSummary> {
@@ -336,20 +368,20 @@ fn manifest_summaries_from_cache(cache: &ManifestCache) -> Vec<AgentManifestSumm
         .iter()
         .filter_map(|(agent, loaded)| {
             loaded
-                .clone()
+                .as_deref()
                 .map(|loaded| manifest_summary_from_loaded(*agent, loaded))
         })
         .collect()
 }
 
-fn manifest_summary_from_loaded(agent: Agent, loaded: LoadedManifest) -> AgentManifestSummary {
+fn manifest_summary_from_loaded(agent: Agent, loaded: &LoadedManifest) -> AgentManifestSummary {
     AgentManifestSummary {
         agent,
         active_version: loaded.manifest.version.as_ref().map(ToString::to_string),
-        active_source: loaded.source,
-        cached_remote_version: loaded.cached_remote_version,
+        active_source: loaded.source.clone(),
+        cached_remote_version: loaded.cached_remote_version.clone(),
         local_override_shadowing_remote: loaded.local_override_shadowing_remote,
-        warning: loaded.warning,
+        warning: loaded.warning.clone(),
     }
 }
 
@@ -367,9 +399,58 @@ pub fn detect(agent: Agent, screen_content: &str) -> AgentDetection {
 
 pub fn detect_with_osc(agent: Agent, input: DetectionInput<'_>) -> AgentDetection {
     let Some(loaded) = load_manifest(agent) else {
-        return fallback_explain(Some(agent), None, false).into_detection();
+        return known_agent_idle_fallback();
     };
-    evaluate_loaded_manifest(agent, input, loaded, false).into_detection()
+    detect_with_manifest(&loaded.manifest, input)
+}
+
+/// The state [`evaluate_loaded_manifest`] reports, without collecting its evidence. This
+/// runs for every agent pane on every content change, so it stops at rules that cannot win.
+fn detect_with_manifest(manifest: &AgentManifest, input: DetectionInput<'_>) -> AgentDetection {
+    let mut matched: Option<&ManifestRule> = None;
+    // Neighboring rules mostly share a region.
+    let mut current: Option<(&str, &str, String)> = None;
+    for (rule, compiled_rule) in manifest.rules.iter().zip(manifest.compiled_rules.iter()) {
+        if matched.is_some_and(|matched| matched.priority >= rule.priority) {
+            continue;
+        }
+        let (text, lower_text) = match &current {
+            Some((spec, text, lower_text)) if *spec == rule.region => (*text, lower_text),
+            _ => {
+                let text = region(input, &rule.region);
+                let (_, text, lower_text) =
+                    current.insert((&rule.region, text, text.to_lowercase()));
+                (*text, &*lower_text)
+            }
+        };
+        if compiled_gate_matches(&compiled_rule.gate, text, lower_text) {
+            matched = Some(rule);
+        }
+    }
+    let Some(rule) = matched else {
+        return known_agent_idle_fallback();
+    };
+    let state = rule
+        .state
+        .map(AgentState::from)
+        .unwrap_or(AgentState::Unknown);
+    AgentDetection {
+        state,
+        skip_state_update: rule.skip_state_update,
+        visible_idle: rule.visible_idle && state == AgentState::Idle,
+        visible_blocker: rule.visible_blocker && state == AgentState::Blocked,
+        visible_working: rule.visible_working && state == AgentState::Working,
+    }
+}
+
+fn known_agent_idle_fallback() -> AgentDetection {
+    AgentDetection {
+        state: AgentState::Idle,
+        skip_state_update: false,
+        visible_idle: false,
+        visible_blocker: false,
+        visible_working: false,
+    }
 }
 
 pub fn explain(agent: Agent, screen_content: &str) -> DetectionExplain {
@@ -385,9 +466,9 @@ pub fn explain(agent: Agent, screen_content: &str) -> DetectionExplain {
 
 pub fn explain_with_input(agent: Agent, input: DetectionInput<'_>) -> DetectionExplain {
     let Some(loaded) = load_manifest(agent) else {
-        return fallback_explain(Some(agent), None, true);
+        return fallback_explain(Some(agent), None);
     };
-    evaluate_loaded_manifest(agent, input, loaded, true)
+    evaluate_loaded_manifest(agent, input, Arc::unwrap_or_clone(loaded))
 }
 
 pub fn explain_for_label(agent_label: &str, screen_content: &str) -> DetectionExplain {
@@ -416,23 +497,10 @@ pub fn explain_for_label(agent_label: &str, screen_content: &str) -> DetectionEx
     explain(agent, screen_content)
 }
 
-impl DetectionExplain {
-    fn into_detection(self) -> AgentDetection {
-        AgentDetection {
-            state: self.state,
-            skip_state_update: self.skip_state_update,
-            visible_idle: self.visible_idle,
-            visible_blocker: self.visible_blocker,
-            visible_working: self.visible_working,
-        }
-    }
-}
-
 fn evaluate_loaded_manifest(
     agent: Agent,
     input: DetectionInput<'_>,
     loaded: LoadedManifest,
-    include_update_status: bool,
 ) -> DetectionExplain {
     let mut matched: Option<(&ManifestRule, String)> = None;
     let mut evaluated_rules = Vec::new();
@@ -441,7 +509,7 @@ fn evaluate_loaded_manifest(
         .manifest
         .rules
         .iter()
-        .zip(loaded.compiled_rules.iter())
+        .zip(loaded.manifest.compiled_rules.iter())
     {
         let region_text = region(input, &rule.region);
         let matched_rule = compiled_rule_matches(compiled_rule, region_text);
@@ -468,11 +536,7 @@ fn evaluate_loaded_manifest(
     }
 
     let Some((rule, region_name)) = matched else {
-        return fallback_explain(
-            Some(agent),
-            Some((loaded, evaluated_rules)),
-            include_update_status,
-        );
+        return fallback_explain(Some(agent), Some((loaded, evaluated_rules)));
     };
 
     let state = rule
@@ -483,9 +547,7 @@ fn evaluate_loaded_manifest(
         .skip_state_update
         .then(|| format!("matched_rule:{}", rule.id));
 
-    let remote_update_status = include_update_status
-        .then(|| remote_update_status(agent))
-        .flatten();
+    let remote_update_status = remote_update_status(agent);
 
     DetectionExplain {
         agent: Some(agent_label(agent).to_string()),
@@ -519,7 +581,6 @@ fn evaluate_loaded_manifest(
 fn fallback_explain(
     agent: Option<Agent>,
     context: Option<(LoadedManifest, Vec<EvaluatedRule>)>,
-    include_update_status: bool,
 ) -> DetectionExplain {
     let (
         source,
@@ -541,9 +602,7 @@ fn fallback_explain(
         })
         .unwrap_or((None, Vec::new(), None, None, None, false));
     let known_agent = agent.is_some();
-    let remote_update_status = include_update_status
-        .then(|| agent.and_then(remote_update_status))
-        .flatten();
+    let remote_update_status = agent.and_then(remote_update_status);
 
     DetectionExplain {
         agent: agent.map(|agent| agent_label(agent).to_string()),
@@ -573,7 +632,7 @@ fn fallback_explain(
     }
 }
 
-fn load_manifest(agent: Agent) -> Option<LoadedManifest> {
+fn load_manifest(agent: Agent) -> Option<Arc<LoadedManifest>> {
     let lock = manifest_cache();
     let guard = match lock.read() {
         Ok(guard) => guard,
@@ -599,7 +658,7 @@ fn load_manifest_uncached(agent: Agent) -> Option<LoadedManifest> {
             loaded.cached_remote_version = cached_remote_version.clone();
         }
         return Some(remote.unwrap_or_else(|| {
-            bundled_loaded_manifest(agent, bundled, None, cached_remote_version, false)
+            bundled_loaded_manifest(bundled, None, cached_remote_version, false)
         }));
     };
     let local_override_shadowing_remote = path.exists() && cached_remote_version.is_some();
@@ -611,7 +670,6 @@ fn load_manifest_uncached(agent: Agent) -> Option<LoadedManifest> {
     if !path.exists() {
         return Some(remote.unwrap_or_else(|| {
             bundled_loaded_manifest(
-                agent,
                 bundled,
                 None,
                 cached_remote_version,
@@ -621,37 +679,16 @@ fn load_manifest_uncached(agent: Agent) -> Option<LoadedManifest> {
     }
 
     match read_override_manifest(&path) {
-        Ok(manifest) if manifest_matches_agent(&manifest, agent) => {
-            match loaded_manifest(
-                manifest,
-                ManifestSource::Override(path.clone()),
-                None,
-                cached_remote_version.clone(),
-                local_override_shadowing_remote,
-            ) {
-                Ok(loaded) => Some(loaded),
-                Err(err) => {
-                    let mut loaded = remote.unwrap_or_else(|| {
-                        bundled_loaded_manifest(
-                            agent,
-                            bundled,
-                            None,
-                            cached_remote_version,
-                            local_override_shadowing_remote,
-                        )
-                    });
-                    loaded.warning = Some(format!(
-                        "ignored override {} because it could not be compiled: {err}",
-                        path.display()
-                    ));
-                    Some(loaded)
-                }
-            }
-        }
+        Ok(manifest) if manifest_matches_agent(&manifest, agent) => Some(LoadedManifest {
+            manifest,
+            source: ManifestSource::Override(path),
+            warning: None,
+            cached_remote_version,
+            local_override_shadowing_remote,
+        }),
         Ok(manifest) => {
             let mut loaded = remote.unwrap_or_else(|| {
                 bundled_loaded_manifest(
-                    agent,
                     bundled,
                     None,
                     cached_remote_version,
@@ -669,7 +706,6 @@ fn load_manifest_uncached(agent: Agent) -> Option<LoadedManifest> {
         Err(err) => {
             let mut loaded = remote.unwrap_or_else(|| {
                 bundled_loaded_manifest(
-                    agent,
                     bundled,
                     None,
                     cached_remote_version,
@@ -685,44 +721,19 @@ fn load_manifest_uncached(agent: Agent) -> Option<LoadedManifest> {
     }
 }
 
-fn loaded_manifest(
-    manifest: AgentManifest,
-    source: ManifestSource,
-    warning: Option<String>,
-    cached_remote_version: Option<String>,
-    local_override_shadowing_remote: bool,
-) -> Result<LoadedManifest, String> {
-    let compiled_rules = compile_manifest(&manifest)?.into();
-    Ok(LoadedManifest {
-        manifest,
-        compiled_rules,
-        source,
-        warning,
-        cached_remote_version,
-        local_override_shadowing_remote,
-    })
-}
-
 fn bundled_loaded_manifest(
-    agent: Agent,
     manifest: AgentManifest,
     warning: Option<String>,
     cached_remote_version: Option<String>,
     local_override_shadowing_remote: bool,
 ) -> LoadedManifest {
-    loaded_manifest(
+    LoadedManifest {
         manifest,
-        ManifestSource::Bundled,
+        source: ManifestSource::Bundled,
         warning,
         cached_remote_version,
         local_override_shadowing_remote,
-    )
-    .unwrap_or_else(|err| {
-        panic!(
-            "bundled {} manifest could not be compiled: {err}",
-            agent_label(agent)
-        )
-    })
+    }
 }
 
 fn bundled_manifest(agent: Agent) -> Option<AgentManifest> {
@@ -762,7 +773,6 @@ fn read_remote_manifest(agent: Agent, bundled: &AgentManifest) -> Option<LoadedM
             {
                 if remote_version < bundled_version {
                     return Some(bundled_loaded_manifest(
-                        agent,
                         bundled.clone(),
                         Some(format!(
                             "ignored remote manifest {} because cached version {remote_version} is older than bundled {bundled_version}",
@@ -773,31 +783,15 @@ fn read_remote_manifest(agent: Agent, bundled: &AgentManifest) -> Option<LoadedM
                     ));
                 }
             }
-            match loaded_manifest(
+            Some(LoadedManifest {
                 manifest,
-                ManifestSource::Remote {
-                    path: path.clone(),
-                    version,
-                },
-                None,
-                None,
-                false,
-            ) {
-                Ok(loaded) => Some(loaded),
-                Err(err) => Some(bundled_loaded_manifest(
-                    agent,
-                    bundled.clone(),
-                    Some(format!(
-                        "ignored remote manifest {} because it could not be compiled: {err}",
-                        path.display()
-                    )),
-                    None,
-                    false,
-                )),
-            }
+                source: ManifestSource::Remote { path, version },
+                warning: None,
+                cached_remote_version: None,
+                local_override_shadowing_remote: false,
+            })
         }
         Err(err) => Some(bundled_loaded_manifest(
-            agent,
             bundled.clone(),
             Some(format!(
                 "ignored remote manifest {} because it could not be loaded: {err}",
@@ -879,8 +873,9 @@ pub(crate) struct ParsedRemoteManifest {
 }
 
 pub(crate) fn parse_manifest(content: &str) -> Result<AgentManifest, String> {
-    let manifest = toml::from_str::<AgentManifest>(content).map_err(|err| err.to_string())?;
+    let mut manifest = toml::from_str::<AgentManifest>(content).map_err(|err| err.to_string())?;
     validate_manifest(&manifest)?;
+    manifest.compiled_rules = compile_manifest(&manifest)?.into();
     Ok(manifest)
 }
 
@@ -991,8 +986,6 @@ fn validate_gate(
     if !gate_has_positive_matcher(gate) {
         return Err(format!("{context} must contain a positive matcher"));
     }
-    validate_regex_patterns(&gate.regex, context, "regex")?;
-    validate_regex_patterns(&gate.line_regex, context, "line_regex")?;
     for nested in &gate.all {
         validate_gate(nested, "all gate", depth + 1, complexity)?;
     }
@@ -1024,8 +1017,6 @@ fn validate_not_gate(
     if !gate_has_any_matcher(gate) {
         return Err("not gate must contain a matcher".to_string());
     }
-    validate_regex_patterns(&gate.regex, "not gate", "regex")?;
-    validate_regex_patterns(&gate.line_regex, "not gate", "line_regex")?;
     for nested in &gate.all {
         validate_gate(nested, "not all gate", depth + 1, complexity)?;
     }
@@ -1066,15 +1057,6 @@ fn validate_matcher_limits(
                 "{context} matcher exceeds max length {MAX_MATCHER_CHARS}"
             ));
         }
-    }
-    Ok(())
-}
-
-fn validate_regex_patterns(patterns: &[String], context: &str, field: &str) -> Result<(), String> {
-    for pattern in patterns {
-        Regex::new(pattern).map_err(|err| {
-            format!("{context} contains invalid {field} pattern {pattern:?}: {err}")
-        })?;
     }
     Ok(())
 }
@@ -1187,14 +1169,18 @@ fn compile_gate(gate: &ManifestGate) -> Result<CompiledGate, String> {
         regex: gate
             .regex
             .iter()
-            .map(|pattern| Regex::new(pattern).map_err(|err| err.to_string()))
+            .map(|pattern| compile_pattern(pattern, "regex"))
             .collect::<Result<_, _>>()?,
         line_regex: gate
             .line_regex
             .iter()
-            .map(|pattern| Regex::new(pattern).map_err(|err| err.to_string()))
+            .map(|pattern| compile_pattern(pattern, "line_regex"))
             .collect::<Result<_, _>>()?,
     })
+}
+
+fn compile_pattern(pattern: &str, field: &str) -> Result<Regex, String> {
+    Regex::new(pattern).map_err(|err| format!("invalid {field} pattern {pattern:?}: {err}"))
 }
 
 fn compiled_rule_matches(rule: &CompiledRule, text: &str) -> bool {

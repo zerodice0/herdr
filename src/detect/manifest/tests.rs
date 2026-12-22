@@ -425,10 +425,10 @@ fn compiled_rules_are_shared_until_manifest_reload() {
         ));
         let first = load_manifest(Agent::Codex).unwrap();
         let second = load_manifest(Agent::Codex).unwrap();
-        assert!(!first.compiled_rules.is_empty());
+        assert!(!first.manifest.compiled_rules.is_empty());
         assert_eq!(
-            first.compiled_rules.as_ptr(),
-            second.compiled_rules.as_ptr(),
+            first.manifest.compiled_rules.as_ptr(),
+            second.manifest.compiled_rules.as_ptr(),
             "cached loads must retain the same compiled rules and regex search caches"
         );
 
@@ -438,27 +438,27 @@ fn compiled_rules_are_shared_until_manifest_reload() {
         ));
         let unchanged = load_manifest(Agent::Codex).unwrap();
         assert_eq!(
-            first.compiled_rules.as_ptr(),
-            unchanged.compiled_rules.as_ptr()
+            first.manifest.compiled_rules.as_ptr(),
+            unchanged.manifest.compiled_rules.as_ptr()
         );
 
         reload_manifests_for_agents(&[Agent::Codex]);
         let reloaded = load_manifest(Agent::Codex).unwrap();
         let shared_reload = load_manifest(Agent::Codex).unwrap();
         assert_ne!(
-            first.compiled_rules.as_ptr(),
-            reloaded.compiled_rules.as_ptr()
+            first.manifest.compiled_rules.as_ptr(),
+            reloaded.manifest.compiled_rules.as_ptr()
         );
         assert_eq!(
-            reloaded.compiled_rules.as_ptr(),
-            shared_reload.compiled_rules.as_ptr()
+            reloaded.manifest.compiled_rules.as_ptr(),
+            shared_reload.manifest.compiled_rules.as_ptr()
         );
         assert!(compiled_rule_matches(
-            &first.compiled_rules[0],
+            &first.manifest.compiled_rules[0],
             "cached-ready"
         ));
         assert!(!compiled_rule_matches(
-            &first.compiled_rules[0],
+            &first.manifest.compiled_rules[0],
             "new-ready"
         ));
         assert_eq!(
@@ -472,8 +472,8 @@ fn compiled_rules_are_shared_until_manifest_reload() {
                 scope.spawn(move || {
                     let loaded = load_manifest(Agent::Codex).unwrap();
                     assert_eq!(
-                        loaded.compiled_rules.as_ptr(),
-                        reloaded.compiled_rules.as_ptr()
+                        loaded.manifest.compiled_rules.as_ptr(),
+                        reloaded.manifest.compiled_rules.as_ptr()
                     );
                     for _ in 0..8 {
                         assert_eq!(detect(Agent::Codex, "new-ready").state, AgentState::Working);
@@ -906,4 +906,91 @@ region = " top_non_empty_lines(1) "
 contains = ["active"]
 "#;
     assert!(parse_manifest(manifest).is_err());
+}
+
+#[test]
+fn detection_matches_the_explained_rule() {
+    with_manifest_dirs("detect-matches-explain", || {
+        write_remote_codex(
+            r#"
+id = "codex"
+version = "9999.01.01.1"
+min_engine_version = 1
+
+[[rules]]
+id = "low"
+state = "working"
+priority = 1
+visible_working = true
+contains = ["ALPHA"]
+
+[[rules]]
+id = "first-tie"
+state = "blocked"
+priority = 5
+visible_blocker = true
+region = "bottom_lines(1)"
+regex = ["^beta"]
+
+[[rules]]
+id = "second-tie"
+state = "idle"
+priority = 5
+visible_idle = true
+contains = ["beta"]
+
+[[rules]]
+id = "skip"
+state = "unknown"
+priority = 9
+skip_state_update = true
+region = "osc_title"
+contains = ["busy"]
+"#,
+        );
+        let mut states = Vec::new();
+        for (screen, osc_title) in [
+            ("nothing", ""),
+            ("alpha", ""),
+            ("alpha\nbeta", ""),
+            ("beta\nalpha", ""),
+            ("alpha\nbeta", "Busy"),
+        ] {
+            let input = DetectionInput {
+                screen,
+                osc_title,
+                osc_progress: "",
+            };
+            let explained = explain_with_input(Agent::Codex, input);
+            let detected = detect_with_osc(Agent::Codex, input);
+            assert_eq!(
+                (
+                    detected.state,
+                    detected.skip_state_update,
+                    detected.visible_idle,
+                    detected.visible_blocker,
+                    detected.visible_working,
+                ),
+                (
+                    explained.state,
+                    explained.skip_state_update,
+                    explained.visible_idle,
+                    explained.visible_blocker,
+                    explained.visible_working,
+                ),
+                "{screen:?} {osc_title:?}"
+            );
+            states.push(detected.state);
+        }
+        assert_eq!(
+            states,
+            [
+                AgentState::Idle,
+                AgentState::Working,
+                AgentState::Blocked,
+                AgentState::Idle,
+                AgentState::Unknown,
+            ]
+        );
+    });
 }
