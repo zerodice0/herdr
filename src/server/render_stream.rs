@@ -278,6 +278,9 @@ impl ClientRenderState {
                 return None;
             }
             patch.surface_revision = surface_revision.saturating_add(1);
+            // Rows are collected pane by pane; the delta codec requires screen order and
+            // clients drop the connection otherwise.
+            patch.rows.sort_unstable_by_key(|row| (row.y, row.x));
             let mut surface = PaneSurfaceFrame {
                 boot_id: last.boot_id.clone(),
                 projection_revision: last.projection_revision,
@@ -747,7 +750,7 @@ pub(crate) fn render_terminal_virtual(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::ClientShellPopupSurface;
+    use crate::protocol::{ClientShellPopupSurface, PaneSurfacePatchRow};
 
     fn popup_surface(content: &str) -> PaneSurfaceFrame {
         let pane = ratatui::buffer::Buffer::with_lines(["pane"]);
@@ -964,6 +967,49 @@ mod tests {
             state.commit_sent_frame(retry);
             assert!(state.prepare_pane_surface(surface).is_none());
         }
+    }
+
+    #[test]
+    fn retained_image_update_orders_rows_collected_from_several_panes() {
+        let mut state = ClientRenderState::new(RenderEncoding::SemanticFrame);
+        state.enable_surface_delta(true);
+        let mut surface = popup_surface("base");
+        surface.popup = None;
+        let buffer = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 80, 24));
+        surface.frame = FrameData::from_ratatui_buffer(&buffer, None);
+        let initial = state.prepare_pane_surface(surface.clone()).unwrap();
+        state.commit_sent_frame(initial);
+        let base = state.last_pane_surface().unwrap().clone();
+
+        let mut cell = base.frame.cells[0].clone();
+        cell.symbol = "x".into();
+        // The right pane first, then the left pane on the same and on an earlier row.
+        let rows = [(40, 1), (40, 2), (0, 0), (0, 2)].map(|(x, y)| PaneSurfacePatchRow {
+            x,
+            y,
+            cells: vec![cell.clone(); 2],
+        });
+        let patch = PaneSurfacePatch {
+            boot_id: base.boot_id.clone(),
+            projection_revision: base.projection_revision,
+            base_surface_revision: base.surface_revision,
+            surface_revision: 0,
+            rows: rows.to_vec(),
+            panes: Vec::new(),
+            cursor: base.frame.cursor.clone(),
+        };
+        let update = state
+            .prepare_pane_surface_update(patch, base.graphics.clone(), false)
+            .unwrap();
+        let ServerMessage::EndpointControl { data, .. } = update.message() else {
+            panic!("expected a delta");
+        };
+        let decoded = crate::protocol::surface_delta::decode(data).unwrap();
+        let mut cells = base.frame.cells.clone();
+        crate::protocol::surface_delta::apply_rows(&mut cells, 80, &decoded.rows);
+        state.commit_sent_frame(update);
+        assert_eq!(cells, state.last_pane_surface().unwrap().frame.cells);
+        assert_eq!(cells.iter().filter(|cell| cell.symbol == "x").count(), 8);
     }
 
     #[test]
