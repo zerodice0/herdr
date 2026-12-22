@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use super::output_scan::OutputInterest;
 use super::terminal::TerminalCursorState;
 
 pub(crate) const CURSOR_POSITION_SETTLE: Duration = Duration::from_millis(20);
@@ -24,10 +25,27 @@ enum DecscusrParseState {
 }
 
 impl DecscusrTracker {
+    pub(super) fn observe_if(&mut self, interest: OutputInterest, bytes: &[u8]) {
+        if interest.cursor_shape {
+            self.observe(bytes);
+            return;
+        }
+        // Finish the sequence the previous chunk ended inside.
+        let mut position = 0;
+        while !matches!(self.state, DecscusrParseState::Ground) {
+            let Some(&byte) = bytes.get(position) else {
+                return;
+            };
+            self.observe_byte(byte);
+            position += 1;
+        }
+        self.observe(interest.relevant_after(position, bytes));
+    }
+
     pub(crate) fn observe(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
             if matches!(self.state, DecscusrParseState::Ground) {
-                let Some(escape) = bytes.iter().position(|&byte| byte == 0x1b) else {
+                let Some(escape) = memchr::memchr(0x1b, bytes) else {
                     return;
                 };
                 bytes = &bytes[escape..];
@@ -66,7 +84,12 @@ impl DecscusrTracker {
                     self.state = DecscusrParseState::Escape;
                 } else if byte.is_ascii_digit() && *collecting_first_param {
                     let digit = u16::from(byte - b'0');
-                    *first_param = Some(first_param.unwrap_or(0).saturating_mul(10) + digit);
+                    *first_param = Some(
+                        first_param
+                            .unwrap_or(0)
+                            .saturating_mul(10)
+                            .saturating_add(digit),
+                    );
                 } else if byte == b';' || byte == b':' {
                     *collecting_first_param = false;
                 } else if byte == b' ' {

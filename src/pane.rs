@@ -30,6 +30,7 @@ mod cursor;
 mod input;
 mod kitty_keyboard;
 mod osc;
+mod output_scan;
 mod output_watch;
 mod state;
 mod terminal;

@@ -5,6 +5,7 @@ use tracing::info;
 use crate::detect::{parse_agent_label, AgentState, ProgramStatus};
 use crate::layout::PaneId;
 
+use super::output_scan::OutputInterest;
 use super::terminal::GhosttyPaneCore;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +63,12 @@ fn is_ignored_string_intro(byte: u8) -> bool {
 }
 
 impl DefaultColorOscTracker {
-    pub(super) fn observe(&mut self, bytes: &[u8]) -> bool {
+    pub(super) fn observe_if(&mut self, interest: OutputInterest, bytes: &[u8]) -> bool {
+        let concerned = interest.strings || self.state != DefaultColorOscTrackerState::Ground;
+        self.observe(interest.relevant(concerned, bytes))
+    }
+
+    fn observe(&mut self, bytes: &[u8]) -> bool {
         let mut saw_default_color_set = false;
         let mut cursor = 0;
         while cursor < bytes.len() {
@@ -70,7 +76,7 @@ impl DefaultColorOscTracker {
                 self.state,
                 DefaultColorOscTrackerState::Ground | DefaultColorOscTrackerState::IgnoreString
             ) {
-                let Some(offset) = bytes[cursor..].iter().position(|&byte| byte == 0x1b) else {
+                let Some(offset) = memchr::memchr(0x1b, &bytes[cursor..]) else {
                     break;
                 };
                 cursor += offset;
@@ -168,6 +174,12 @@ pub(super) struct DefaultColorEventTracker {
 }
 
 impl DefaultColorEventTracker {
+    pub(super) fn observe_if(&mut self, interest: OutputInterest, bytes: &[u8]) {
+        // No event can end in the tail, so its shifted offsets are never reported.
+        let concerned = interest.strings || self.state != DefaultColorOscTrackerState::Ground;
+        self.observe(interest.relevant(concerned, bytes));
+    }
+
     pub(super) fn observe(&mut self, bytes: &[u8]) {
         let mut cursor = 0;
         while cursor < bytes.len() {
@@ -175,7 +187,7 @@ impl DefaultColorEventTracker {
                 self.state,
                 DefaultColorOscTrackerState::Ground | DefaultColorOscTrackerState::IgnoreString
             ) {
-                let Some(offset) = bytes[cursor..].iter().position(|&byte| byte == 0x1b) else {
+                let Some(offset) = memchr::memchr(0x1b, &bytes[cursor..]) else {
                     break;
                 };
                 cursor += offset;
@@ -378,7 +390,7 @@ impl OscStreamCollector {
                 self.state,
                 OscStreamState::Ground | OscStreamState::IgnoringString
             ) {
-                let Some(offset) = bytes[cursor..].iter().position(|&byte| byte == 0x1b) else {
+                let Some(offset) = memchr::memchr(0x1b, &bytes[cursor..]) else {
                     break;
                 };
                 cursor += offset;
@@ -513,6 +525,11 @@ pub(super) struct ProgramStatusQuery {
 }
 
 impl AgentOscStateTracker {
+    pub(super) fn observe_if(&mut self, interest: OutputInterest, bytes: &[u8]) -> bool {
+        let concerned = interest.strings || self.collector.state != OscStreamState::Ground;
+        self.observe(interest.relevant(concerned, bytes))
+    }
+
     pub(super) fn observe(&mut self, bytes: &[u8]) -> bool {
         let (collector, latest_title, terminal_title, latest_progress) = (
             &mut self.collector,

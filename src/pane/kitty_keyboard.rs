@@ -1,3 +1,5 @@
+use super::output_scan::OutputInterest;
+
 /// Handoff-only record of the keyboard modes a pane's app requested, so an
 /// update handoff can replay the full Kitty keyboard stack into the new server.
 /// It is never consulted for live input: libghostty owns keyboard state and
@@ -11,6 +13,31 @@ pub(crate) struct KittyKeyboardTracker {
 }
 
 impl KittyKeyboardTracker {
+    pub(super) fn observe_if(&mut self, interest: OutputInterest, bytes: &[u8]) {
+        if interest.keyboard {
+            self.observe(bytes);
+            return;
+        }
+        // Finish the sequence the previous chunk ended inside.
+        let mut position = 0;
+        while !self.pending.is_empty() {
+            let rest = &bytes[position..];
+            if rest.is_empty() {
+                return;
+            }
+            let end = if self.pending.len() == 1 {
+                1
+            } else {
+                rest.iter()
+                    .position(|byte| (0x40..=0x7e).contains(byte))
+                    .map_or(rest.len(), |end| end + 1)
+            };
+            self.observe(&rest[..end]);
+            position += end;
+        }
+        self.observe(interest.relevant_after(position, bytes));
+    }
+
     pub(crate) fn observe(&mut self, bytes: &[u8]) {
         let combined;
         let bytes = if self.pending.is_empty() {

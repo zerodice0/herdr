@@ -24,6 +24,7 @@ mod windows_recent_fallback;
 #[cfg(test)]
 use super::cursor::CURSOR_POSITION_SETTLE;
 use super::cursor::{CursorPositionSettleState, DecscusrTracker};
+use super::output_scan::OutputInterest;
 use super::{
     input::{
         configure_key_encoder, ghostty_key_event_from_terminal_key,
@@ -1456,7 +1457,8 @@ impl GhosttyPaneTerminal {
         // Those effects must not be delivered as live pane output.
         let _ = core.terminal.take_bell_count();
         let _ = core.terminal.take_clipboard_writes();
-        let default_color_observation = core.default_color_tracker.observe(bytes);
+        let interest = OutputInterest::scan(bytes);
+        let default_color_observation = core.default_color_tracker.observe_if(interest, bytes);
         if shell_pid > 0 && default_color_observation {
             if let Some(owner_pgid) = current_transient_default_color_owner(shell_pid) {
                 core.transient_default_color_owner_pgid = Some(owner_pgid);
@@ -1476,14 +1478,14 @@ impl GhosttyPaneTerminal {
                 "agent OSC evidence observed"
             );
         }
-        let terminal_title_changed = core.agent_osc_state.observe(bytes);
+        let terminal_title_changed = core.agent_osc_state.observe_if(interest, bytes);
 
-        core.kitty_keyboard.observe(bytes);
+        core.kitty_keyboard.observe_if(interest, bytes);
         let mut terminal_responses = Vec::new();
-        core.default_color_event_tracker.observe(bytes);
-        core.c1_xtgettcap_tracker.observe(bytes);
+        core.default_color_event_tracker.observe_if(interest, bytes);
+        core.c1_xtgettcap_tracker.observe_if(interest, bytes);
         let c1_xtgettcap_responses = core.c1_xtgettcap_tracker.drain_pending();
-        core.decscusr_tracker.observe(bytes);
+        core.decscusr_tracker.observe_if(interest, bytes);
         let in_progress_default_color_event = core.default_color_event_tracker.in_progress_event();
         let ordered_events = core
             .default_color_event_tracker

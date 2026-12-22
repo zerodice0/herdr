@@ -3,6 +3,8 @@
 // normalization across the stream could corrupt UTF-8 or binary string payloads.
 use bytes::Bytes;
 
+use super::output_scan::OutputInterest;
+
 #[derive(Debug, Default)]
 pub(super) struct C1XtgettcapQueryTracker {
     state: C1XtgettcapTrackerState,
@@ -37,6 +39,15 @@ enum C1XtgettcapTrackerState {
 }
 
 impl C1XtgettcapQueryTracker {
+    pub(super) fn observe_if(&mut self, interest: OutputInterest, bytes: &[u8]) {
+        let concerned = interest.strings
+            || interest.raw_c1
+            || self.native_dcs_pending
+            || self.state != C1XtgettcapTrackerState::Ground;
+        // No response can end in the tail, so its shifted offsets are never reported.
+        self.observe(interest.relevant(concerned, bytes));
+    }
+
     pub(super) fn observe(&mut self, bytes: &[u8]) {
         let mut index = 0;
         while index < bytes.len() {
