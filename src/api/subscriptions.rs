@@ -266,23 +266,28 @@ impl ActiveSubscription {
         }
     }
 
+    /// `sample_due` limits app round trips to the polling cadence; retained events
+    /// are checked on every call.
     pub(super) fn poll_for_wait(
         &mut self,
         api_tx: &ApiRequestSender,
         event_hub: &EventHub,
+        sample_due: bool,
     ) -> Result<Option<serde_json::Value>, ErrorResponse> {
         match self {
             Self::AgentStatusChanged(subscription) => Ok(subscription
-                .poll_result(api_tx, event_hub)?
+                .poll_result(api_tx, event_hub, sample_due)?
                 .and_then(|event| serde_json::to_value(event).ok())),
             _ => Ok(self.poll(api_tx, event_hub)),
         }
     }
 
+    /// See [`Self::poll_for_wait`] for `sample_due`.
     pub(super) fn poll_batch(
         &mut self,
         api_tx: &ApiRequestSender,
         event_hub: &EventHub,
+        sample_due: bool,
     ) -> Result<Vec<serde_json::Value>, ErrorBody> {
         match self {
             Self::Event(subscription) => {
@@ -305,7 +310,7 @@ impl ActiveSubscription {
                         matching.push(serde_json::to_value(event).map_err(event_encoding_error)?);
                     }
                 }
-                if matching.is_empty() {
+                if matching.is_empty() && sample_due {
                     if let Some(event) =
                         subscription.poll_snapshot(api_tx, event_hub).ok().flatten()
                     {
@@ -316,9 +321,10 @@ impl ActiveSubscription {
             }
             // These subscriptions sample current state, not retained event history.
             // Keep their existing cadence even when a lifecycle batch was nonempty.
-            Self::OutputMatched(_) | Self::ScrollChanged(_) => {
+            Self::OutputMatched(_) | Self::ScrollChanged(_) if sample_due => {
                 Ok(self.poll(api_tx, event_hub).into_iter().collect())
             }
+            Self::OutputMatched(_) | Self::ScrollChanged(_) => Ok(Vec::new()),
         }
     }
 }
@@ -400,13 +406,14 @@ impl ActiveAgentStatusChangedSubscription {
         api_tx: &ApiRequestSender,
         event_hub: &EventHub,
     ) -> Option<SubscriptionEventEnvelope> {
-        self.poll_result(api_tx, event_hub).ok().flatten()
+        self.poll_result(api_tx, event_hub, true).ok().flatten()
     }
 
     fn poll_result(
         &mut self,
         api_tx: &ApiRequestSender,
         event_hub: &EventHub,
+        sample_due: bool,
     ) -> Result<Option<SubscriptionEventEnvelope>, ErrorResponse> {
         for (sequence, event) in event_hub.events_after(self.last_sequence) {
             self.last_sequence = sequence;
@@ -415,6 +422,9 @@ impl ActiveAgentStatusChangedSubscription {
             }
         }
 
+        if !sample_due {
+            return Ok(None);
+        }
         self.poll_snapshot(api_tx, event_hub)
     }
 
@@ -787,12 +797,12 @@ mod tests {
         .unwrap();
         event_hub.push(presentation_event(None));
         event_hub.push(workspace_focused_event("live"));
-        let events = subscription.poll_batch(&api_tx, &event_hub).unwrap();
+        let events = subscription.poll_batch(&api_tx, &event_hub, true).unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0]["data"]["workspace_id"], "setup");
         assert_eq!(events[1]["data"]["workspace_id"], "live");
         assert!(subscription
-            .poll_batch(&api_tx, &event_hub)
+            .poll_batch(&api_tx, &event_hub, true)
             .unwrap()
             .is_empty());
         let ActiveSubscription::Event(subscription) = subscription else {
@@ -838,7 +848,7 @@ mod tests {
                 event_hub.push(event);
             }
             let (api_tx, _api_rx) = tokio::sync::mpsc::unbounded_channel();
-            let events = subscription.poll_batch(&api_tx, &event_hub).unwrap();
+            let events = subscription.poll_batch(&api_tx, &event_hub, true).unwrap();
             let titles = events
                 .iter()
                 .map(|event| event["data"]["title"].as_str().unwrap())

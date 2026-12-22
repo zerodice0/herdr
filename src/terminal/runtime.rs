@@ -613,6 +613,10 @@ impl TerminalRuntime {
         self.0.current_size()
     }
 
+    pub(crate) fn arm_output_wait(&self, slot: &crate::pane::OutputWaitSlot) {
+        self.0.arm_output_wait(slot);
+    }
+
     pub(crate) fn content_seq(&self) -> u64 {
         self.0.content_seq()
     }

@@ -30,6 +30,7 @@ mod cursor;
 mod input;
 mod kitty_keyboard;
 mod osc;
+mod output_watch;
 mod state;
 mod terminal;
 mod xtgettcap;
@@ -42,6 +43,8 @@ use self::agent_detection::{
     ScreenDetectionPublishInput, AGENT_PENDING_IDLE_RECHECK, AGENT_STARTUP_GRACE_WINDOW,
 };
 use self::background_agent::{AgentJobStatus, AgentJobTracker};
+pub(crate) use self::output_watch::OutputWaitSlot;
+use self::output_watch::OutputWatch;
 #[cfg(test)]
 pub(crate) use self::terminal::test_encode_key_for_app;
 #[cfg(unix)]
@@ -1568,6 +1571,7 @@ pub struct PaneRuntime {
     child_wait_completed: Option<Arc<AtomicBool>>,
     kitty_keyboard_flags: Arc<AtomicU16>,
     content_seq: Arc<AtomicU64>,
+    output_watch: Arc<OutputWatch>,
     content_write_lock: Arc<Mutex<()>>,
     detection_content_seq: Arc<AtomicU64>,
     detection_authority: Arc<AtomicU8>,
@@ -2627,6 +2631,7 @@ impl PaneRuntime {
         let cwd_process_exited = Arc::new(AtomicBool::new(false));
         let kitty_keyboard_flags = Arc::new(AtomicU16::new(keyboard_protocol_flags));
         let content_seq = Arc::new(AtomicU64::new(0));
+        let output_watch = Arc::new(OutputWatch::default());
         let content_write_lock = Arc::new(Mutex::new(()));
         let detection_content_seq = Arc::new(AtomicU64::new(0));
 
@@ -2636,6 +2641,7 @@ impl PaneRuntime {
             let render_notify = render_notify.clone();
             let render_dirty = render_dirty.clone();
             let content_seq = content_seq.clone();
+            let output_watch = output_watch.clone();
             let content_write_lock = content_write_lock.clone();
             let detection_content_seq = detection_content_seq.clone();
             let child_pid = child_pid.clone();
@@ -2655,6 +2661,7 @@ impl PaneRuntime {
                     terminal.process_pty_bytes(pane_id, shell_pid, bytes, &response_writer);
                 content_seq.fetch_add(1, Ordering::Release);
                 drop(_content_write_guard);
+                output_watch.notify();
                 compression_wake.wake();
                 terminal.queue_program_status_reports(result.program_status_reports);
                 publish_terminal_bells(pane_id, result.terminal_bells, &read_events);
@@ -2742,6 +2749,7 @@ impl PaneRuntime {
             child_wait_completed: None,
             kitty_keyboard_flags,
             content_seq,
+            output_watch,
             content_write_lock,
             detection_content_seq,
             detection_authority,
@@ -2803,6 +2811,7 @@ impl PaneRuntime {
         let reported_cwd = Arc::new(Mutex::new(None));
         let child_wait_completed = Arc::new(AtomicBool::new(false));
         let content_seq = Arc::new(AtomicU64::new(0));
+        let output_watch = Arc::new(OutputWatch::default());
         let detection_content_seq = Arc::new(AtomicU64::new(0));
         let detection_authority = Arc::new(AtomicU8::new(DetectionAuthority::Process as u8));
         let self_reported_agent_active = Arc::new(AtomicBool::new(false));
@@ -2847,6 +2856,7 @@ impl PaneRuntime {
             let render_notify = render_notify.clone();
             let render_dirty = render_dirty.clone();
             let content_seq = content_seq.clone();
+            let output_watch = output_watch.clone();
             let content_write_lock = content_write_lock.clone();
             let detection_content_seq = detection_content_seq.clone();
             let child_pid = child_pid.clone();
@@ -2865,6 +2875,7 @@ impl PaneRuntime {
                     terminal.process_pty_bytes(pane_id, shell_pid, bytes, &response_writer);
                 content_seq.fetch_add(1, Ordering::Release);
                 drop(_content_write_guard);
+                output_watch.notify();
                 compression_wake.wake();
                 publish_terminal_bells(pane_id, result.terminal_bells, &events);
                 if agent_detection == AgentDetection::Enabled {
@@ -3369,6 +3380,7 @@ impl PaneRuntime {
             child_wait_completed: Some(child_wait_completed),
             kitty_keyboard_flags,
             content_seq,
+            output_watch,
             content_write_lock,
             detection_content_seq,
             detection_authority,
@@ -3424,6 +3436,11 @@ impl PaneRuntime {
     pub(crate) fn current_size(&self) -> (u16, u16) {
         let (rows, cols, _, _) = self.current_size.get();
         (rows, cols)
+    }
+
+    /// Arms `slot` so its owner wakes for output received after this call.
+    pub(crate) fn arm_output_wait(&self, slot: &OutputWaitSlot) {
+        slot.arm(&self.output_watch);
     }
 
     pub(crate) fn content_seq(&self) -> u64 {
@@ -4170,6 +4187,7 @@ impl PaneRuntime {
                 child_wait_completed: None,
                 kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
                 content_seq: Arc::new(AtomicU64::new(0)),
+                output_watch: Arc::default(),
                 content_write_lock: Arc::new(Mutex::new(())),
                 detection_content_seq: Arc::new(AtomicU64::new(0)),
                 detection_authority: Arc::new(AtomicU8::new(DetectionAuthority::Process as u8)),
@@ -5523,6 +5541,7 @@ mod tests {
             child_wait_completed: None,
             kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
             content_seq: Arc::new(AtomicU64::new(0)),
+            output_watch: Arc::default(),
             content_write_lock: Arc::new(Mutex::new(())),
             detection_content_seq: Arc::new(AtomicU64::new(0)),
             detection_authority: Arc::new(AtomicU8::new(DetectionAuthority::Process as u8)),
@@ -5563,6 +5582,7 @@ mod tests {
             child_wait_completed: None,
             kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
             content_seq: Arc::new(AtomicU64::new(0)),
+            output_watch: Arc::default(),
             content_write_lock: Arc::new(Mutex::new(())),
             detection_content_seq: Arc::new(AtomicU64::new(0)),
             detection_authority: Arc::new(AtomicU8::new(DetectionAuthority::Process as u8)),

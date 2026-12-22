@@ -187,6 +187,28 @@ pub(crate) fn write_client_stream(
     Ok(())
 }
 
+/// Copies queued bytes without consuming them or blocking.
+pub(crate) fn peek_stream(
+    stream: &crate::ipc::LocalStream,
+    data: &mut [u8],
+) -> std::io::Result<usize> {
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    let crate::ipc::LocalStream::UdSocket(stream) = stream;
+    let result = unsafe {
+        libc::recv(
+            stream.as_fd().as_raw_fd(),
+            data.as_mut_ptr().cast(),
+            data.len(),
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if result < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(result as usize)
+    }
+}
+
 pub(crate) fn wait_client_stream_readable(
     stream: &crate::ipc::LocalStream,
     timeout: std::time::Duration,

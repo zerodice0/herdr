@@ -14,6 +14,7 @@ type PrivateLocalListener = LocalListener;
 #[cfg(windows)]
 type PrivateLocalListener = crate::platform::PrivateLocalListener;
 
+#[cfg(unix)]
 pub(crate) enum LocalStreamRead {
     Data,
     Pending,
@@ -194,6 +195,7 @@ pub(crate) fn bind_private_local_listener(path: &Path) -> io::Result<PrivateLoca
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn poll_local_stream_read(
     stream: &mut LocalStream,
     buf: &mut [u8],
@@ -239,11 +241,34 @@ pub(crate) fn poll_local_stream_read_count(
     }
 }
 
+/// Reads queued bytes up to and including the first newline, leaving anything
+/// after it on the stream.
+pub(crate) fn poll_local_stream_read_line(
+    stream: &mut LocalStream,
+    buf: &mut [u8],
+) -> io::Result<LocalStreamReadCount> {
+    #[cfg(unix)]
+    let limit = match crate::platform::peek_stream(stream, buf) {
+        Ok(0) => return Ok(LocalStreamReadCount::Closed),
+        Ok(peeked) => buf[..peeked]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(peeked, |newline| newline + 1),
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+            return Ok(LocalStreamReadCount::Pending)
+        }
+        Err(err) => return Err(err),
+    };
+    #[cfg(windows)]
+    let limit = 1;
+
+    poll_local_stream_read_count(stream, &mut buf[..limit])
+}
+
 #[cfg(unix)]
 fn probe_stream_closed(stream: &mut LocalStream) -> io::Result<bool> {
-    stream.set_nonblocking(true)?;
     let mut probe = [0u8; 1];
-    let status = match stream.read(&mut probe) {
+    match crate::platform::peek_stream(stream, &mut probe) {
         Ok(0) => Ok(true),
         Ok(_) => Ok(true),
         Err(err)
@@ -256,9 +281,7 @@ fn probe_stream_closed(stream: &mut LocalStream) -> io::Result<bool> {
         }
         Err(err) if is_connection_closed_error(&err) => Ok(true),
         Err(err) => Err(err),
-    };
-    stream.set_nonblocking(false)?;
-    status
+    }
 }
 
 #[cfg(windows)]

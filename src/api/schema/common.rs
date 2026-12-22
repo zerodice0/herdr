@@ -98,11 +98,13 @@ pub(crate) const READ_SOURCES: &[crate::cli::projection::Choice<ReadSource>] = &
     crate::cli::projection::Choice::new("detection", ReadSource::Detection),
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) enum ReadIntent {
     #[default]
     Interactive,
     Passive,
+    /// A passive read whose caller then waits for newer output.
+    Watch(crate::pane::OutputWaitSlot),
 }
 
 #[derive(

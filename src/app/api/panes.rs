@@ -1527,6 +1527,9 @@ impl App {
         else {
             return pane_not_found(id, &params.pane_id);
         };
+        if let crate::api::schema::ReadIntent::Watch(slot) = &params.intent {
+            pane.arm_output_wait(slot);
+        }
         let snapshot = crate::app::api_helpers::read_terminal_snapshot(
             pane,
             params.source,

@@ -19,6 +19,12 @@ use crate::ipc::LocalStream;
 
 const AGENT_PROMPT_EFFECT_TIMEOUT_MS: u64 = 5_000;
 
+/// Delay between new output and the read that checks it. It doubles while output keeps
+/// coming, so a busy pane is read no more often than `CONNECTION_POLL_INTERVAL`.
+const OUTPUT_RECHECK_MIN_DELAY: std::time::Duration = std::time::Duration::from_micros(250);
+/// A pause in output this long makes the next check prompt again.
+const OUTPUT_QUIET_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+
 pub(super) fn wait_for_output(
     request_id: String,
     params: crate::api::schema::PaneWaitForOutputParams,
@@ -50,6 +56,8 @@ pub(super) fn wait_for_output(
         crate::api::schema::OutputMatch::Substring { .. } => None,
     };
 
+    let output = crate::pane::OutputWaitSlot::default();
+    let mut recheck_delay = OUTPUT_RECHECK_MIN_DELAY;
     loop {
         if should_stop_connection(stream, running)? {
             crate::logging::api_wait_completed(&request_id, &params.pane_id, "client_disconnected");
@@ -64,7 +72,7 @@ pub(super) fn wait_for_output(
                 lines: params.lines,
                 format: crate::api::schema::ReadFormat::Text,
                 strip_ansi: params.strip_ansi,
-                intent: crate::api::schema::ReadIntent::Passive,
+                intent: crate::api::schema::ReadIntent::Watch(output.clone()),
             }),
         };
         let response =
@@ -125,7 +133,15 @@ pub(super) fn wait_for_output(
             ));
         }
 
-        std::thread::sleep(CONNECTION_POLL_INTERVAL);
+        let waiting_since = std::time::Instant::now();
+        let changed = output.wait(poll_wait(deadline));
+        if waiting_since.elapsed() >= OUTPUT_QUIET_INTERVAL {
+            recheck_delay = OUTPUT_RECHECK_MIN_DELAY;
+        }
+        if changed {
+            std::thread::sleep(recheck_delay.min(poll_wait(deadline)));
+            recheck_delay = (recheck_delay * 2).min(CONNECTION_POLL_INTERVAL);
+        }
     }
 }
 
@@ -509,8 +525,17 @@ fn wait_for_resolved_agent(
                 .map(AgentWaitOutcome::Response)
                 .map(Some);
         }
-        std::thread::sleep(CONNECTION_POLL_INTERVAL);
+        event_hub.wait_after(last_event_sequence, poll_wait(deadline));
     }
+}
+
+/// How long to wait for the next event before rechecking the connection and deadline.
+fn poll_wait(deadline: Option<std::time::Instant>) -> std::time::Duration {
+    deadline.map_or(CONNECTION_POLL_INTERVAL, |deadline| {
+        deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .min(CONNECTION_POLL_INTERVAL)
+    })
 }
 
 fn prompt_activity_statuses() -> Vec<crate::api::schema::AgentStatus> {
@@ -722,12 +747,20 @@ pub(super) fn wait_for_event(
         Err(response) => return Ok(Some(serde_json::to_string(&response).unwrap())),
     };
 
+    let mut next_sample = std::time::Instant::now();
     loop {
         if should_stop_connection(stream, running)? {
             return Ok(None);
         }
 
-        match active.poll_for_wait(api_tx, event_hub) {
+        let seen_sequence = event_hub.current_sequence();
+        let now = std::time::Instant::now();
+        // The last pass before a timeout also samples, so it reports current state.
+        let sample_due = now >= next_sample || deadline.is_some_and(|deadline| now >= deadline);
+        if sample_due {
+            next_sample = now + CONNECTION_POLL_INTERVAL;
+        }
+        match active.poll_for_wait(api_tx, event_hub, sample_due) {
             Ok(Some(event)) => return Ok(Some(wait_matched_response(&request_id, event))),
             Ok(None) => {}
             Err(mut response) if response.error.code == "pane_not_found" => {
@@ -752,7 +785,11 @@ pub(super) fn wait_for_event(
             ));
         }
 
-        std::thread::sleep(CONNECTION_POLL_INTERVAL);
+        event_hub.wait_after(
+            seen_sequence,
+            poll_wait(deadline)
+                .min(next_sample.saturating_duration_since(std::time::Instant::now())),
+        );
     }
 }
 

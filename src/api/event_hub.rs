@@ -1,12 +1,28 @@
 #[derive(Clone, Default)]
 pub struct EventHub {
-    inner: std::sync::Arc<std::sync::Mutex<EventHubState>>,
+    inner: std::sync::Arc<EventHubInner>,
+}
+
+#[derive(Default)]
+struct EventHubInner {
+    state: std::sync::Mutex<EventHubState>,
+    pushed: std::sync::Condvar,
 }
 
 #[derive(Default)]
 struct EventHubState {
     next_sequence: u64,
     events: Vec<(u64, crate::api::schema::EventEnvelope)>,
+}
+
+impl EventHubState {
+    /// Sequences are appended in increasing order, so newer events are a suffix.
+    fn after(&self, sequence: u64) -> &[(u64, crate::api::schema::EventEnvelope)] {
+        let start = self
+            .events
+            .partition_point(|(event_sequence, _)| *event_sequence <= sequence);
+        &self.events[start..]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,7 +35,7 @@ impl EventHub {
     const MAX_EVENTS: usize = 512;
 
     pub fn push(&self, event: crate::api::schema::EventEnvelope) {
-        let Ok(mut state) = self.inner.lock() else {
+        let Ok(mut state) = self.inner.state.lock() else {
             return;
         };
         state.next_sequence += 1;
@@ -29,18 +45,28 @@ impl EventHub {
         if overflow > 0 {
             state.events.drain(0..overflow);
         }
+        drop(state);
+        self.inner.pushed.notify_all();
+    }
+
+    /// Blocks until an event newer than `sequence` is pushed or `timeout` elapses.
+    pub(super) fn wait_after(&self, sequence: u64, timeout: std::time::Duration) {
+        let Ok(state) = self.inner.state.lock() else {
+            // Keep callers on their polling cadence when the history is unusable.
+            std::thread::sleep(timeout);
+            return;
+        };
+        let _ = self
+            .inner
+            .pushed
+            .wait_timeout_while(state, timeout, |state| state.next_sequence <= sequence);
     }
 
     pub fn events_after(&self, sequence: u64) -> Vec<(u64, crate::api::schema::EventEnvelope)> {
-        let Ok(state) = self.inner.lock() else {
+        let Ok(state) = self.inner.state.lock() else {
             return Vec::new();
         };
-        state
-            .events
-            .iter()
-            .filter(|(event_sequence, _)| *event_sequence > sequence)
-            .cloned()
-            .collect()
+        state.after(sequence).to_vec()
     }
 
     pub(super) fn events_after_checked(
@@ -49,6 +75,7 @@ impl EventHub {
     ) -> Result<Vec<(u64, crate::api::schema::EventEnvelope)>, EventHistoryError> {
         let state = self
             .inner
+            .state
             .lock()
             .map_err(|_| EventHistoryError::Unavailable)?;
         if state
@@ -58,16 +85,11 @@ impl EventHub {
         {
             return Err(EventHistoryError::Lost);
         }
-        Ok(state
-            .events
-            .iter()
-            .filter(|(event_sequence, _)| *event_sequence > sequence)
-            .cloned()
-            .collect())
+        Ok(state.after(sequence).to_vec())
     }
 
     pub fn current_sequence(&self) -> u64 {
-        let Ok(state) = self.inner.lock() else {
+        let Ok(state) = self.inner.state.lock() else {
             return 0;
         };
         state.next_sequence
@@ -112,10 +134,29 @@ mod tests {
     }
 
     #[test]
+    fn waiter_wakes_for_a_push_and_skips_waiting_for_one_it_missed() {
+        let hub = EventHub::default();
+        let long = std::time::Duration::from_secs(30);
+        let seen = hub.current_sequence();
+        let pusher = hub.clone();
+        let started = std::time::Instant::now();
+        let thread = std::thread::spawn(move || pusher.push(event()));
+        // Whether the push lands before or during the wait, neither side may time out.
+        hub.wait_after(seen, long);
+        thread.join().unwrap();
+        assert!(started.elapsed() < long);
+        assert_eq!(hub.events_after(seen).len(), 1);
+
+        let seen = hub.current_sequence();
+        hub.wait_after(seen, std::time::Duration::from_millis(1));
+        assert!(hub.events_after(seen).is_empty());
+    }
+
+    #[test]
     fn checked_history_reports_unavailable_instead_of_empty_after_poison() {
         let hub = EventHub::default();
         assert!(std::panic::catch_unwind(|| {
-            let _guard = hub.inner.lock().unwrap();
+            let _guard = hub.inner.state.lock().unwrap();
             panic!("poison the test event history");
         })
         .is_err());

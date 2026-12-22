@@ -18,9 +18,11 @@ use crate::api::wait::{prompt_agent, wait_for_agent, wait_for_event, wait_for_ou
 use crate::api::{request_changes_ui, socket_path, ApiRequestMessage, ApiRequestSender, EventHub};
 use crate::ipc::{
     bind_local_listener, is_connection_closed_error, local_stream_peer_closed,
-    poll_local_stream_read, remove_socket_file_if_owned, set_local_stream_polling,
-    socket_file_identity, LocalStream, LocalStreamRead, SocketFileIdentity,
+    poll_local_stream_read_line, remove_socket_file_if_owned, set_local_stream_polling,
+    socket_file_identity, LocalStream, LocalStreamReadCount, SocketFileIdentity,
 };
+#[cfg(unix)]
+use crate::ipc::{poll_local_stream_read, LocalStreamRead};
 use crate::server::shutdown::{ServerStop, ShutdownReason};
 
 #[cfg(test)]
@@ -606,15 +608,20 @@ pub(crate) fn api_method_name(method: &Method) -> &'static str {
 }
 
 fn api_response_outcome(response: &str) -> &'static str {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(response) else {
+    // Responses can carry whole screens, so skip everything except the error code.
+    #[derive(serde::Deserialize)]
+    struct Outcome {
+        error: Option<ErrorCode>,
+    }
+    #[derive(serde::Deserialize)]
+    struct ErrorCode {
+        code: Option<String>,
+    }
+
+    let Ok(outcome) = serde_json::from_str::<Outcome>(response) else {
         return "error";
     };
-
-    match value
-        .get("error")
-        .and_then(|error| error.get("code"))
-        .and_then(|code| code.as_str())
-    {
+    match outcome.error.and_then(|error| error.code).as_deref() {
         Some("timeout") => "timeout",
         Some(_) => "error",
         None => "ok",
@@ -640,37 +647,42 @@ fn read_initial_request_line_with_limits(
     set_local_stream_polling(stream, true)?;
     let deadline = Instant::now() + timeout;
     let mut bytes = Vec::new();
-    let mut byte = [0u8; 1];
+    let mut chunk = [0u8; 4096];
 
     let result = loop {
-        let read = match poll_local_stream_read(stream, &mut byte) {
+        let read = match poll_local_stream_read_line(stream, &mut chunk) {
             Ok(read) => read,
             Err(err) => break Err(err),
         };
         match read {
-            LocalStreamRead::Closed => break Ok(None),
-            LocalStreamRead::Data => {
-                bytes.push(byte[0]);
-                if byte[0] == b'\n' {
-                    break String::from_utf8(bytes)
-                        .map(Some)
-                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
-                }
-                if bytes.len() > max_bytes {
+            LocalStreamReadCount::Closed => break Ok(None),
+            LocalStreamReadCount::Data(count) => {
+                bytes.extend_from_slice(&chunk[..count]);
+                let complete = bytes.last() == Some(&b'\n');
+                let request_bytes = bytes.len() - usize::from(complete);
+                if request_bytes > max_bytes {
                     break Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "api request line is too large",
                     ));
                 }
+                if complete {
+                    break String::from_utf8(bytes)
+                        .map(Some)
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
+                }
             }
-            LocalStreamRead::Pending => {
-                if Instant::now() >= deadline {
+            LocalStreamReadCount::Pending => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     break Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "timed out reading api request",
                     ));
                 }
-                std::thread::sleep(CONNECTION_POLL_INTERVAL);
+                if let Err(err) = crate::platform::wait_client_stream_readable(stream, remaining) {
+                    break Err(err);
+                }
             }
         }
     };
@@ -855,13 +867,20 @@ fn stream_subscriptions(
         return Err(err);
     }
 
+    let mut next_sample = Instant::now();
     loop {
         if should_stop_connection(&mut stream, running)? {
             return Ok(());
         }
 
+        // Read before polling so an event pushed meanwhile ends the wait at once.
+        let seen_sequence = event_hub.current_sequence();
+        let sample_due = Instant::now() >= next_sample;
+        if sample_due {
+            next_sample = Instant::now() + CONNECTION_POLL_INTERVAL;
+        }
         for subscription in &mut subscriptions {
-            let events = match subscription.poll_batch(api_tx, event_hub) {
+            let events = match subscription.poll_batch(api_tx, event_hub, sample_due) {
                 Ok(events) => events,
                 Err(error) => {
                     write_json_line_allow_disconnect(
@@ -886,13 +905,19 @@ fn stream_subscriptions(
                 }
             }
         }
-        std::thread::sleep(CONNECTION_POLL_INTERVAL);
+        event_hub.wait_after(
+            seen_sequence,
+            next_sample.saturating_duration_since(Instant::now()),
+        );
     }
 }
 
 fn write_text_line(stream: &mut LocalStream, value: &str) -> std::io::Result<()> {
-    stream.write_all(value.as_bytes())?;
-    stream.write_all(b"\n")?;
+    // One write per line, so the peer wakes once and never sees a line without its end.
+    let mut line = Vec::with_capacity(value.len() + 1);
+    line.extend_from_slice(value.as_bytes());
+    line.push(b'\n');
+    stream.write_all(&line)?;
     stream.flush()
 }
 
