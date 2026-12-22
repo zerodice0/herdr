@@ -377,30 +377,39 @@ fn sparse_dirty_patches_preserve_coordinates_and_clipped_rows() {
 }
 
 #[test]
-fn dirty_patch_fallback_keeps_previously_collected_rows_dirty() {
+fn dirty_patch_links_match_the_full_render() {
     let mut terminal = Harness::new(8, 6);
-    terminal.write(b"\x1b[2;3H");
     terminal.pane.collect_dirty_patch(8, 6);
-    terminal.write(b"\x1b[2;3HX\x1b[5;4H\x1b]8;;https://example.test\x1b\\Y\x1b]8;;\x1b\\");
+    terminal.write(
+        "a\x1b]8;;https://one.test\x1b\\b한\x1b]8;;https://two.test\x1b\\c\x1b]8;;\x1b\\\r\n\
+         \x1b]8;;https://one.test\x1b\\d\x1b]8;;\x1b\\e"
+            .as_bytes(),
+    );
+    let TerminalDirtyPatchOutcome::Patch(patch) = terminal.pane.collect_dirty_patch(8, 6) else {
+        panic!("linked rows must stay on the incremental path");
+    };
+    assert_eq!(patch.hyperlinks, ["https://one.test", "https://two.test"]);
+    let patched = patch
+        .rows
+        .iter()
+        .flat_map(|(y, cells)| cells.iter().enumerate().map(move |(x, cell)| (x, *y, cell)))
+        .filter_map(|(x, y, cell)| {
+            let uri = patch.hyperlinks[cell.hyperlink? as usize].clone();
+            Some(((x as u16, y), cell.symbol.as_str().to_owned(), uri))
+        })
+        .collect::<Vec<_>>();
+    // The full renderer matches links by symbol, which drops the spacer of a wide cell.
+    let full = terminal
+        .pane
+        .visible_hyperlinks(Rect::new(0, 0, 8, 6))
+        .into_iter()
+        .filter(|(_, symbol, _)| !symbol.trim().is_empty())
+        .collect::<Vec<_>>();
+    assert_eq!(patched, full);
     assert!(matches!(
         terminal.pane.collect_dirty_patch(8, 6),
-        TerminalDirtyPatchOutcome::Fallback
+        TerminalDirtyPatchOutcome::Clean
     ));
-    let core = terminal.pane.ghostty.core.lock().unwrap();
-    let mut iterator = crate::ghostty::RowIterator::new().unwrap();
-    let mut rows = core
-        .render_state
-        .populate_row_iterator(&mut iterator)
-        .unwrap();
-    let mut dirty = Vec::new();
-    let mut y = 0;
-    while rows.next() {
-        if rows.dirty().unwrap() {
-            dirty.push(y);
-        }
-        y += 1;
-    }
-    assert_eq!(dirty, vec![1, 4]);
 }
 
 #[test]

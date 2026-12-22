@@ -558,20 +558,47 @@ pub(crate) fn render_tab_surface_virtual(
     let cursor = crate::ui::tab_surface_cursor(app_state, terminal_runtimes, surface);
     let hyperlinks = crate::ui::tab_surface_hyperlinks(app_state, terminal_runtimes, surface);
 
-    let backend = CursorTrackingBackend::new(area.width, area.height);
-    let mut terminal = ratatui::Terminal::new(backend).expect("TestBackend::new should never fail");
-    terminal
-        .draw(|frame| {
-            crate::ui::render_tab_surface(app_state, terminal_runtimes, surface, frame);
-        })
-        .expect("render to TestBackend should never fail");
+    let buffer = draw_to_buffer(area, |frame| {
+        crate::ui::render_tab_surface(app_state, terminal_runtimes, surface, frame);
+    });
 
-    (
-        terminal.backend().buffer().clone(),
-        cursor,
-        hyperlinks,
-        layout,
+    (buffer, cursor, hyperlinks, layout)
+}
+
+/// Draws one frame and returns what a blank terminal would hold after presenting it,
+/// without diffing it against and copying it into a second screen.
+fn draw_to_buffer(area: Rect, render: impl FnOnce(&mut ratatui::Frame)) -> ratatui::buffer::Buffer {
+    let mut terminal = ratatui::Terminal::with_options(
+        TestBackend::new(0, 0),
+        ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(area),
+        },
     )
+    .expect("a fixed viewport should never fail");
+    render(&mut terminal.get_frame());
+    let mut buffer = std::mem::take(terminal.current_buffer_mut());
+    drop_unpresented_cells(&mut buffer);
+    buffer
+}
+
+/// Blanks the cells `Buffer::diff` never presents: skipped cells and the one behind a wide
+/// grapheme, unless an emoji presentation selector makes ratatui draw that cell explicitly.
+fn drop_unpresented_cells(buffer: &mut ratatui::buffer::Buffer) {
+    use unicode_width::UnicodeWidthStr;
+
+    let mut covered = false;
+    let mut presents_covered = false;
+    for cell in &mut buffer.content {
+        let symbol = cell.symbol();
+        let wide = symbol.len() > 1 && symbol.width() > 1;
+        let presented = !cell.skip && !covered;
+        let next_presents_covered = presented && wide && symbol.contains('\u{fe0f}');
+        if cell.skip || (covered && !presents_covered) {
+            cell.reset();
+        }
+        covered = wide;
+        presents_covered = next_presents_covered;
+    }
 }
 
 /// Renders one server-owned terminal directly for `terminal attach` clients.
@@ -861,5 +888,47 @@ mod tests {
         ));
         state.commit_sent_frame(prepared);
         assert_eq!(state.last_pane_surface().unwrap().surface_revision, 2);
+    }
+
+    #[test]
+    fn direct_buffer_matches_a_presented_screen() {
+        let symbols = [
+            "a",
+            " ",
+            "",
+            "한",
+            "┼",
+            "❤\u{fe0f}",
+            "👩‍👩‍👧‍👦",
+            "ｶ\u{ff9e}",
+            "e\u{301}",
+        ];
+        let area = Rect::new(0, 0, 7, 5);
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        for _ in 0..3000 {
+            let cells = (0..35)
+                .map(|_| {
+                    let mut cell = ratatui::buffer::Cell::default();
+                    cell.set_symbol(symbols[next(symbols.len())]);
+                    if next(3) == 0 {
+                        cell.set_bg(ratatui::style::Color::Red);
+                    }
+                    cell.skip = next(12) == 0;
+                    cell
+                })
+                .collect::<Vec<_>>();
+            let fill = |frame: &mut ratatui::Frame| {
+                frame.buffer_mut().content.clone_from_slice(&cells);
+            };
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(7, 5)).unwrap();
+            terminal.draw(fill).unwrap();
+            assert_eq!(&draw_to_buffer(area, fill), terminal.backend().buffer());
+        }
     }
 }

@@ -693,10 +693,10 @@ pub enum AttachScrollSource {
 
 /// A single cell in a rendered frame, serialized independently from ratatui's
 /// `Cell` type to keep the wire protocol stable.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, bincode::Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bincode::Decode)]
 pub struct CellData {
     /// Grapheme cluster displayed in this cell (usually 1–2 chars).
-    pub symbol: String,
+    pub symbol: super::CellSymbol,
     /// Foreground color as a packed u32 (0xAARRGGBB or ratatui Color index).
     pub fg: u32,
     /// Background color as a packed u32.
@@ -709,25 +709,10 @@ pub struct CellData {
     pub hyperlink: Option<u32>,
 }
 
-impl Clone for CellData {
-    fn clone(&self) -> Self {
-        Self {
-            symbol: self.symbol.clone(),
-            ..*self
-        }
-    }
-
-    fn clone_from(&mut self, source: &Self) {
-        let mut symbol = std::mem::take(&mut self.symbol);
-        symbol.clone_from(&source.symbol);
-        *self = Self { symbol, ..*source };
-    }
-}
-
 impl CellData {
     pub(crate) fn from_ratatui_cell(cell: &ratatui::buffer::Cell) -> Self {
         Self {
-            symbol: cell.symbol().to_owned(),
+            symbol: cell.symbol().into(),
             fg: color_to_u32(cell.fg),
             bg: color_to_u32(cell.bg),
             modifier: modifier_to_u16(cell.modifier),
@@ -836,6 +821,16 @@ impl FrameData {
         }
     }
 
+    pub(crate) fn clear_hyperlinks(&mut self) {
+        if self.hyperlinks.is_empty() {
+            return;
+        }
+        self.hyperlinks.clear();
+        for cell in &mut self.cells {
+            cell.hyperlink = None;
+        }
+    }
+
     pub(crate) fn replace_from_ratatui_buffer_preserving_effects(
         &mut self,
         buffer: &ratatui::buffer::Buffer,
@@ -852,7 +847,7 @@ impl FrameData {
                     let uri = self.hyperlinks.get(cell.hyperlink? as usize)?;
                     let x = u16::try_from(index % usize::from(width)).ok()?;
                     let y = u16::try_from(index / usize::from(width)).ok()?;
-                    Some(((x, y), cell.symbol.clone(), uri.clone()))
+                    Some(((x, y), cell.symbol.as_str().to_owned(), uri.clone()))
                 })
                 .collect::<Vec<_>>()
         };
@@ -3073,9 +3068,9 @@ mod tests {
         let cells: Vec<CellData> = (0..(width as usize) * (height as usize))
             .map(|i| CellData {
                 symbol: if i % 256 < 32 {
-                    " ".to_owned()
+                    " ".into()
                 } else {
-                    format!("{:03}", i % 1000)
+                    format!("{:03}", i % 1000).into()
                 },
                 fg: color_to_u32(Color::Rgb((i % 256) as u8, ((i / 256) % 256) as u8, 128)),
                 bg: color_to_u32(Color::Indexed((i % 256) as u8)),

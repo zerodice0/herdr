@@ -112,6 +112,8 @@ pub struct TerminalCursorState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TerminalDirtyPatch {
     pub rows: Vec<(u16, Vec<CellData>)>,
+    /// OSC 8 targets that `CellData::hyperlink` indexes in these rows.
+    pub hyperlinks: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2785,6 +2787,7 @@ fn ghostty_collect_dirty_patch(
     let mut grapheme_bytes = Vec::new();
     let mut symbol_scratch = String::new();
     let mut patch_rows = Vec::new();
+    let mut hyperlinks = Vec::<String>::new();
     let blank = blank_cell_data(default_fg, default_bg);
     while let Some(y) = rows.next_dirty() {
         if y >= area_height {
@@ -2813,9 +2816,25 @@ fn ghostty_collect_dirty_patch(
             let Ok(basic) = cells.basic_data() else {
                 fallback!("basic_data_error");
             };
-            if basic.has_hyperlink {
-                fallback!("hyperlink_present");
-            }
+            // Like a full render, leave the spacer behind a wide linked cell unlinked.
+            let hyperlink =
+                if basic.has_hyperlink && basic.wide != crate::ghostty::CellWide::SpacerTail {
+                    let Ok(uri) = terminal.viewport_hyperlink_uri(x, y.into()) else {
+                        fallback!("hyperlink_error");
+                    };
+                    uri.map(|uri| {
+                        // Links span adjacent cells, so the last one usually matches.
+                        hyperlinks
+                            .iter()
+                            .rposition(|known| *known == uri)
+                            .unwrap_or_else(|| {
+                                hyperlinks.push(uri);
+                                hyperlinks.len() - 1
+                            }) as u32
+                    })
+                } else {
+                    None
+                };
             let style = ghostty_cell_style(
                 &cells,
                 &basic,
@@ -2832,10 +2851,13 @@ fn ghostty_collect_dirty_patch(
                 &mut grapheme_bytes,
                 &mut symbol_scratch,
             ) {
-                Ok(symbol) => symbol.to_owned(),
-                Err(_) => ghostty_blank_symbol_for_width(basic.wide).to_owned(),
+                Ok(symbol) => symbol.into(),
+                Err(_) => ghostty_blank_symbol_for_width(basic.wide).into(),
             };
-            patch_cells.push(cell_data_from_style(symbol, style));
+            patch_cells.push(CellData {
+                hyperlink,
+                ..cell_data_from_style(symbol, style)
+            });
             x += 1;
         }
         patch_cells.resize(usize::from(area_width), blank.clone());
@@ -2869,7 +2891,8 @@ fn ghostty_collect_dirty_patch(
     }
 
     finish!(TerminalDirtyPatchOutcome::Patch(TerminalDirtyPatch {
-        rows: patch_rows
+        rows: patch_rows,
+        hyperlinks,
     }));
 }
 
@@ -3348,13 +3371,10 @@ fn ghostty_reset_cell(
 }
 
 fn blank_cell_data(default_fg: Option<Color>, default_bg: Option<Color>) -> CellData {
-    cell_data_from_style(
-        " ".to_string(),
-        ghostty_default_style(default_fg, default_bg),
-    )
+    cell_data_from_style(" ".into(), ghostty_default_style(default_fg, default_bg))
 }
 
-fn cell_data_from_style(symbol: String, style: Style) -> CellData {
+fn cell_data_from_style(symbol: crate::protocol::CellSymbol, style: Style) -> CellData {
     CellData {
         symbol,
         fg: crate::protocol::color_to_u32(style.fg.unwrap_or(Color::Reset)),

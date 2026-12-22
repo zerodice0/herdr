@@ -333,6 +333,12 @@ impl ClientState {
             crate::render_prof::event("client_surface_patch.fallback.repaint");
             return Ok(false);
         }
+        let mut patch = patch;
+        if self.shell_mouse_capture_preference {
+            for cell in patch.rows.iter_mut().flat_map(|row| &mut row.cells) {
+                cell.hyperlink = None;
+            }
+        }
         let rows = if self.draw_host_cursor {
             let Some(rows) = self
                 .blit_encoder
@@ -568,7 +574,7 @@ impl ClientState {
         // With capture enabled, host OSC 8 can intercept Ctrl-click before plugins.
         // Keep semantic links internally and restore native links when capture is off.
         if self.shell_mouse_capture_preference {
-            frame_data.hyperlinks.clear();
+            frame_data.clear_hyperlinks();
         }
         let frame_data = if self.draw_host_cursor {
             render_ansi::frame_with_drawn_cursor(frame_data)

@@ -5,27 +5,30 @@ fn rect_fits_frame(rect: protocol::SurfaceRect, frame: &FrameData) -> bool {
         && rect.y.saturating_add(rect.height) <= frame.height
 }
 
-fn patch_intersects_hyperlinks(
+type PatchRows = [(u16, Vec<protocol::CellData>)];
+
+/// Points the patch's links at the targets the client already holds. A row patch cannot
+/// add targets, so an unknown one returns `None` and needs a complete surface.
+fn retarget_hyperlinks<'a>(
     frame: &FrameData,
-    area: protocol::SurfaceRect,
-    patch: &crate::pane::TerminalDirtyPatch,
-) -> bool {
-    if frame.hyperlinks.is_empty() || !rect_fits_frame(area, frame) {
-        return false;
+    patch: &'a crate::pane::TerminalDirtyPatch,
+) -> Option<std::borrow::Cow<'a, PatchRows>> {
+    if patch.hyperlinks.is_empty() {
+        return Some(patch.rows.as_slice().into());
     }
-    let width = usize::from(frame.width);
-    patch
-        .rows
+    let targets = patch
+        .hyperlinks
         .iter()
-        .filter(|(local_y, _)| *local_y < area.height)
-        .any(|(local_y, _)| {
-            let start = usize::from(area.y + *local_y) * width + usize::from(area.x);
-            let end = start + usize::from(area.width);
-            end > frame.cells.len()
-                || frame.cells[start..end]
-                    .iter()
-                    .any(|cell| cell.hyperlink.is_some())
+        .map(|uri| {
+            let index = frame.hyperlinks.iter().position(|known| known == uri)?;
+            u32::try_from(index).ok()
         })
+        .collect::<Option<Vec<_>>>()?;
+    let mut rows = patch.rows.clone();
+    for cell in rows.iter_mut().flat_map(|(_, cells)| cells) {
+        cell.hyperlink = cell.hyperlink.map(|index| targets[index as usize]);
+    }
+    Some(rows.into())
 }
 
 fn patch_row_changed(frame: &FrameData, row: &protocol::PaneSurfacePatchRow) -> Option<bool> {
@@ -45,13 +48,13 @@ fn patch_row_changed(frame: &FrameData, row: &protocol::PaneSurfacePatchRow) -> 
 fn changed_rows(
     frame: &FrameData,
     area: protocol::SurfaceRect,
-    patch: &crate::pane::TerminalDirtyPatch,
+    dirty_rows: &[(u16, Vec<protocol::CellData>)],
 ) -> Option<Vec<protocol::PaneSurfacePatchRow>> {
     if !rect_fits_frame(area, frame) {
         return None;
     }
     let mut rows = Vec::new();
-    for (local_y, cells) in &patch.rows {
+    for (local_y, cells) in dirty_rows {
         if *local_y >= area.height {
             continue;
         }
@@ -344,7 +347,10 @@ impl HeadlessServer {
             let patch = match snapshot.patch {
                 crate::pane::TerminalDirtyPatchOutcome::Clean => {
                     crate::render_prof::event("retained_surface.pane_clean");
-                    crate::pane::TerminalDirtyPatch { rows: Vec::new() }
+                    crate::pane::TerminalDirtyPatch {
+                        rows: Vec::new(),
+                        hyperlinks: Vec::new(),
+                    }
                 }
                 crate::pane::TerminalDirtyPatchOutcome::Patch(patch) => patch,
                 crate::pane::TerminalDirtyPatchOutcome::Fallback => {
@@ -388,18 +394,13 @@ impl HeadlessServer {
                 if pane.alternate_screen_active != collected_pane.alternate_screen_active {
                     fallback!("alternate_screen_geometry");
                 }
-                if patch_intersects_hyperlinks(
-                    &surface.frame,
-                    pane.inner_rect,
-                    &collected_pane.patch,
-                ) {
-                    fallback!("hyperlink");
-                }
+                let Some(dirty_rows) = retarget_hyperlinks(&surface.frame, &collected_pane.patch)
+                else {
+                    fallback!("new_hyperlink");
+                };
                 refresh_graphics |= collected_pane.graphics_may_have_placements;
                 let previous_pane = pane.clone();
-                let Some(rows) =
-                    changed_rows(&surface.frame, pane.inner_rect, &collected_pane.patch)
-                else {
+                let Some(rows) = changed_rows(&surface.frame, pane.inner_rect, &dirty_rows) else {
                     fallback!("invalid_patch");
                 };
                 patch_rows.extend(rows);
@@ -618,7 +619,7 @@ mod tests {
 
     fn cell(symbol: &str) -> protocol::CellData {
         protocol::CellData {
-            symbol: symbol.to_owned(),
+            symbol: symbol.into(),
             fg: 0,
             bg: 0,
             modifier: 0,
@@ -639,6 +640,7 @@ mod tests {
         };
         let patch = crate::pane::TerminalDirtyPatch {
             rows: vec![(0, vec![cell(" "), cell("x"), cell("y"), cell(" ")])],
+            hyperlinks: Vec::new(),
         };
 
         let rows = changed_rows(
@@ -649,7 +651,7 @@ mod tests {
                 width: 4,
                 height: 1,
             },
-            &patch,
+            &patch.rows,
         )
         .expect("valid patch");
 
@@ -676,6 +678,7 @@ mod tests {
         };
         let patch = crate::pane::TerminalDirtyPatch {
             rows: vec![(0, vec![cell("x"), cell("z"), cell("q")])],
+            hyperlinks: Vec::new(),
         };
 
         let rows = changed_rows(
@@ -686,7 +689,7 @@ mod tests {
                 width: 3,
                 height: 1,
             },
-            &patch,
+            &patch.rows,
         )
         .expect("valid patch");
 
@@ -712,6 +715,7 @@ mod tests {
         };
         let patch = crate::pane::TerminalDirtyPatch {
             rows: vec![(0, vec![cell(" "); 4]), (1, vec![cell(" "); 4])],
+            hyperlinks: Vec::new(),
         };
 
         let rows = changed_rows(
@@ -722,7 +726,7 @@ mod tests {
                 width: 4,
                 height: 2,
             },
-            &patch,
+            &patch.rows,
         )
         .expect("valid patch");
 

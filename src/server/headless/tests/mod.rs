@@ -1663,6 +1663,65 @@ async fn retained_patches_only_reach_shells_viewing_the_dirty_tab() {
 }
 
 #[tokio::test]
+async fn retained_patches_keep_known_links_and_defer_new_ones() {
+    let mut server = test_headless_server();
+    let pane_id = install_shared_view_test_runtime(&mut server);
+    let (_control, render) = connect_matching_test_shell(&mut server, 7);
+    let sources = HashSet::from([pane_id]);
+    let committed = |server: &HeadlessServer| {
+        let surface = server.clients[&7].render_state.last_pane_surface().unwrap();
+        surface.frame.clone()
+    };
+    let link = |uri: &str, text: &str| format!("\x1b]8;;{uri}\x1b\\{text}\x1b]8;;\x1b\\");
+    let (one, two) = ("https://one.example", "https://two.example");
+    let screen = format!("\x1b[2J\x1b[H{}\r\n{}", link(one, "one"), link(two, "two"));
+    write_shared_test_pane(&mut server, pane_id, screen.as_bytes());
+    server.render_and_stream();
+    let _ = recv_pane_surface(&render, "linked baseline");
+    assert_eq!(committed(&server).hyperlinks, [one, two]);
+
+    // The second target moves to the first row, and a linked cell becomes plain text.
+    let swap = format!("\x1b[H{}\r\nT", link(two, "TWO"));
+    write_shared_test_pane(&mut server, pane_id, swap.as_bytes());
+    assert!(server.render_retained_pane_surface_and_stream(&sources));
+    let patch = recv_pane_surface_patch(&render, "linked patch");
+    let targets = |text: &str| {
+        let cells = patch.rows.iter().flat_map(|row| &row.cells);
+        cells
+            .filter(|cell| cell.symbol == text)
+            .map(|cell| cell.hyperlink)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(targets("W"), [Some(1)]);
+    assert_eq!(targets("T"), [Some(1), None]);
+    let retained = committed(&server);
+
+    // A complete render agrees on every cell's target.
+    server.clients.get_mut(&7).unwrap().request_recompute();
+    server.render_and_stream();
+    let full = recv_pane_surface(&render, "complete surface").frame;
+    let resolved = |frame: &FrameData| {
+        let cells = frame.cells.iter();
+        cells
+            .map(|cell| {
+                let uri = cell.hyperlink.map(|i| frame.hyperlinks[i as usize].clone());
+                (cell.symbol.clone(), uri)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(resolved(&retained), resolved(&full));
+
+    // A target the client does not hold needs a complete surface.
+    let unknown = format!("\x1b[H{}", link("https://new.example", "new"));
+    write_shared_test_pane(&mut server, pane_id, unknown.as_bytes());
+    assert!(!server.render_retained_pane_surface_and_stream(&sources));
+    server.render_and_stream();
+    let full = recv_pane_surface(&render, "surface with a new link").frame;
+    assert!(full.hyperlinks.contains(&"https://new.example".to_owned()));
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
 async fn late_retained_fallback_leaves_all_client_baselines_unchanged() {
     let mut server = test_headless_server();
     let pane_id = install_shared_view_test_runtime(&mut server);
@@ -1672,16 +1731,14 @@ async fn late_retained_fallback_leaves_all_client_baselines_unchanged() {
     let _ = recv_pane_surface(&first_render, "first baseline");
     let _ = recv_pane_surface(&second_render, "second baseline");
 
-    // Foreground renders last. Its old hyperlink forces a fallback after the first plan.
+    // Foreground renders last. Its stale geometry forces a fallback after the first plan.
     server.foreground_client_id = Some(8);
     let crate::server::render_stream::ClientRenderState::Semantic { last_surface, .. } =
         &mut server.clients.get_mut(&8).unwrap().render_state
     else {
         panic!("semantic client");
     };
-    let linked = last_surface.as_mut().unwrap();
-    linked.frame.hyperlinks.push("https://example.com".into());
-    linked.frame.cells[0].hyperlink = Some(0);
+    last_surface.as_mut().unwrap().panes[0].alternate_screen_active = true;
     let before = [7, 8].map(|id| {
         server.clients[&id]
             .render_state
