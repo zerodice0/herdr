@@ -537,6 +537,7 @@ impl HeadlessServer {
 
             self.drain_client_config_reload_request();
             self.sync_immediate_pty_sources();
+            self.note_popup_first_output(now);
             self.stream_host_mouse_capture_mode();
             self.stream_direct_terminal_keyboard_mode();
 

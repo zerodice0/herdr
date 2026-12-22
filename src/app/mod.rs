@@ -159,6 +159,9 @@ pub struct App {
     pub(crate) persist_pane_history: bool,
     /// Last render-loop attempt, including a throttled hidden-only PTY skip.
     pub(crate) last_render_at: Option<Instant>,
+    /// A new popup whose program has not drawn yet. Its first output skips the
+    /// render interval that the empty popup frame just started.
+    pub(crate) popup_awaiting_first_output: Option<crate::layout::PaneId>,
     /// Last attempt that could update a connected presentation surface.
     pub(crate) last_presentation_at: Option<Instant>,
     pub render_notify: Arc<Notify>,
@@ -687,6 +690,7 @@ impl App {
             window_title_template: None,
             persist_pane_history: config.experimental.pane_history,
             last_render_at: None,
+            popup_awaiting_first_output: None,
             last_presentation_at: None,
             api_rx,
             event_hub,

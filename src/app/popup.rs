@@ -22,6 +22,7 @@ impl App {
             .remove(&popup.terminal_id);
         self.state.terminals.remove(&popup.terminal_id);
         self.shutdown_terminal_runtime(popup.terminal_id);
+        self.popup_awaiting_first_output = None;
         self.state.mode = if self.state.active.is_some() {
             Mode::Terminal
         } else {
@@ -165,6 +166,7 @@ impl App {
             width: geometry.width,
             height: geometry.height,
         });
+        self.popup_awaiting_first_output = Some(pane_id);
         self.state.mode = Mode::Terminal;
         Ok(())
     }

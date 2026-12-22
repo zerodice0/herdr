@@ -8,6 +8,22 @@ impl HeadlessServer {
             .insert(pane_id, now + INTERACTIVE_RENDER_WINDOW);
     }
 
+    /// Treats a new popup's first output like an answer to input: opening the popup
+    /// was the input. The same window and budget still bound sustained output.
+    pub(super) fn note_popup_first_output(&mut self, now: Instant) {
+        let Some(pane_id) = self.app.popup_awaiting_first_output else {
+            return;
+        };
+        if self
+            .app
+            .render_dirty
+            .has_pending_visible_pty_source(|source| source == pane_id)
+        {
+            self.app.popup_awaiting_first_output = None;
+            self.note_interactive_input(pane_id, now);
+        }
+    }
+
     pub(super) fn can_render_interactive(&self, now: Instant) -> bool {
         if self.interactive_render_budget.is_some_and(|(epoch, used)| {
             now.duration_since(epoch) < crate::app::MIN_RENDER_INTERVAL
