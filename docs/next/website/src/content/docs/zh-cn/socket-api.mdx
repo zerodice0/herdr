@@ -94,7 +94,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | --- | --- |
 | 服务器 | `ping`、`server.stop`、`server.reload_config`、`server.agent_manifests`、`server.reload_agent_manifests` |
 | 通知 | `notification.show` |
-| 客户端 | `client.window_title.set`、`client.window_title.clear` |
+| 客户端 | `client.window_title.set`、`client.window_title.clear`、`client.agent.focus` |
 | 会话 | `session.snapshot` |
 | 工作区 | `workspace.create`、`workspace.list`、`workspace.get`、`workspace.focus`、`workspace.rename`、`workspace.move`、`workspace.move_block`、`workspace.report_metadata`、`workspace.close` |
 | Worktree | `worktree.list`、`worktree.create`、`worktree.open`、`worktree.remove` |
@@ -265,6 +265,14 @@ herdr notification show "build failed" --body "api workspace" --position top-lef
 ```
 
 `client.window_title.clear` 把标题交还给 `ui.window_title`。响应是 `type: "client_window_title"`,带 `changed` 和 `set`、`cleared` 或 `no_foreground_client` 之一的 reason。
+
+`client.agent.focus` 请求前台客户端显示指定的智能体，也可以切换到其他已连接的机器：
+
+```json
+{"id":"req_focus","method":"client.agent.focus","params":{"pane_id":"w1:p1","agent":"red-koala","machine":"build","target":"dev@build.example"}}
+```
+
+`pane_id` 和 `agent` 为必填项。`agent` 必须与 `display_agent`、`name` 或 `agent` 完全匹配。仅在多个端点匹配时，才使用可选的 `machine` 标签和 SSH `target` 缩小范围。`type: "ok"` 仅表示请求已转发，不代表界面已切换。无法转发给兼容的前台客户端时，服务器返回 `no_foreground_client` 或 `client_unsupported`。
 
 Worktree 方法把 Git 检出作为 Herdr 工作区管理。`worktree.create` 创建检出,并返回新的 `workspace`、`tab`、`root_pane` 和 `worktree` 记录。请求的分支已在本地存在时检出它;否则从请求的 base 或 `HEAD` 创建分支。`worktree.open` 打开已有检出,或返回已打开的工作区。`worktree.remove` 对关联的子工作区运行 `git worktree remove`,从不删除分支。
 

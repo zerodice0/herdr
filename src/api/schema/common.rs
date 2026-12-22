@@ -68,6 +68,29 @@ crate::cli::projection::cli_params! {
     }
 }
 
+/// Requests navigation to an agent in the foreground client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ClientAgentFocusParams {
+    pub pane_id: String,
+    pub agent: String,
+    #[serde(default)]
+    pub machine: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+impl ClientAgentFocusParams {
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if self.pane_id.is_empty() {
+            Err("pane_id is empty")
+        } else if self.agent.is_empty() {
+            Err("agent is empty")
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// Updates whether the requesting client shell receives and controls pane presentation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ClientShellSurfaceSetParams {

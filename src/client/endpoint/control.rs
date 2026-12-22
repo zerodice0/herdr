@@ -10,6 +10,7 @@ pub(crate) enum EndpointControlMessage {
     HealthPong,
     AgentViewProjection(DecodedAgentViewProjection),
     AgentCompletions(crate::protocol::endpoint::EndpointAgentCompletions),
+    AgentFocus(crate::api::schema::ClientAgentFocusParams),
     Snapshot(Box<crate::protocol::ClientShellSnapshot>),
     Ignored,
 }
@@ -25,6 +26,16 @@ pub(crate) fn decode_endpoint_control(
         return Ok(serde_json::from_str(data)
             .map(EndpointControlMessage::AgentCompletions)
             .unwrap_or(EndpointControlMessage::Ignored));
+    }
+    if kind == crate::protocol::endpoint::AGENT_FOCUS_KIND {
+        return Ok(
+            match serde_json::from_str::<crate::api::schema::ClientAgentFocusParams>(data) {
+                Ok(params) if params.validate().is_ok() => {
+                    EndpointControlMessage::AgentFocus(params)
+                }
+                _ => EndpointControlMessage::Ignored,
+            },
+        );
     }
     if kind == crate::protocol::endpoint::AGENT_VIEW_PROJECTION_KIND {
         let Ok(projection): Result<crate::protocol::endpoint::EndpointAgentViewProjection, _> =
@@ -162,6 +173,32 @@ mod tests {
             .unwrap(),
             EndpointControlMessage::Ignored
         ));
+    }
+
+    #[test]
+    fn malformed_agent_focus_is_ignored_without_a_protocol_error() {
+        use crate::protocol::endpoint::AGENT_FOCUS_KIND;
+
+        for data in [
+            "not json",
+            "{}",
+            r#"{"pane_id": "pane", "agent": 42}"#,
+            r#"{"pane_id": "pane", "agent": ""}"#,
+        ] {
+            assert!(matches!(
+                decode_endpoint_control(AGENT_FOCUS_KIND, data).unwrap(),
+                EndpointControlMessage::Ignored
+            ));
+        }
+        let EndpointControlMessage::AgentFocus(params) = decode_endpoint_control(
+            AGENT_FOCUS_KIND,
+            r#"{"pane_id": "pane", "agent": "red-koala"}"#,
+        )
+        .unwrap() else {
+            panic!("expected agent focus");
+        };
+        assert_eq!(params.pane_id, "pane");
+        assert_eq!(params.agent, "red-koala");
     }
 
     #[test]

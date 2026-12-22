@@ -94,7 +94,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | --- | --- |
 | サーバー | `ping`、`server.stop`、`server.reload_config`、`server.agent_manifests`、`server.reload_agent_manifests` |
 | 通知 | `notification.show` |
-| クライアント | `client.window_title.set`、`client.window_title.clear` |
+| クライアント | `client.window_title.set`、`client.window_title.clear`、`client.agent.focus` |
 | セッション | `session.snapshot` |
 | ワークスペース | `workspace.create`、`workspace.list`、`workspace.get`、`workspace.focus`、`workspace.rename`、`workspace.move`、`workspace.move_block`、`workspace.report_metadata`、`workspace.close` |
 | Worktree | `worktree.list`、`worktree.create`、`worktree.open`、`worktree.remove` |
@@ -265,6 +265,14 @@ reason の候補は `shown`、`disabled`、`rate_limited`、`no_foreground_clien
 ```
 
 `client.window_title.clear` はタイトルを `ui.window_title` に戻します。レスポンスは `type: "client_window_title"` で、`changed` と、`set`、`cleared`、`no_foreground_client` のいずれかの reason を含みます。
+
+`client.agent.focus` は、フォアグラウンドクライアントに別のマシンも含めて指定したエージェントを表示するよう依頼します:
+
+```json
+{"id":"req_focus","method":"client.agent.focus","params":{"pane_id":"w1:p1","agent":"red-koala","machine":"build","target":"dev@build.example"}}
+```
+
+`pane_id` と `agent` は必須です。`agent` は `display_agent`、`name`、`agent` のいずれかと完全に一致する必要があります。複数の候補がある場合に限り、任意の `machine` ラベルと SSH の `target` で絞り込みます。`type: "ok"` は要求を転送したことを示し、画面の切り替えは保証しません。対応するフォアグラウンドクライアントがなければ、サーバーは `no_foreground_client` または `client_unsupported` を返します。
 
 Worktree メソッドは Git チェックアウトを Herdr ワークスペースとして管理します。`worktree.create` はチェックアウトを作成し、新しい `workspace`、`tab`、`root_pane`、`worktree` のレコードを返します。要求されたブランチがローカルに既存ならそれをチェックアウトし、なければ要求されたベースまたは `HEAD` からブランチを作成します。`worktree.open` は既存のチェックアウトを開くか、すでに開いているワークスペースを返します。`worktree.remove` はリンクされた子ワークスペースに対して `git worktree remove` を実行し、ブランチは決して削除しません。
 

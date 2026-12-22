@@ -56,6 +56,7 @@ operations::define_operations! {
     CommandInvoke(CommandInvokeParams) => "command.invoke", true, true;
     ClientWindowTitleSet(ClientWindowTitleSetParams) => "client.window_title.set", false, false;
     ClientWindowTitleClear(EmptyParams) => "client.window_title.clear", false, false;
+    ClientAgentFocus(ClientAgentFocusParams) => "client.agent.focus", false, false;
     ClientShellSurfaceSet(ClientShellSurfaceSetParams) => "client_shell.surface.set", false, true;
     SessionSnapshot(EmptyParams) => "session.snapshot", false, false;
     WorkspaceCreate(WorkspaceCreateParams) => "workspace.create", true, true;

@@ -1080,6 +1080,16 @@ impl App {
                     },
                 );
             }
+            Method::ClientAgentFocus(params) => {
+                if let Err(message) = params.validate() {
+                    return responses::encode_error(request.id, "invalid_params", message);
+                }
+                return responses::encode_error(
+                    request.id,
+                    "no_foreground_client",
+                    "no foreground client is connected",
+                );
+            }
             Method::SessionSnapshot(_) => return self.handle_session_snapshot(request.id),
             Method::WorkspaceList(_) => return self.handle_workspace_list(request.id),
             Method::WorkspaceGet(target) => return self.handle_workspace_get(request.id, target),
@@ -1847,6 +1857,27 @@ mod tests {
         let clear: serde_json::Value = serde_json::from_str(&clear).unwrap();
         assert_eq!(clear["result"]["type"], "client_window_title");
         assert_eq!(clear["result"]["reason"], "no_foreground_client");
+    }
+
+    #[test]
+    fn client_agent_focus_in_app_mode_reports_no_foreground_client() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let request = serde_json::from_value(serde_json::json!({
+            "id": "picker",
+            "method": "client.agent.focus",
+            "params": {"pane_id": "w1:p1", "agent": "red-koala"}
+        }))
+        .unwrap();
+        let response: crate::api::schema::ErrorResponse =
+            serde_json::from_str(&app.handle_api_request(request)).unwrap();
+        assert_eq!(response.error.code, "no_foreground_client");
     }
 
     #[cfg(unix)]

@@ -2139,6 +2139,46 @@ async fn run_client_loop(
                                 }
                                 continue;
                             }
+                            Ok(endpoint::EndpointControlMessage::AgentFocus(params)) => {
+                                let Some(outcome) = state.shell.as_mut().and_then(|shell| {
+                                    shell.receive_agent_focus(
+                                        &endpoint_id,
+                                        generation,
+                                        params,
+                                        &endpoint_catalog.ssh,
+                                        pending_activation.is_some(),
+                                    )
+                                }) else {
+                                    continue;
+                                };
+                                // Run the same action dispatch as input, without relying on
+                                // popup input routing or waiting for the popup to close.
+                                let repaint = outcome.repaint;
+                                finish_client_shell_input(
+                                    &mut state,
+                                    outcome,
+                                    None,
+                                    &mut write_stream,
+                                    &mut pending_activation,
+                                    &mut endpoint_commands,
+                                    &mut prefix_input_source,
+                                    &mut scheduled_activation,
+                                )?;
+                                let frame = repaint
+                                    .then(|| {
+                                        state.shell.as_mut().and_then(|shell| {
+                                            shell.compose(
+                                                state.reported_size.0,
+                                                state.reported_size.1,
+                                            )
+                                        })
+                                    })
+                                    .flatten();
+                                if let Some(frame) = frame {
+                                    state.present_frozen_chrome(frame);
+                                }
+                                continue;
+                            }
                             Ok(endpoint::EndpointControlMessage::Ignored) => {
                                 debug!(%kind, "ignoring unknown endpoint control message");
                                 continue;

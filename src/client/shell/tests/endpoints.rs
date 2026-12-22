@@ -73,6 +73,213 @@ fn state_with_remote() -> (ClientShellState, ClientEndpointId) {
     (state, endpoint_id)
 }
 
+fn agent_focus_fixture(
+    local_name: &str,
+    remote_name: &str,
+) -> (ClientShellState, ClientEndpointId) {
+    let (mut state, remote) = state_with_remote();
+    let mut local_snapshot = snapshot();
+    local_snapshot.agents = vec![agent(local_name, AgentStatus::Idle, 1)];
+    state.set_endpoint_snapshot_for_generation(
+        &ClientEndpointId::Local,
+        3,
+        Box::new(local_snapshot),
+    );
+
+    let mut remote_snapshot = snapshot();
+    remote_snapshot.boot_id = "remote-boot".into();
+    remote_snapshot.agents = vec![agent(remote_name, AgentStatus::Idle, 1)];
+    remote_snapshot.agents[0].display_agent = Some("e\u{301}".into());
+    state.set_endpoint_snapshot_for_generation(&remote, 4, Box::new(remote_snapshot));
+    (state, remote)
+}
+
+fn agent_focus_params(name: &str) -> crate::api::schema::ClientAgentFocusParams {
+    crate::api::schema::ClientAgentFocusParams {
+        pane_id: "pane_1".into(),
+        agent: name.into(),
+        machine: None,
+        target: None,
+    }
+}
+
+fn assert_agent_focus_activation(outcome: ClientShellInput, expected: &ClientEndpointId) {
+    assert!(matches!(
+        outcome.actions.as_slice(),
+        [ClientShellAction::ActivateEndpoint {
+            endpoint_id,
+            target: Some(ClientEndpointFocusTarget::Pane(pane_id)),
+        }] if endpoint_id == expected && pane_id == "pane_1"
+    ));
+}
+
+#[test]
+fn agent_focus_matches_the_name_on_shared_pane_ids_and_switches_in_both_directions() {
+    let (mut state, remote) = agent_focus_fixture("local-picker", "remote-picker");
+    let profiles = [remote_profile()];
+
+    for name in ["remote-picker", "e\u{301}"] {
+        let mut params = agent_focus_params(name);
+        // Hints cannot disqualify a unique pane-and-agent match.
+        params.machine = Some("different alias".into());
+        assert_agent_focus_activation(
+            state
+                .receive_agent_focus(&ClientEndpointId::Local, 3, params, &profiles, false)
+                .unwrap(),
+            &remote,
+        );
+    }
+
+    assert!(state.activate_endpoint_projection(&remote));
+    assert_agent_focus_activation(
+        state
+            .receive_agent_focus(
+                &remote,
+                4,
+                agent_focus_params("local-picker"),
+                &profiles,
+                false,
+            )
+            .unwrap(),
+        &ClientEndpointId::Local,
+    );
+}
+
+#[test]
+fn agent_focus_uses_machine_and_target_only_to_break_ties() {
+    let (mut state, remote) = agent_focus_fixture("shared", "shared");
+    let profiles = [remote_profile()];
+    for (machine, target) in [
+        (Some("Build"), None),
+        (None, Some("dev@build.example")),
+        (Some("Build"), Some("dev@build.example")),
+        (Some("build-1"), Some("dev@build.example")),
+        (Some("Build"), Some("build-alias")),
+    ] {
+        let mut params = agent_focus_params("shared");
+        params.machine = machine.map(str::to_owned);
+        params.target = target.map(str::to_owned);
+        assert_agent_focus_activation(
+            state
+                .receive_agent_focus(&ClientEndpointId::Local, 3, params, &profiles, false)
+                .unwrap(),
+            &remote,
+        );
+    }
+    for (machine, target) in [
+        (None, None),
+        (Some("elsewhere"), Some("nobody@elsewhere")),
+        (Some("Local"), Some("dev@build.example")),
+    ] {
+        let mut params = agent_focus_params("pi");
+        params.machine = machine.map(str::to_owned);
+        params.target = target.map(str::to_owned);
+        let outcome = state
+            .receive_agent_focus(&ClientEndpointId::Local, 3, params, &profiles, false)
+            .unwrap();
+        assert!(outcome.actions.is_empty());
+        assert!(state
+            .visible_endpoint_notice
+            .as_ref()
+            .unwrap()
+            .body
+            .contains("unique endpoint"));
+    }
+}
+
+#[test]
+fn agent_focus_reports_a_missing_exact_match_and_retries_an_offline_machine() {
+    let (mut state, remote) = agent_focus_fixture("local-picker", "remote-picker");
+    let profiles = [remote_profile()];
+    let outcome = state
+        .receive_agent_focus(
+            &ClientEndpointId::Local,
+            3,
+            agent_focus_params("é"),
+            &profiles,
+            false,
+        )
+        .unwrap();
+    assert!(outcome.actions.is_empty());
+    assert!(outcome.repaint);
+    assert!(state
+        .visible_endpoint_notice
+        .as_ref()
+        .unwrap()
+        .body
+        .contains("not found"));
+
+    state.set_endpoint_status(&remote, ClientEndpointStatus::Reconnecting);
+    let outcome = state
+        .receive_agent_focus(
+            &ClientEndpointId::Local,
+            3,
+            agent_focus_params("remote-picker"),
+            &profiles,
+            false,
+        )
+        .unwrap();
+    assert!(outcome.actions.is_empty());
+    assert!(outcome.repaint);
+    assert_eq!(state.take_machine_retries(), [remote]);
+}
+
+#[test]
+fn agent_focus_during_handoff_uses_the_displayed_generation_even_with_an_open_popup() {
+    let (mut state, remote) = agent_focus_fixture("local-picker", "remote-picker");
+    let profiles = [remote_profile()];
+    state.set_pane_surface(surface_with_popup());
+    state.compose(100, 28).expect("open popup frame");
+    assert!(state.hits.popup.is_some());
+
+    for (source, generation) in [(&remote, 4), (&ClientEndpointId::Local, 2)] {
+        assert!(state
+            .receive_agent_focus(
+                source,
+                generation,
+                agent_focus_params("remote-picker"),
+                &profiles,
+                true,
+            )
+            .is_none());
+    }
+
+    // Metadata received during a frozen projection must not replace the displayed agent list.
+    let mut newer = snapshot();
+    newer.revision += 1;
+    newer.agents.clear();
+    state.cache_endpoint_snapshot_inactive_for_generation(
+        &ClientEndpointId::Local,
+        3,
+        Box::new(newer),
+    );
+
+    assert_agent_focus_activation(
+        state
+            .receive_agent_focus(
+                &ClientEndpointId::Local,
+                3,
+                agent_focus_params("local-picker"),
+                &profiles,
+                true,
+            )
+            .unwrap(),
+        &ClientEndpointId::Local,
+    );
+    assert_agent_focus_activation(
+        state
+            .receive_agent_focus(
+                &ClientEndpointId::Local,
+                3,
+                agent_focus_params("remote-picker"),
+                &profiles,
+                false,
+            )
+            .unwrap(),
+        &remote,
+    );
+}
+
 #[test]
 fn workspace_navigation_waits_for_the_target_presentation_fence() {
     use crate::client::endpoint::{EndpointNegotiation, EndpointRegistry};

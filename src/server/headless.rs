@@ -1581,6 +1581,60 @@ impl HeadlessServer {
         .unwrap_or_else(|_| "{}".to_string())
     }
 
+    fn handle_client_agent_focus_api(
+        &mut self,
+        id: String,
+        params: &api::schema::ClientAgentFocusParams,
+    ) -> String {
+        match self.deliver_client_agent_focus(params) {
+            Ok(()) => serde_json::to_string(&api::schema::SuccessResponse {
+                id,
+                result: api::schema::ResponseResult::Ok {},
+            }),
+            Err((code, message)) => serde_json::to_string(&api::schema::ErrorResponse {
+                id,
+                error: api::schema::ErrorBody {
+                    code: code.into(),
+                    message: message.into(),
+                },
+            }),
+        }
+        .unwrap_or_else(|_| "{}".to_string())
+    }
+
+    fn deliver_client_agent_focus(
+        &mut self,
+        params: &api::schema::ClientAgentFocusParams,
+    ) -> Result<(), (&'static str, &'static str)> {
+        params
+            .validate()
+            .map_err(|message| ("invalid_params", message))?;
+        let Some((client_id, client)) = self
+            .foreground_client_id
+            .and_then(|id| self.clients.get(&id).map(|client| (id, client)))
+            .filter(|(_, client)| client.writer.is_some())
+        else {
+            return Err(("no_foreground_client", "no foreground client is connected"));
+        };
+        if !client.is_shell_client() || !client.shell_agent_focus {
+            return Err((
+                "client_unsupported",
+                "the foreground client does not support agent focus",
+            ));
+        }
+
+        let send_error = (
+            "client_send_failed",
+            "could not send agent focus to the foreground client",
+        );
+        let message = protocol::endpoint::agent_focus_message(params).map_err(|_| send_error)?;
+        if self.send_to_client(client_id, message) {
+            Ok(())
+        } else {
+            Err(send_error)
+        }
+    }
+
     fn drain_client_config_reload_request(&mut self) {
         if !self.app.state.request_client_config_reload {
             return;
@@ -1936,6 +1990,7 @@ impl HeadlessServer {
                 surface_reuse,
                 surface_delta,
                 surface_scroll,
+                agent_focus,
                 writer,
             } => {
                 if self.handoff_in_progress {
@@ -1981,6 +2036,7 @@ impl HeadlessServer {
                 connection.shell_uses_endpoint_keybindings = endpoint_keybindings;
                 connection.shell_mouse_capture = mouse_capture;
                 connection.shell_surface_active = surface_active;
+                connection.shell_agent_focus = agent_focus;
                 connection.render_state.enable_surface_reuse(surface_reuse);
                 connection.render_state.enable_surface_delta(surface_delta);
                 connection
@@ -2999,6 +3055,11 @@ impl HeadlessServer {
                 let response = self.handle_client_window_title_api(msg.request.id.clone(), None);
                 let _ = msg.respond_to.send(response);
                 return true;
+            }
+            api::schema::Method::ClientAgentFocus(params) => {
+                let response = self.handle_client_agent_focus_api(msg.request.id, params);
+                let _ = msg.respond_to.send(response);
+                return metadata_expired;
             }
             _ => {}
         }

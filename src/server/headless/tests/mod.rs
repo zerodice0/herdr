@@ -382,6 +382,169 @@ fn no_window_title(control_rx: &std::sync::mpsc::Receiver<Vec<u8>>) -> bool {
     true
 }
 
+fn client_agent_focus_request(server: &mut HeadlessServer, pane_id: &str, agent: &str) -> String {
+    let (respond_to, response_rx) = std::sync::mpsc::channel();
+    server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+        request: api::schema::Request {
+            id: "picker".into(),
+            method: api::schema::Method::ClientAgentFocus(api::schema::ClientAgentFocusParams {
+                pane_id: pane_id.into(),
+                agent: agent.into(),
+                machine: Some("Build".into()),
+                target: Some("dev@build.example".into()),
+            }),
+        },
+        respond_to,
+        response_write_complete: None,
+    });
+    response_rx.try_recv().unwrap()
+}
+
+#[test]
+fn client_agent_focus_rejects_invalid_targets_and_unavailable_foreground_clients() {
+    let mut server = test_headless_server();
+    let mut assert_error = |pane_id, agent, code| {
+        let response: api::schema::ErrorResponse =
+            serde_json::from_str(&client_agent_focus_request(&mut server, pane_id, agent)).unwrap();
+        assert_eq!(response.id, "picker");
+        assert_eq!(response.error.code, code);
+    };
+    assert_error("", "red-koala", "invalid_params");
+    assert_error("w1:p1", "", "invalid_params");
+    assert_error("w1:p1", "red-koala", "no_foreground_client");
+
+    let (writer, control_rx, _render_rx) = test_client_writer();
+    server.clients.insert(
+        1,
+        ClientConnection::new(
+            (80, 24),
+            Default::default(),
+            1,
+            RenderEncoding::SemanticFrame,
+            Some(writer),
+        ),
+    );
+    server.foreground_client_id = Some(1);
+
+    for (mode, supports, code) in [
+        (
+            ClientConnectionMode::ClientShell,
+            false,
+            "client_unsupported",
+        ),
+        (
+            ClientConnectionMode::TerminalPending,
+            true,
+            "client_unsupported",
+        ),
+        (
+            ClientConnectionMode::ClientShell,
+            true,
+            "no_foreground_client",
+        ),
+    ] {
+        let client = server.clients.get_mut(&1).unwrap();
+        client.mode = mode;
+        client.shell_agent_focus = supports;
+        if code == "no_foreground_client" {
+            client.writer = None;
+        }
+        let response: api::schema::ErrorResponse = serde_json::from_str(
+            &client_agent_focus_request(&mut server, "w1:p1", "red-koala"),
+        )
+        .unwrap();
+        assert_eq!(response.error.code, code);
+        assert!(control_rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn client_agent_focus_reports_a_failed_control_send() {
+    let mut server = test_headless_server();
+    let writer = ClientWriter::test_paused();
+    writer.test_close();
+    let mut client = ClientConnection::new(
+        (80, 24),
+        Default::default(),
+        1,
+        RenderEncoding::SemanticFrame,
+        Some(writer),
+    );
+    client.shell_agent_focus = true;
+    server.clients.insert(1, client);
+    server.foreground_client_id = Some(1);
+
+    let response: api::schema::ErrorResponse = serde_json::from_str(&client_agent_focus_request(
+        &mut server,
+        "w1:p1",
+        "red-koala",
+    ))
+    .unwrap();
+    assert_eq!(response.error.code, "client_send_failed");
+}
+
+#[tokio::test]
+async fn client_agent_focus_delivers_only_to_the_supporting_foreground_client() {
+    let mut server = test_headless_server();
+    server.app.state.workspaces = vec![crate::workspace::Workspace::test_new("herd")];
+    server.app.state.active = Some(0);
+    let writers = [ClientWriter::test_paused(), ClientWriter::test_paused()];
+    for (index, writer) in writers.iter().enumerate() {
+        server.handle_server_event(ServerEvent::ClientShellConnected {
+            client_id: index as u64 + 1,
+            surface_cols: 80,
+            surface_rows: 23,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            pixel_mouse: false,
+            direct_graphics: false,
+            endpoint_keybindings: false,
+            mouse_capture: false,
+            surface_active: true,
+            surface_reuse: false,
+            surface_delta: false,
+            surface_scroll: false,
+            agent_focus: true,
+            writer: writer.clone(),
+        });
+    }
+    server.foreground_client_id = Some(2);
+    for writer in &writers {
+        writer.test_drain();
+    }
+
+    let result: api::schema::SuccessResponse = serde_json::from_str(&client_agent_focus_request(
+        &mut server,
+        "remote:pane",
+        "red-koala",
+    ))
+    .unwrap();
+    assert_eq!(result.id, "picker");
+    assert_eq!(result.result, api::schema::ResponseResult::Ok {});
+    let mut delivered = writers.iter().enumerate().flat_map(|(index, writer)| {
+        writer
+            .test_drain()
+            .into_iter()
+            .filter_map(move |bytes| match read_server_message(bytes) {
+                ServerMessage::EndpointControl { kind, data }
+                    if kind == protocol::endpoint::AGENT_FOCUS_KIND =>
+                {
+                    Some((index, data))
+                }
+                _ => None,
+            })
+    });
+    let (recipient, data) = delivered.next().expect("expected an agent focus control");
+    assert_eq!(recipient, 1);
+    let params: api::schema::ClientAgentFocusParams = serde_json::from_str(&data).unwrap();
+    assert_eq!(params.pane_id, "remote:pane");
+    assert_eq!(params.agent, "red-koala");
+    assert_eq!(params.machine.as_deref(), Some("Build"));
+    assert_eq!(params.target.as_deref(), Some("dev@build.example"));
+    assert_eq!(delivered.next(), None);
+    shutdown_test_runtimes(&mut server);
+}
+
 #[test]
 fn window_title_waits_for_a_foreground_client_to_exist() {
     let mut server = test_headless_server();
@@ -731,6 +894,7 @@ async fn client_shell_attach_seeds_workspace() {
             surface_reuse: false,
             surface_delta: false,
             surface_scroll: false,
+            agent_focus: false,
             client_id: 6,
             surface_cols: 80,
             surface_rows: 23,
@@ -774,6 +938,7 @@ async fn completion_guard_endpoint_pairs_runtime_completions_with_snapshots() {
         surface_reuse: false,
         surface_delta: false,
         surface_scroll: false,
+        agent_focus: false,
         writer,
     });
     let (_, initial) = client_shell_projection(&control_rx);
@@ -823,6 +988,7 @@ async fn client_shell_endpoint_request_uses_the_selected_connection() {
             surface_reuse: false,
             surface_delta: false,
             surface_scroll: false,
+            agent_focus: false,
             client_id,
             surface_cols: 80,
             surface_rows: 23,
@@ -942,6 +1108,7 @@ async fn client_shell_pairs_agent_view_set_replacement_and_clear_with_snapshots(
             surface_reuse: false,
             surface_delta: false,
             surface_scroll: false,
+            agent_focus: false,
             client_id: 77,
             surface_cols: 80,
             surface_rows: 23,
@@ -1045,6 +1212,7 @@ async fn client_shell_receives_metadata_then_shell_free_pane_surface() {
             surface_reuse: false,
             surface_delta: false,
             surface_scroll: false,
+            agent_focus: false,
             client_id: 7,
             surface_cols: 80,
             surface_rows: 23,
@@ -1213,6 +1381,7 @@ fn connect_test_shell(
             surface_reuse: false,
             surface_delta: false,
             surface_scroll: false,
+            agent_focus: false,
             client_id,
             surface_cols,
             surface_rows,
@@ -1875,6 +2044,7 @@ async fn client_shell_config_diagnostics_follow_keybinding_ownership() {
             surface_reuse: false,
             surface_delta: false,
             surface_scroll: false,
+            agent_focus: false,
             client_id: 13,
             surface_cols: 80,
             surface_rows: 23,
@@ -1900,6 +2070,7 @@ async fn client_shell_config_diagnostics_follow_keybinding_ownership() {
             surface_reuse: false,
             surface_delta: false,
             surface_scroll: false,
+            agent_focus: false,
             client_id: 14,
             surface_cols: 80,
             surface_rows: 23,
@@ -2820,6 +2991,7 @@ async fn public_api_focus_replaces_every_client_shell_projection() {
             surface_reuse: false,
             surface_delta: false,
             surface_scroll: false,
+            agent_focus: false,
             client_id: 9,
             surface_cols: 80,
             surface_rows: 23,
@@ -3067,6 +3239,7 @@ async fn client_shell_streams_and_targets_popup_terminal_content() {
             surface_reuse: false,
             surface_delta: false,
             surface_scroll: false,
+            agent_focus: false,
             client_id: 12,
             surface_cols: 80,
             surface_rows: 23,
@@ -6614,6 +6787,7 @@ async fn client_shell_requests_host_pixels_for_an_unfocused_pixel_pane() {
             surface_reuse: false,
             surface_delta: false,
             surface_scroll: false,
+            agent_focus: false,
             client_id: 7,
             surface_cols: 80,
             surface_rows: 23,

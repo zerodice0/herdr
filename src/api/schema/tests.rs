@@ -153,6 +153,30 @@ fn agent_start_and_prompt_requests_round_trip() {
 }
 
 #[test]
+fn client_agent_focus_requires_the_pane_and_agent_but_not_hints() {
+    let request = serde_json::json!({
+        "id": "picker",
+        "method": "client.agent.focus",
+        "params": {"pane_id": "w1:p1", "agent": "e\u{301}"}
+    });
+    let parsed: Request = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(
+        parsed.method,
+        Method::ClientAgentFocus(ClientAgentFocusParams {
+            pane_id: "w1:p1".into(),
+            agent: "e\u{301}".into(),
+            machine: None,
+            target: None,
+        })
+    );
+    for field in ["pane_id", "agent"] {
+        let mut incomplete = request.clone();
+        incomplete["params"].as_object_mut().unwrap().remove(field);
+        assert!(serde_json::from_value::<Request>(incomplete).is_err());
+    }
+}
+
+#[test]
 fn bundled_protocol_schema_refs_resolve_inside_bundle() {
     fn assert_no_standalone_refs(value: &serde_json::Value) {
         match value {
