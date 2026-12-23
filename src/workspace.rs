@@ -1060,7 +1060,7 @@ impl Workspace {
             .unwrap_or_else(|| "workspace".into())
     }
 
-    fn automatic_display_name_for_cwd(&self, cwd: &std::path::Path) -> String {
+    pub(crate) fn automatic_display_name_for_cwd(&self, cwd: &std::path::Path) -> String {
         if cwd == self.cached_identity_cwd {
             self.cached_auto_label.clone()
         } else {

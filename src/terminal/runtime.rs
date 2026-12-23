@@ -21,6 +21,17 @@ impl TerminalRuntime {
         self.0.shutdown();
     }
 
+    pub(crate) fn stop_background_tasks(&mut self) {
+        self.0.stop_background_tasks();
+    }
+
+    pub(crate) fn shutdown_batch(mut runtimes: Vec<Self>) {
+        let batch = crate::pane::PaneRuntime::prepare_shutdown_batch(&mut runtimes, |r| &mut r.0);
+        // Notify detached panes' output watchers without waiting for other panes.
+        drop(runtimes);
+        batch.terminate();
+    }
+
     #[cfg(unix)]
     pub fn duplicate_handoff_fd(&self) -> std::io::Result<std::os::fd::RawFd> {
         self.0.duplicate_handoff_fd()
@@ -119,9 +130,29 @@ impl TerminalRuntime {
         .map(Self)
     }
 
+    pub(crate) fn prepare_initial_history(
+        rows: u16,
+        cols: u16,
+        scrollback_limit_bytes: usize,
+        host_terminal_theme: crate::terminal_theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        shell_config: crate::pane::PaneShellConfig<'_>,
+        ansi: &str,
+    ) -> std::io::Result<crate::pane::PreparedPaneTerminal> {
+        crate::pane::PaneRuntime::prepare_initial_history(
+            rows,
+            cols,
+            scrollback_limit_bytes,
+            host_terminal_theme,
+            host_terminal_appearance,
+            shell_config,
+            ansi,
+        )
+    }
+
     // Wrapper mirrors pane runtime construction arguments.
     #[allow(clippy::too_many_arguments)]
-    pub fn spawn_with_initial_history(
+    pub(crate) fn spawn_with_initial_history(
         pane_id: PaneId,
         rows: u16,
         cols: u16,
@@ -131,7 +162,7 @@ impl TerminalRuntime {
         host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
         shell_config: crate::pane::PaneShellConfig<'_>,
         launch_env: &crate::pane::PaneLaunchEnv,
-        initial_history_ansi: Option<&str>,
+        history: Option<crate::pane::PaneInitialHistory<'_>>,
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
         render_dirty: Arc<RenderSignal>,
@@ -146,7 +177,7 @@ impl TerminalRuntime {
             host_terminal_appearance,
             shell_config,
             launch_env,
-            initial_history_ansi,
+            history,
             events,
             render_notify,
             render_dirty,
@@ -272,6 +303,18 @@ impl TerminalRuntime {
         self.0.resize(rows, cols, cell_width_px, cell_height_px);
     }
 
+    pub(crate) fn schedule_background_resize(
+        &self,
+        worker: &crate::pane::BackgroundPaneResizer,
+        rows: u16,
+        cols: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) {
+        self.0
+            .schedule_background_resize(worker, rows, cols, cell_width_px, cell_height_px);
+    }
+
     #[cfg(unix)]
     pub fn nudge_child_redraw_after_handoff(&self) {
         self.0.nudge_child_redraw_after_handoff();
@@ -301,20 +344,13 @@ impl TerminalRuntime {
         self.0.scroll_metrics()
     }
 
-    pub(crate) fn search_text_window(
-        &self,
-        query: &str,
-        case_sensitive: bool,
-        direction: crate::pane::TerminalSearchDirection,
-        cursor: crate::pane::TerminalTextPoint,
-        previous: Option<(
-            crate::pane::TerminalTextPoint,
-            crate::pane::TerminalTextPoint,
-        )>,
-        limit: usize,
-    ) -> crate::pane::TerminalSearchWindow {
-        self.0
-            .search_text_window(query, case_sensitive, direction, cursor, previous, limit)
+    pub(crate) fn copy_search_geometry(&self) -> Option<(crate::ghostty::ActiveScreen, u16)> {
+        self.0.copy_search_geometry()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_enter_alternate_screen_without_content_seq(&self) {
+        self.0.test_enter_alternate_screen_without_content_seq();
     }
 
     pub(crate) fn word_motion_target(
@@ -357,6 +393,10 @@ impl TerminalRuntime {
     /// Reads only whether the alternate screen is active.
     pub fn alternate_screen_active(&self) -> bool {
         self.0.alternate_screen_active()
+    }
+
+    pub(crate) fn alternate_screen_active_for_resize(&self) -> bool {
+        self.0.alternate_screen_active_for_resize()
     }
 
     pub fn cursor_state(
@@ -426,8 +466,13 @@ impl TerminalRuntime {
         self.0.recent_unwrapped_ansi_snapshot(lines)
     }
 
+    #[cfg(test)]
     pub fn snapshot_history(&self) -> Option<String> {
         self.0.snapshot_history()
+    }
+
+    pub(crate) fn history_source(&self) -> crate::pane::PaneHistorySource {
+        self.0.history_source()
     }
 
     pub fn extract_selection(&self, selection: &crate::selection::Selection) -> Option<String> {
@@ -520,13 +565,17 @@ impl TerminalRuntime {
         self.0.wheel_routing()
     }
 
+    pub(crate) fn screen_kind_and_rows(&self) -> Option<(crate::ghostty::ActiveScreen, usize)> {
+        self.0.screen_kind_and_rows()
+    }
+
     pub(crate) fn screen_text_snapshot(
         &self,
     ) -> Option<(
         crate::ghostty::ActiveScreen,
         crate::terminal::ScreenSnapshot,
     )> {
-        let (screen, cols, rows) = self.0.screen_text_snapshot()?;
+        let (screen, cols, rows) = self.0.screen_text_snapshot(None)?;
         Some((screen, crate::terminal::ScreenSnapshot { cols, rows }))
     }
 
@@ -537,12 +586,32 @@ impl TerminalRuntime {
         crate::terminal::ScreenSnapshot,
         u64,
     )> {
+        self.capture_screen_text_with_seq(None)
+    }
+
+    pub(crate) fn alt_screen_harvest_snapshot(
+        &self,
+        lines: usize,
+    ) -> Option<(crate::terminal::ScreenSnapshot, u64)> {
+        let (_, snapshot, seq) = self.capture_screen_text_with_seq(Some(lines))?;
+        Some((snapshot, seq))
+    }
+
+    fn capture_screen_text_with_seq(
+        &self,
+        alt_harvest_limit: Option<usize>,
+    ) -> Option<(
+        crate::ghostty::ActiveScreen,
+        crate::terminal::ScreenSnapshot,
+        u64,
+    )> {
         for _ in 0..3 {
             let before = self.content_seq();
             if !before.is_multiple_of(2) {
                 continue;
             }
-            let (screen, snapshot) = self.screen_text_snapshot()?;
+            let (screen, cols, rows) = self.0.screen_text_snapshot(alt_harvest_limit)?;
+            let snapshot = crate::terminal::ScreenSnapshot { cols, rows };
             let after = self.content_seq();
             if before == after {
                 return Some((screen, snapshot, after));
@@ -619,6 +688,10 @@ impl TerminalRuntime {
 
     pub(crate) fn content_seq(&self) -> u64 {
         self.0.content_seq()
+    }
+
+    pub(crate) fn content_identity(&self) -> std::sync::Weak<std::sync::atomic::AtomicU64> {
+        self.0.content_identity()
     }
 }
 

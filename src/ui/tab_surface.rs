@@ -3,6 +3,7 @@ use ratatui::{layout::Rect, Frame};
 use super::panes::{compute_pane_infos_for_tab, render_panes, resize_tab_panes};
 use crate::app::AppState;
 use crate::layout::{PaneInfo, SplitBorder};
+use crate::pane::BackgroundPaneResizer;
 use crate::protocol::CursorState;
 use crate::terminal::TerminalRuntimeRegistry;
 
@@ -99,6 +100,26 @@ pub(crate) fn resize_tab_surface(
     area: Rect,
     cell_size: crate::kitty_graphics::HostCellSize,
 ) {
+    resize_tab_surface_with_worker(
+        app,
+        terminal_runtimes,
+        workspace_index,
+        tab_index,
+        area,
+        cell_size,
+        None,
+    );
+}
+
+pub(crate) fn resize_tab_surface_with_worker(
+    app: &AppState,
+    terminal_runtimes: &TerminalRuntimeRegistry,
+    workspace_index: usize,
+    tab_index: usize,
+    area: Rect,
+    cell_size: crate::kitty_graphics::HostCellSize,
+    worker: Option<&BackgroundPaneResizer>,
+) {
     let Some(tab) = app
         .workspaces
         .get(workspace_index)
@@ -113,6 +134,7 @@ pub(crate) fn resize_tab_surface(
         tab,
         area,
         cell_size,
+        worker,
     );
 }
 

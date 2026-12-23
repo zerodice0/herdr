@@ -117,6 +117,7 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
         next_client_id: 1,
         foreground_client_id: None,
         tab_geometry_controllers: HashMap::new(),
+        background_pane_resizer: Default::default(),
         popup_owner_tab_id: None,
         client_shell_boot_id: "test-boot".into(),
         sent_window_title: None,
@@ -2094,6 +2095,69 @@ async fn client_shell_config_diagnostics_follow_keybinding_ownership() {
 }
 
 #[tokio::test]
+async fn full_render_builds_shell_metadata_once_for_multiple_metadata_only_clients() {
+    use crate::server::client_shell::SHELL_METADATA_BUILDS;
+
+    let mut server = test_headless_server();
+    let workspace = crate::workspace::Workspace::test_new("shared metadata");
+    let terminal_id = workspace
+        .terminal_id(workspace.tabs[0].root_pane)
+        .unwrap()
+        .clone();
+    server.app.state.workspaces = vec![workspace];
+    server.app.state.ensure_test_terminals();
+    server.app.state.active = Some(0);
+
+    let mut clients = Vec::new();
+    for client_id in 1..=3 {
+        let (writer, control, render) = test_client_writer();
+        assert!(
+            server.handle_server_event(ServerEvent::ClientShellConnected {
+                client_id,
+                surface_cols: 80,
+                surface_rows: 23,
+                cell_width_px: 0,
+                cell_height_px: 0,
+                pixel_mouse: false,
+                direct_graphics: false,
+                endpoint_keybindings: false,
+                mouse_capture: false,
+                surface_active: false,
+                surface_reuse: false,
+                surface_delta: false,
+                surface_scroll: false,
+                agent_focus: false,
+                writer,
+            })
+        );
+        assert!(client_shell_snapshot(&control).agents.is_empty());
+        clients.push((control, render));
+    }
+
+    let terminal = server.app.state.terminals.get_mut(&terminal_id).unwrap();
+    terminal.set_detected_state(
+        Some(crate::detect::Agent::Pi),
+        crate::detect::AgentState::Working,
+    );
+    terminal.last_agent_completion_seq = Some(13);
+
+    let before = SHELL_METADATA_BUILDS.with(std::cell::Cell::get);
+    server.render_and_stream();
+    assert_eq!(SHELL_METADATA_BUILDS.with(std::cell::Cell::get) - before, 1);
+    for (control, render) in &clients {
+        let (snapshot, completions) = client_shell_projection(control);
+        assert_eq!(snapshot.revision, 2);
+        assert_eq!(snapshot.agents.len(), 1);
+        assert_eq!(
+            completions.completions.get(&snapshot.agents[0].pane_id),
+            Some(&13)
+        );
+        assert!(render.try_recv().is_err());
+    }
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
 async fn client_shell_tab_focus_changes_only_the_source_connection() {
     let mut server = test_headless_server();
     let mut workspace = crate::workspace::Workspace::test_new("independent-tabs");
@@ -2675,6 +2739,98 @@ async fn geometry_reapply_replaces_a_controller_that_left_the_tab() {
         server.app.state.workspaces[0].test_runtimes[&second_pane].current_size(),
         stale_size
     );
+    shutdown_test_runtimes(&mut server);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn handoff_quiesces_ptys_at_the_latest_hidden_pane_size() {
+    use crate::handoff_runtime::ImportedHandoffRuntime;
+    use crate::terminal::{TerminalId, TerminalRuntime};
+
+    let mut server = test_headless_server();
+    server.background_pane_resizer = crate::pane::BackgroundPaneResizer::manual_for_test();
+    let terminal_id = TerminalId::alloc();
+    let pair = portable_pty::native_pty_system()
+        .openpty(portable_pty::PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("PTY pair");
+    let master = pair.master.as_raw_fd().expect("PTY master fd");
+    let master_fd = crate::pty::fd::duplicate_cloexec_fd(master).expect("duplicate PTY master");
+    let state = TerminalRuntime::test_with_screen_bytes(80, 24, b"").handoff_runtime_state(1);
+    let runtime = TerminalRuntime::from_handoff_fd(
+        ImportedHandoffRuntime { master_fd, state },
+        0,
+        Default::default(),
+        None,
+        server.app.event_tx.clone(),
+        server.app.render_notify.clone(),
+        server.app.render_dirty.clone(),
+    )
+    .expect("import runtime");
+    server
+        .app
+        .terminal_runtimes
+        .insert(terminal_id.clone(), runtime);
+    server.app.assume_handoff_ownership();
+    server.app.unpause_handoff_readers();
+    let runtime = server.app.terminal_runtimes.get(&terminal_id).unwrap();
+    runtime.schedule_background_resize(&server.background_pane_resizer, 36, 92, 0, 0);
+    runtime.schedule_background_resize(&server.background_pane_resizer, 35, 90, 8, 16);
+    assert_eq!(runtime.terminal_dimensions(), Some((80, 24)));
+    assert_eq!(pair.master.get_size().unwrap().cols, 80);
+
+    server
+        .pause_handoff_runtimes([&terminal_id], &mut Vec::new())
+        .unwrap();
+
+    let exported = runtime.handoff_runtime_state(1);
+    assert_eq!((exported.rows, exported.cols), (35, 90));
+    assert_eq!(runtime.terminal_dimensions(), Some((90, 35)));
+    let pty = pair.master.get_size().unwrap();
+    assert_eq!((pty.rows, pty.cols), (35, 90));
+    assert_eq!((pty.pixel_width, pty.pixel_height), (720, 560));
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
+async fn hidden_shell_tab_resizes_synchronously_when_revealed() {
+    use crate::terminal::TerminalRuntime;
+
+    let mut server = test_headless_server();
+    server.background_pane_resizer = crate::pane::BackgroundPaneResizer::manual_for_test();
+    let mut workspace = crate::workspace::Workspace::test_new("hidden-geometry");
+    let visible = workspace.tabs[0].root_pane;
+    let hidden_tab = workspace.test_add_tab(Some("hidden"));
+    let hidden = workspace.tabs[hidden_tab].root_pane;
+    for pane in [visible, hidden] {
+        workspace.insert_test_runtime(pane, TerminalRuntime::test_with_screen_bytes(80, 24, b""));
+    }
+    server.app.state.workspaces = vec![workspace];
+    server.app.state.active = Some(0);
+    server.app.state.mode = crate::app::Mode::Terminal;
+    server.app.state.pane_scrollbars = true;
+    let tab_id = server.app.public_tab_id(0, hidden_tab).unwrap();
+    let (control, _) = connect_test_shell(&mut server, 21, 100, 30);
+    let _ = control.recv().expect("snapshot");
+
+    let runtimes = &server.app.state.workspaces[0].test_runtimes;
+    assert_eq!(runtimes[&visible].terminal_dimensions(), Some((99, 30)));
+    assert_eq!(runtimes[&hidden].current_size(), (30, 99));
+    assert_eq!(runtimes[&hidden].terminal_dimensions(), Some((80, 24)));
+    runtimes[&hidden].test_process_pty_bytes(b"\x1b[?1049h");
+
+    assert!(server.focus_shell_client_on_tab(21, &tab_id));
+    assert!(server.claim_shell_tab_geometry(21, false));
+    let runtime = &server.app.state.workspaces[0].test_runtimes[&hidden];
+    assert_eq!(runtime.current_size(), (30, 100));
+    assert_eq!(runtime.terminal_dimensions(), Some((100, 30)));
+    server.background_pane_resizer.flush();
+    assert_eq!(runtime.terminal_dimensions(), Some((100, 30)));
     shutdown_test_runtimes(&mut server);
 }
 
@@ -4586,6 +4742,56 @@ fn explicit_agent_history_read_requires_idle_on_alternate_screen() {
 }
 
 #[test]
+fn primary_agent_history_read_skips_full_screen_snapshot() {
+    with_terminal_session_test_server(|server, terminal_id, _, public_pane_id| {
+        server.app.terminal_runtimes.insert(
+            terminal_id.clone(),
+            crate::terminal::TerminalRuntime::test_with_screen_bytes(
+                80,
+                24,
+                b"\x1b[?1000hprimary output",
+            ),
+        );
+        for state in [
+            crate::detect::AgentState::Working,
+            crate::detect::AgentState::Idle,
+        ] {
+            let terminal = server.app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.detected_agent = Some(crate::detect::Agent::Claude);
+            terminal.state = state;
+
+            let before = crate::pane::SCREEN_TEXT_SNAPSHOT_COUNT.with(std::cell::Cell::get);
+            let (respond_to, response_rx) = std::sync::mpsc::channel();
+            server.handle_api_request_with_shutdown_check(api::ApiRequestMessage {
+                request: api::schema::Request {
+                    id: "read".into(),
+                    method: api::schema::Method::AgentRead(api::schema::AgentReadParams {
+                        target: public_pane_id.clone(),
+                        source: api::schema::ReadSource::Recent,
+                        lines: Some(200),
+                        format: api::schema::ReadFormat::Text,
+                        strip_ansi: true,
+                    }),
+                },
+                respond_to,
+                response_write_complete: None,
+            });
+            let response: api::schema::SuccessResponse =
+                serde_json::from_str(&response_rx.try_recv().expect("immediate response")).unwrap();
+            let api::schema::ResponseResult::PaneRead { read } = response.result else {
+                panic!("expected agent history");
+            };
+            assert!(read.text.contains("primary output"));
+            assert_eq!(
+                crate::pane::SCREEN_TEXT_SNAPSHOT_COUNT.with(std::cell::Cell::get),
+                before,
+                "{state:?} read copied the full primary screen"
+            );
+        }
+    });
+}
+
+#[test]
 fn terminal_attach_disconnect_restores_client_shell_pane_size() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -5186,6 +5392,215 @@ fn changed_git_refresh_requests_headless_render() {
     });
 
     assert!(changed);
+}
+
+#[cfg(unix)]
+fn spawn_shutdown_test_pane(
+    server: &mut HeadlessServer,
+    pane: crate::layout::PaneId,
+    command: &str,
+) -> (
+    crate::terminal::TerminalId,
+    Vec<crate::platform::ShutdownProcess>,
+) {
+    let runtime = crate::terminal::TerminalRuntime::spawn_shell_command(
+        pane,
+        24,
+        80,
+        std::env::current_dir().expect("test cwd"),
+        command,
+        &crate::pane::PaneLaunchEnv::default(),
+        crate::pane::AgentDetection::Disabled,
+        0,
+        crate::terminal_theme::TerminalTheme::default(),
+        None,
+        server.app.event_tx.clone(),
+        server.app.render_notify.clone(),
+        server.app.render_dirty.clone(),
+    )
+    .expect("spawn shutdown test pane");
+    let output = crate::pane::OutputWaitSlot::default();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let background_pid = loop {
+        runtime.arm_output_wait(&output);
+        if let Some(ready) = runtime
+            .visible_text()
+            .lines()
+            .find_map(|line| line.strip_prefix("shutdown-ready:"))
+            .and_then(|pid| pid.trim().parse::<u32>().ok())
+        {
+            break ready;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "pane never reported signal readiness");
+        output.wait(remaining);
+    };
+
+    let pid = runtime.child_pid().expect("pane child PID");
+    let start_token = crate::platform::process_start_token(pid).expect("pane child identity");
+    let mut sessions = crate::platform::shutdown_session_processes(std::iter::once((
+        crate::platform::ShutdownProcessId {
+            pid,
+            start_token: Some(start_token),
+        },
+        false,
+    )));
+    let processes = sessions.pop().expect("pane session");
+    assert!(processes
+        .iter()
+        .any(|process| process.pid() == pid && process.is_alive()));
+    if background_pid != 0 {
+        assert!(processes
+            .iter()
+            .any(|process| process.pid() == background_pid && process.is_alive()));
+    }
+
+    let terminal = server.app.state.workspaces[0]
+        .terminal_id(pane)
+        .expect("test pane terminal")
+        .clone();
+    server
+        .app
+        .terminal_runtimes
+        .insert(terminal.clone(), runtime);
+    (terminal, processes)
+}
+
+#[cfg(unix)]
+fn shutdown_test_workspace(server: &mut HeadlessServer, split: bool) -> Vec<crate::layout::PaneId> {
+    let mut workspace = crate::workspace::Workspace::test_new("pane-shutdown");
+    let mut panes = vec![workspace.tabs[0].root_pane];
+    if split {
+        panes.push(workspace.test_split(ratatui::layout::Direction::Horizontal));
+    }
+    server.app.state.workspaces = vec![workspace];
+    server.app.state.active = Some(0);
+    server.app.state.selected = 0;
+    server.app.state.ensure_test_terminals();
+    panes
+}
+
+#[cfg(unix)]
+async fn next_shutdown_test_exit(server: &mut HeadlessServer) -> AppEvent {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let event = server.app.event_rx.recv().await.expect("pane exit channel");
+            if matches!(event, AppEvent::PaneDied { .. }) {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("pane should exit")
+}
+
+#[cfg(unix)]
+const SHUTDOWN_TEST_STUBBORN: &str =
+    "trap '' HUP TERM; printf 'shutdown-ready:0\\n'; exec sleep 30";
+
+#[cfg(unix)]
+const SHUTDOWN_TEST_COOPERATIVE: &str = "printf 'shutdown-ready:0\\n'; exec sleep 30";
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pane_close_returns_before_stubborn_process_exits() {
+    use crate::api::schema::{EventKind, Method, PaneTarget, Request, SuccessResponse};
+
+    let mut server = test_headless_server();
+    let pane = shutdown_test_workspace(&mut server, false)[0];
+    let public_pane = server.app.public_pane_id(0, pane).expect("public pane ID");
+    let (terminal, processes) = spawn_shutdown_test_pane(&mut server, pane, SHUTDOWN_TEST_STUBBORN);
+    let sequence = server.app.event_hub.current_sequence();
+
+    let response = server.app.handle_api_request(Request {
+        id: "close-stubborn-pane".into(),
+        method: Method::PaneClose(PaneTarget {
+            pane_id: public_pane,
+        }),
+    });
+    serde_json::from_str::<SuccessResponse>(&response).expect("close succeeds");
+    assert!(server.app.find_pane(pane).is_none());
+    assert!(server.app.terminal_runtimes.get(&terminal).is_none());
+    assert!(processes
+        .iter()
+        .any(crate::platform::ShutdownProcess::is_alive));
+
+    let exit = next_shutdown_test_exit(&mut server).await;
+    assert!(matches!(exit, AppEvent::PaneDied { pane_id, .. } if pane_id == pane));
+    server.handle_internal_event_with_forwarding(exit);
+    let pane_events: Vec<_> = server
+        .app
+        .event_hub
+        .events_after(sequence)
+        .into_iter()
+        .map(|(_, event)| event.event)
+        .filter(|kind| matches!(kind, EventKind::PaneClosed | EventKind::PaneExited))
+        .collect();
+    assert_eq!(pane_events, [EventKind::PaneClosed]);
+    assert!(processes.iter().all(|process| !process.is_alive()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_close_signals_panes_together_and_kills_background_jobs() {
+    use crate::api::schema::{Method, Request, SuccessResponse, WorkspaceCloseParams};
+
+    let mut server = test_headless_server();
+    let panes = shutdown_test_workspace(&mut server, true);
+    let slow = panes[0];
+    let fast = panes[1];
+    let (_, slow_processes) = spawn_shutdown_test_pane(
+        &mut server,
+        slow,
+        "trap '' HUP TERM; sleep 30 & printf 'shutdown-ready:%s\\n' \"$!\"; exec sleep 30",
+    );
+    let (_, fast_processes) =
+        spawn_shutdown_test_pane(&mut server, fast, SHUTDOWN_TEST_COOPERATIVE);
+    let workspace_id = server.app.public_workspace_id(0);
+
+    let response = server.app.handle_api_request(Request {
+        id: "close-workspace-batch".into(),
+        method: Method::WorkspaceClose(WorkspaceCloseParams {
+            workspace_id,
+            close_group: false,
+        }),
+    });
+    serde_json::from_str::<SuccessResponse>(&response).expect("close succeeds");
+    assert!(server.app.state.workspaces.is_empty());
+
+    let first = next_shutdown_test_exit(&mut server).await;
+    assert!(matches!(first, AppEvent::PaneDied { pane_id, .. } if pane_id == fast));
+    assert!(fast_processes.iter().all(|process| !process.is_alive()));
+    assert!(slow_processes
+        .iter()
+        .any(crate::platform::ShutdownProcess::is_alive));
+
+    server.finalize_shutdown();
+    assert!(slow_processes.iter().all(|process| !process.is_alive()));
+    assert!(fast_processes.iter().all(|process| !process.is_alive()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn server_shutdown_waits_for_pending_pane_shutdown() {
+    let mut server = test_headless_server();
+    let panes = shutdown_test_workspace(&mut server, true);
+    let (terminal, pending_processes) =
+        spawn_shutdown_test_pane(&mut server, panes[0], SHUTDOWN_TEST_STUBBORN);
+    let (_, remaining_processes) =
+        spawn_shutdown_test_pane(&mut server, panes[1], SHUTDOWN_TEST_COOPERATIVE);
+
+    server.app.shutdown_terminal_runtime(terminal);
+    assert!(pending_processes
+        .iter()
+        .any(crate::platform::ShutdownProcess::is_alive));
+    server.complete_shutdown().await.expect("server shutdown");
+    server.finalize_shutdown();
+
+    assert!(pending_processes.iter().all(|process| !process.is_alive()));
+    assert!(remaining_processes
+        .iter()
+        .all(|process| !process.is_alive()));
 }
 
 #[tokio::test]

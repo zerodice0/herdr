@@ -13,6 +13,7 @@ use super::text::truncate_end;
 use crate::app::state::Palette;
 use crate::app::AppState;
 use crate::layout::{PaneId, PaneInfo};
+use crate::pane::BackgroundPaneResizer;
 use crate::popup_size::resolve_popup_geometry;
 use crate::terminal::{TerminalRuntime, TerminalRuntimeRegistry};
 
@@ -317,25 +318,43 @@ pub(super) fn resize_tab_panes(
     tab: &crate::workspace::Tab,
     area: Rect,
     cell_size: crate::kitty_graphics::HostCellSize,
+    worker: Option<&BackgroundPaneResizer>,
 ) {
-    let multi_pane = tab.layout.pane_count() > 1;
+    let resize_pane = |pane_id, pane_inner| {
+        let Some((terminal_id, rt)) =
+            runtime_for_tab_pane(app, terminal_runtimes, workspace_index, tab, pane_id)
+        else {
+            return;
+        };
+        if app.direct_attach_resize_locks.contains(terminal_id) {
+            return;
+        }
+        if let Some(worker) = worker {
+            let inner_rect = terminal_inner_rect_for(
+                pane_inner,
+                app.pane_scrollbars && !rt.alternate_screen_active_for_resize(),
+            );
+            rt.schedule_background_resize(
+                worker,
+                inner_rect.height,
+                inner_rect.width,
+                cell_size.width_px,
+                cell_size.height_px,
+            );
+        } else {
+            let inner_rect = terminal_inner_rect(rt, pane_inner, app.pane_scrollbars);
+            rt.resize(
+                inner_rect.height,
+                inner_rect.width,
+                cell_size.width_px,
+                cell_size.height_px,
+            );
+        }
+    };
 
     if tab.zoomed {
-        let focused_id = tab.layout.focused();
-        if let Some((terminal_id, rt)) =
-            runtime_for_tab_pane(app, terminal_runtimes, workspace_index, tab, focused_id)
-        {
-            let pane_inner = pane_inner_rect(area, zoomed_pane_borders(app, multi_pane));
-            let inner_rect = terminal_inner_rect(rt, pane_inner, app.pane_scrollbars);
-            if !app.direct_attach_resize_locks.contains(terminal_id) {
-                rt.resize(
-                    inner_rect.height,
-                    inner_rect.width,
-                    cell_size.width_px,
-                    cell_size.height_px,
-                );
-            }
-        }
+        let borders = zoomed_pane_borders(app, tab.layout.pane_count() > 1);
+        resize_pane(tab.layout.focused(), pane_inner_rect(area, borders));
         return;
     }
 
@@ -345,21 +364,7 @@ pub(super) fn resize_tab_panes(
         app.pane_gaps,
         app.pane_outer_borders,
     ) {
-        let pane_inner = pane_inner_rect(info.rect, info.borders);
-
-        if let Some((terminal_id, rt)) =
-            runtime_for_tab_pane(app, terminal_runtimes, workspace_index, tab, info.id)
-        {
-            let inner_rect = terminal_inner_rect(rt, pane_inner, app.pane_scrollbars);
-            if !app.direct_attach_resize_locks.contains(terminal_id) {
-                rt.resize(
-                    inner_rect.height,
-                    inner_rect.width,
-                    cell_size.width_px,
-                    cell_size.height_px,
-                );
-            }
-        }
+        resize_pane(info.id, pane_inner_rect(info.rect, info.borders));
     }
 }
 

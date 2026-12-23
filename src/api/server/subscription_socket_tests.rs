@@ -1,9 +1,10 @@
 use super::*;
 use crate::api::schema::{
     AgentStatus, EventData, EventEnvelope, EventKind, PaneInfo, PaneReadResult, ReadFormat,
-    ReadSource,
+    ReadIntent, ReadSource,
 };
 use crate::ipc::{poll_local_stream_read_count, LocalStreamReadCount};
+use crate::pane::TestOutputWatch;
 use interprocess::local_socket::traits::Listener as _;
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicU64;
@@ -213,6 +214,16 @@ fn reply(request: ApiRequestMessage, result: ResponseResult) {
         .unwrap();
 }
 
+fn arm_read_watch(request: &ApiRequestMessage, watch: &TestOutputWatch) {
+    let Method::PaneRead(params) = &request.request.method else {
+        panic!("expected pane read");
+    };
+    let ReadIntent::Watch(slot) = &params.intent else {
+        panic!("expected a watched read");
+    };
+    watch.arm(slot);
+}
+
 fn reply_to_probe(request: ApiRequestMessage) {
     let result = match request.request.method {
         Method::PaneGet(_) => ResponseResult::PaneInfo {
@@ -315,15 +326,18 @@ fn lagging_subscription_closes_without_interrupting_other_clients() {
         "slow",
         json!([{"type": "workspace.renamed"}, output_subscription()]),
     );
+    let watch = TestOutputWatch::default();
     let probe = test.app_request();
     assert_eq!(probe.request.id, "slow:sub:1:probe");
+    arm_read_watch(&probe, &watch);
     reply_to_probe(probe);
     slow.assert_started("slow");
+    watch.notify();
     // Pause only this connection in an existing app request, rather than depending
     // on OS socket buffer sizes or sleeping to make its event cursor fall behind.
     let paused_read = test.app_request();
     assert_eq!(paused_read.request.id, "slow:sub:1:read");
-    assert!(matches!(paused_read.request.method, Method::PaneRead(_)));
+    arm_read_watch(&paused_read, &watch);
     // All five batches must finish before the held app request can time out.
     let deadline = Instant::now() + RESPONSE_TIMEOUT;
     for batch in 0..5 {

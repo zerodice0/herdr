@@ -36,18 +36,22 @@ impl App {
         self.state.switch_workspace(parent_idx);
     }
 
-    pub(crate) fn shutdown_workspace_terminal_runtimes_for_worktree_remove(
+    pub(crate) fn take_workspace_terminal_runtimes_for_worktree_remove(
         &mut self,
         ws_idx: usize,
-    ) -> Vec<crate::layout::PaneId> {
+    ) -> (
+        Vec<crate::layout::PaneId>,
+        Vec<crate::terminal::TerminalRuntime>,
+    ) {
         let mut shutdown_panes = Vec::new();
+        let mut runtimes = Vec::new();
         for pane_id in self.state.pane_ids_for_workspace(ws_idx) {
             let Some(terminal_id) = self.state.terminal_id_for_pane(ws_idx, pane_id) else {
                 continue;
             };
-            if self.terminal_runtimes.get(&terminal_id).is_none() {
+            let Some(runtime) = self.take_terminal_runtime_for_shutdown(&terminal_id) else {
                 continue;
-            }
+            };
             tracing::debug!(
                 workspace_index = ws_idx,
                 terminal_id = %terminal_id,
@@ -58,9 +62,9 @@ impl App {
                 .entry(pane_id)
                 .or_default() += 1;
             shutdown_panes.push(pane_id);
-            self.shutdown_terminal_runtime(terminal_id);
+            runtimes.push(runtime);
         }
-        shutdown_panes
+        (shutdown_panes, runtimes)
     }
 }
 

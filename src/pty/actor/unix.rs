@@ -2,7 +2,7 @@ use std::{
     collections::VecDeque,
     io::{Read, Write},
     os::fd::{AsRawFd, OwnedFd, RawFd},
-    sync::{mpsc as std_mpsc, Arc, Mutex},
+    sync::{mpsc as std_mpsc, Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -12,10 +12,8 @@ use tracing::{debug, warn};
 
 use crate::pty::fd;
 
-// Actor handle methods must call wake_actor() after queuing work. The idle
-// timeout is only a fallback for missed wakes; PTY and wake readiness drive
-// normal responsiveness.
-const ACTOR_IDLE_POLL_MS: i32 = 1000;
+// Actor handle methods must call wake_actor() after queuing work: idle polls
+// have no deadline, and dropping the last handle closes the wake pipe.
 const ACTOR_COMMAND_BUFFER: usize = 1024;
 const HANDOFF_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -84,7 +82,6 @@ enum PtyIoDataCommand {
 enum PtyIoControlCommand {
     BeginHandoff(std_mpsc::Sender<std::io::Result<()>>),
     DuplicateForHandoff(std_mpsc::Sender<std::io::Result<RawFd>>),
-    ForegroundProcessGroup(std_mpsc::Sender<Option<u32>>),
     RollbackHandoff(std_mpsc::Sender<std::io::Result<()>>),
     ReleaseAfterCommit(std_mpsc::Sender<std::io::Result<()>>),
     Shutdown,
@@ -98,6 +95,7 @@ pub(crate) struct PtyIoActorHandle {
     user_writes: Arc<Mutex<UserWriteGate>>,
     controls: Arc<Mutex<SharedPtyControls>>,
     response_order: Arc<Mutex<()>>,
+    master: Weak<std::fs::File>,
     input_guard: crate::platform::PtyInputGuard,
 }
 
@@ -305,12 +303,12 @@ impl PtyIoActorHandle {
     }
 
     pub(crate) fn foreground_process_group_id(&self) -> Option<u32> {
-        let (reply_tx, reply_rx) = std_mpsc::channel();
-        self.control_tx
-            .send(PtyIoControlCommand::ForegroundProcessGroup(reply_tx))
-            .ok()?;
-        self.wake_actor();
-        reply_rx.recv_timeout(Duration::from_secs(1)).ok()?
+        // An in-flight ioctl may still hold the file after shutdown.
+        if self.data_tx.is_closed() {
+            return None;
+        }
+        let master = self.master.upgrade()?;
+        crate::platform::foreground_process_group_id_for_tty_fd(master.as_raw_fd())
     }
 
     pub(crate) fn rollback_handoff(&self) -> std::io::Result<()> {
@@ -406,6 +404,7 @@ impl PtyIoActor {
             user_writes,
             controls: Arc::clone(&controls),
             response_order: Arc::clone(&response_order),
+            master: Arc::downgrade(&file),
             input_guard: crate::platform::PtyInputGuard::new(&file),
         };
 
@@ -519,6 +518,7 @@ impl PtyIoActorRunner {
 
             self.apply_pending_controls();
 
+            let submission_was_active = self.active_submission.is_some();
             if !self.pending_writes.is_empty() {
                 match self.flush_pending_writes_once() {
                     Ok(Some(boundary)) => self.complete_submission_boundary(boundary),
@@ -530,7 +530,8 @@ impl PtyIoActorRunner {
                 }
             }
             self.schedule_submission_enter();
-            if self.active_submission.is_none() && self.pending_handoff.is_some() {
+            if submission_was_active && self.active_submission.is_none() {
+                // Work queued behind a submission may have already spent its wake.
                 continue;
             }
 
@@ -691,11 +692,6 @@ impl PtyIoActorRunner {
                         "PTY actor must be quiesced before handoff duplication",
                     ))
                 };
-                let _ = reply.send(result);
-            }
-            PtyIoControlCommand::ForegroundProcessGroup(reply) => {
-                let result =
-                    crate::platform::foreground_process_group_id_for_tty_fd(self.file.as_raw_fd());
                 let _ = reply.send(result);
             }
             PtyIoControlCommand::RollbackHandoff(reply) => {
@@ -910,13 +906,12 @@ impl PtyIoActorRunner {
             ..
         }) = self.active_submission.as_ref()
         else {
-            return ACTOR_IDLE_POLL_MS;
+            return -1;
         };
         deadline
             .saturating_duration_since(Instant::now())
             .as_millis()
-            .max(1)
-            .min(ACTOR_IDLE_POLL_MS as u128) as i32
+            .clamp(1, i32::MAX as u128) as i32
     }
 
     fn fail_active_submission(&mut self, err: std::io::Error) {
@@ -1370,6 +1365,48 @@ mod tests {
     }
 
     #[test]
+    fn actor_closes_pty_master_while_handle_survives() {
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("PTY pair");
+        let master = pair.master.as_raw_fd().expect("PTY master fd");
+        let master = fd::duplicate_cloexec_fd(master).expect("duplicate PTY master");
+        let master_fd = unsafe { OwnedFd::from_raw_fd(master) };
+        drop(pair);
+
+        let (poll_tx, poll_rx) = std_mpsc::channel();
+        let handle = PtyIoActor::spawn_with_poll_observer(
+            PtyIoActorConfig {
+                pane_id: 1,
+                master_fd,
+                initially_quiesced: true,
+                on_read: Box::new(|_| PtyReadResult::empty()),
+                on_reader_exit: None,
+            },
+            poll_tx,
+        )
+        .expect("actor spawn");
+        poll_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("quiesced actor entered poll");
+        assert!(handle.master.upgrade().is_some());
+
+        handle.shutdown();
+        // The observer sender is dropped with the runner, after the master.
+        assert_eq!(
+            poll_rx.recv_timeout(Duration::from_secs(1)),
+            Err(std_mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(handle.master.upgrade().is_none());
+        assert_eq!(handle.foreground_process_group_id(), None);
+    }
+
+    #[test]
     fn actor_wakes_idle_poll_for_user_input() {
         let (poll_tx, poll_rx) = std_mpsc::channel();
         let (handle, mut peer, _read_rx) =
@@ -1643,6 +1680,7 @@ mod tests {
         let controls = Arc::new(Mutex::new(SharedPtyControls::default()));
         let (wake, _wake_read_fd) = test_wake_pair();
         let handle = PtyIoActorHandle {
+            master: Weak::new(),
             data_tx,
             control_tx,
             wake,
@@ -1723,6 +1761,7 @@ mod tests {
             poll_observer: None,
         };
         let handle = PtyIoActorHandle {
+            master: Weak::new(),
             data_tx,
             control_tx,
             wake: wake_pipe.writer,
@@ -1793,6 +1832,7 @@ mod tests {
             .expect("fill data queue");
         let (wake, _wake_read_fd) = test_wake_pair();
         let handle = PtyIoActorHandle {
+            master: Weak::new(),
             data_tx,
             control_tx,
             wake,

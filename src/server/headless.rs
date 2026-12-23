@@ -214,6 +214,7 @@ pub struct HeadlessServer {
     foreground_client_id: Option<u64>,
     /// Ephemeral shell connection controlling PTY geometry for each stable tab id.
     tab_geometry_controllers: HashMap<String, u64>,
+    background_pane_resizer: crate::pane::BackgroundPaneResizer,
     /// Stable tab id whose viewers may see and interact with the one terminal popup.
     popup_owner_tab_id: Option<String>,
     /// Process-local identity used to reject shell replacements from an earlier server boot.
@@ -382,6 +383,7 @@ impl HeadlessServer {
             next_client_id: 1,
             foreground_client_id: None,
             tab_geometry_controllers: HashMap::new(),
+            background_pane_resizer: Default::default(),
             popup_owner_tab_id: None,
             client_shell_boot_id: format!(
                 "{}-{}",
@@ -496,6 +498,7 @@ impl HeadlessServer {
                 needs_full_render = true;
                 crate::render_prof::event("full_render_cause.metadata_expiry");
             }
+            self.app.expire_copy_search_cache(Instant::now());
 
             // 3. Drain API requests.
             if self.drain_api_requests_with_shutdown_check() {
@@ -719,10 +722,7 @@ impl HeadlessServer {
             }
         }
 
-        // Save session on exit.
-        if self.app.policy.persist_session {
-            self.app.save_session_on_shutdown();
-        }
+        self.finalize_shutdown();
 
         info!("headless server exiting");
         Ok(())
@@ -2783,21 +2783,15 @@ impl HeadlessServer {
             return None;
         }
         let target = self.app.resolve_agent_target(&params.target).ok()?;
-        let terminal = self
-            .app
-            .state
-            .terminals
-            .values()
-            .find(|terminal| terminal.id.as_str() == target.terminal_id)?;
+        let terminal = self.app.state.terminals.get(target.terminal_id.as_str())?;
         if terminal.effective_known_agent().is_none()
             || terminal.state == crate::detect::AgentState::Idle
         {
             return None;
         }
         let runtime = self.app.terminal_runtimes.get(&terminal.id)?;
-        let (screen, snapshot) = runtime.screen_text_snapshot()?;
-        if screen != crate::ghostty::ActiveScreen::Alternate
-            || snapshot.rows.len() >= requested.min(1000) as usize
+        let (screen, rows) = runtime.screen_kind_and_rows()?;
+        if screen != crate::ghostty::ActiveScreen::Alternate || rows >= requested.min(1000) as usize
         {
             return None;
         }
@@ -2814,18 +2808,20 @@ impl HeadlessServer {
     fn alt_screen_read_spec(&self, request: &api::schema::Request) -> Option<AltScreenReadSpec> {
         use api::schema::{Method, ReadFormat, ReadIntent, ReadSource};
 
-        let (target, source, lines, format) = match &request.method {
+        let (target, source, lines, format, agent_target) = match &request.method {
             Method::AgentRead(params) => (
-                self.app.resolve_agent_target(&params.target).ok()?,
+                params.target.as_str(),
                 params.source,
                 params.lines,
                 params.format,
+                true,
             ),
             Method::PaneRead(params) if params.intent == ReadIntent::Interactive => (
-                self.app.resolve_terminal_target(&params.pane_id).ok()?,
+                params.pane_id.as_str(),
                 params.source,
                 params.lines,
                 params.format,
+                false,
             ),
             _ => return None,
         };
@@ -2835,10 +2831,18 @@ impl HeadlessServer {
             return None;
         }
         let lines = lines.unwrap_or(80).min(1000) as usize;
-        if lines == 0
-            || self
-                .terminal_attach_owners
-                .contains_key(target.terminal_id.as_str())
+        if lines == 0 {
+            return None;
+        }
+        let target = if agent_target {
+            self.app.resolve_agent_target(target)
+        } else {
+            self.app.resolve_terminal_target(target)
+        }
+        .ok()?;
+        if self
+            .terminal_attach_owners
+            .contains_key(target.terminal_id.as_str())
             || self
                 .pending_alt_screen_reads
                 .iter()
@@ -2846,25 +2850,14 @@ impl HeadlessServer {
         {
             return None;
         }
-        let terminal = self
-            .app
-            .state
-            .terminals
-            .values()
-            .find(|terminal| terminal.id.as_str() == target.terminal_id)?;
+        let terminal = self.app.state.terminals.get(target.terminal_id.as_str())?;
         if terminal.effective_known_agent().is_none()
             || terminal.state != crate::detect::AgentState::Idle
         {
             return None;
         }
         let runtime = self.app.terminal_runtimes.get(&terminal.id)?;
-        if runtime.wheel_routing() != Some(crate::pane::WheelRouting::MouseReport) {
-            return None;
-        }
-        let (screen, initial, content_seq) = runtime.screen_text_snapshot_with_seq()?;
-        if screen != crate::ghostty::ActiveScreen::Alternate || initial.rows.len() >= lines {
-            return None;
-        }
+        let (initial, content_seq) = runtime.alt_screen_harvest_snapshot(lines)?;
         Some(AltScreenReadSpec {
             terminal_id: terminal.id.clone(),
             lines,
@@ -2899,6 +2892,9 @@ impl HeadlessServer {
     }
 
     fn alt_screen_read_conflict(&self, request: &api::schema::Request) -> AltScreenReadConflict {
+        if self.pending_alt_screen_reads.is_empty() {
+            return AltScreenReadConflict::None;
+        }
         let (target, source, lines, format) = match &request.method {
             api::schema::Method::AgentRead(params) => (
                 self.app.resolve_agent_target(&params.target).ok(),
@@ -3082,12 +3078,41 @@ impl HeadlessServer {
         // bypasses drain_internal_events_with_forwarding. Headless mode disables
         // local sound playback, so sound notifications need to be forwarded here.
         let toast_before = self.app.state.toast.clone();
+        // Only skip handlers that cannot change effective agent state or pane membership.
+        // UI impact is not a read-only contract: agent.get can reconcile managed agent state.
+        use api::schema::Method;
+        let compare_pane_states = !matches!(
+            &msg.request.method,
+            Method::SessionSnapshot(_)
+                | Method::WorkspaceList(_)
+                | Method::WorkspaceGet(_)
+                | Method::TabList(_)
+                | Method::TabGet(_)
+                | Method::AgentList(_)
+                | Method::AgentRead(_)
+                | Method::AgentExplain(_)
+                | Method::PaneList(_)
+                | Method::PaneCurrent(_)
+                | Method::PaneGet(_)
+                | Method::PaneRead(_)
+                | Method::PaneLayout(_)
+                | Method::PaneProcessInfo(_)
+                | Method::PaneNeighbor(_)
+                | Method::PaneEdges(_)
+                | Method::PaneSelectionRead(_)
+                | Method::PaneCopyMotion(_)
+                | Method::PaneCopySearch(_)
+                | Method::PaneLinkResolve(_)
+                | Method::LayoutExport(_)
+                | Method::IntegrationList(_)
+                | Method::PluginLogList(_)
+        );
         let pane_states_before: Vec<(
             usize,
             crate::layout::PaneId,
             crate::detect::AgentState,
             Option<String>,
-        )> = {
+        )> = if compare_pane_states {
             let terminals = &self.app.state.terminals;
             self.app
                 .state
@@ -3109,6 +3134,8 @@ impl HeadlessServer {
                     })
                 })
                 .collect()
+        } else {
+            Vec::new()
         };
 
         self.sync_foreground_client_state();
@@ -3488,6 +3515,7 @@ fn client_pane_input_has_interaction(events: &[protocol::ClientPaneInputEvent]) 
 
 impl Drop for HeadlessServer {
     fn drop(&mut self) {
+        self.app.finish_terminal_shutdowns();
         let staged_files = self
             .clients
             .drain()

@@ -222,9 +222,26 @@ pub fn process_cwd(_pid: u32) -> Option<PathBuf> {
     None
 }
 
-/// Unsupported platform stub.
-pub fn session_processes(_child_pid: u32) -> Vec<u32> {
-    Vec::new()
+pub(crate) enum ShutdownProcess {}
+
+impl ShutdownProcess {
+    pub(crate) fn pid(&self) -> u32 {
+        match *self {}
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        match *self {}
+    }
+
+    pub(crate) fn signal(&self, _signal: Signal) {
+        match *self {}
+    }
+}
+
+pub(crate) fn shutdown_session_processes(
+    children: impl ExactSizeIterator<Item = (super::ShutdownProcessId, bool)>,
+) -> Vec<Vec<ShutdownProcess>> {
+    children.map(|_| Vec::new()).collect()
 }
 
 /// Unsupported platform stub.

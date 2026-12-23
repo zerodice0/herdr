@@ -199,6 +199,12 @@ pub enum Signal {
     Kill,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ShutdownProcessId {
+    pub(crate) pid: u32,
+    pub(crate) start_token: Option<u64>,
+}
+
 /// Why a pane runtime ended, before application persistence policy is applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChildExitReason {

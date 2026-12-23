@@ -1,5 +1,7 @@
-use crate::api::schema::{PaneInfo, ResponseResult, SessionSnapshot};
-use crate::app::App;
+use std::borrow::Cow;
+
+use crate::api::schema::{ResponseResult, SessionSnapshot};
+use crate::app::{agents::agent_info_from_pane, App};
 
 use super::responses::encode_success;
 
@@ -14,17 +16,15 @@ impl App {
     }
 
     pub(crate) fn session_snapshot(&self) -> SessionSnapshot {
-        self.session_snapshot_with_pane_info(Self::pane_info)
+        self.session_snapshot_with_scroll(true)
     }
 
+    #[cfg(test)]
     pub(crate) fn session_metadata_snapshot(&self) -> SessionSnapshot {
-        self.session_snapshot_with_pane_info(Self::pane_metadata)
+        self.session_snapshot_with_scroll(false)
     }
 
-    fn session_snapshot_with_pane_info(
-        &self,
-        pane_info: fn(&Self, usize, crate::layout::PaneId) -> Option<PaneInfo>,
-    ) -> SessionSnapshot {
+    fn session_snapshot_with_scroll(&self, include_scroll: bool) -> SessionSnapshot {
         let focused_workspace_id = self
             .state
             .active
@@ -42,22 +42,42 @@ impl App {
         let mut tabs = Vec::new();
         let mut layouts = Vec::new();
         let mut panes = Vec::new();
+        let mut agents = Vec::new();
         for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
-            workspaces.push(self.workspace_info(ws_idx));
-            for tab_idx in 0..ws.tabs.len() {
-                if let Some(tab) = self.tab_info(ws_idx, tab_idx) {
-                    tabs.push(tab);
-                }
+            let identity_cwd = ws
+                .resolved_identity_cwd_from(&self.state.terminals, &self.terminal_runtimes)
+                .unwrap_or_else(|| ws.identity_cwd.clone());
+            workspaces.push(self.workspace_info_with_cwd(ws_idx, &identity_cwd));
+            for (tab_idx, tab) in ws.tabs.iter().enumerate() {
+                let Some(info) = self.tab_info(ws_idx, tab_idx) else {
+                    continue;
+                };
                 if let Some(layout) = self.pane_layout_snapshot(ws_idx, tab_idx) {
                     layouts.push(layout);
                 }
-                panes.extend(
-                    ws.tabs[tab_idx]
-                        .layout
-                        .pane_ids()
-                        .into_iter()
-                        .filter_map(|pane_id| pane_info(self, ws_idx, pane_id)),
-                );
+                for pane_id in tab.layout.pane_ids() {
+                    let Some(projected) = self.project_pane(ws, tab, pane_id) else {
+                        continue;
+                    };
+                    let cwd = if tab_idx == 0 && pane_id == tab.root_pane {
+                        Cow::Borrowed(identity_cwd.as_path())
+                    } else {
+                        projected.cwd()
+                    };
+                    let terminal = projected.terminal;
+                    let pane = projected.into_pane_info(
+                        &ws.id,
+                        &info.tab_id,
+                        info.focused && tab.layout.focused() == pane_id,
+                        &cwd,
+                        include_scroll,
+                    );
+                    if terminal.is_agent_terminal() {
+                        agents.push(agent_info_from_pane(terminal, &pane));
+                    }
+                    panes.push(pane);
+                }
+                tabs.push(info);
             }
         }
 
@@ -71,7 +91,7 @@ impl App {
             tabs,
             panes,
             layouts,
-            agents: self.collect_agent_infos(),
+            agents,
         }
     }
 }

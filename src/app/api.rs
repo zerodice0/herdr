@@ -652,7 +652,10 @@ impl App {
             }
         };
 
-        self.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        if let Some(mut previous) = self.terminal_runtimes.insert(terminal_id.clone(), runtime) {
+            previous.stop_background_tasks();
+            self.shutdown_terminal_runtimes_in_background(vec![previous]);
+        }
         if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
             terminal.clear_agent_runtime_identity_after_respawn();
         }

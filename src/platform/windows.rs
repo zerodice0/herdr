@@ -645,7 +645,8 @@ use windows_sys::{
                 OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread,
                 TerminateProcess, CREATE_NO_WINDOW, CREATE_SUSPENDED, DETACHED_PROCESS,
                 PROCESS_BASIC_INFORMATION, PROCESS_QUERY_INFORMATION,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, THREAD_SUSPEND_RESUME,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ,
+                THREAD_SUSPEND_RESUME,
             },
         },
         UI::{
@@ -2768,13 +2769,89 @@ fn nul_terminated_utf16_to_string(buffer: &[u16]) -> String {
     String::from_utf16_lossy(&buffer[..len])
 }
 
-pub fn session_processes(child_pid: u32) -> Vec<u32> {
-    if child_pid == 0 {
-        return Vec::new();
+pub(crate) struct ShutdownProcess {
+    pid: u32,
+    handle: ProcessHandle,
+}
+
+impl ShutdownProcess {
+    fn open(pid: u32) -> Option<Self> {
+        let handle =
+            ProcessHandle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE)?;
+        Some(Self { pid, handle })
     }
 
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        let mut exit_code = 0;
+        let ok = unsafe { GetExitCodeProcess(self.handle.0, &mut exit_code) } != 0;
+        ok && exit_code == STILL_ACTIVE
+    }
+
+    pub(crate) fn signal(&self, signal: Signal) {
+        if signal != Signal::Hangup {
+            unsafe { TerminateProcess(self.handle.0, 1) };
+        }
+    }
+}
+
+pub(crate) fn shutdown_session_processes(
+    children: impl ExactSizeIterator<Item = (super::ShutdownProcessId, bool)>,
+) -> Vec<Vec<ShutdownProcess>> {
+    let roots: Vec<_> = children
+        .map(|(child, reaped)| {
+            let identity = ProcessIdentity::open(child.pid);
+            let start = identity.as_ref().and_then(ProcessIdentity::creation_time);
+            if (reaped && child.start_token.is_none())
+                || child
+                    .start_token
+                    .is_some_and(|expected| start != Some(expected))
+            {
+                return None;
+            }
+            Some((child.pid, reaped, identity, start))
+        })
+        .collect();
+    if roots.iter().all(Option::is_none) {
+        return roots.into_iter().map(|_| Vec::new()).collect();
+    }
+
+    // Hold the verified root handles and reject PIDs recycled since enumeration began.
+    const WINDOWS_EPOCH_OFFSET_100NS: u128 = 116_444_736_000_000_000;
+    let snapshot_start = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_nanos() / 100 + WINDOWS_EPOCH_OFFSET_100NS);
     let snapshot = ProcessSnapshot::new(snapshot_processes());
-    session_processes_from_snapshot(child_pid, &snapshot)
+    roots
+        .into_iter()
+        .map(|root| {
+            let Some((root_pid, reaped, _identity, root_start)) = root else {
+                return Vec::new();
+            };
+            let mut processes: Vec<_> = session_processes_from_snapshot(root_pid, &snapshot)
+                .into_iter()
+                .filter(|&pid| pid != root_pid)
+                .filter_map(ShutdownProcess::open)
+                .filter(|process| {
+                    process_creation_time(process.handle.0).is_some_and(|start| {
+                        root_start.is_none_or(|root| start >= root)
+                            && snapshot_start.is_none_or(|now| u128::from(start) <= now)
+                    })
+                })
+                .collect();
+            if !reaped {
+                processes.extend(ShutdownProcess::open(root_pid).filter(|process| {
+                    root_start
+                        .is_none_or(|start| process_creation_time(process.handle.0) == Some(start))
+                }));
+            }
+            processes
+        })
+        .collect()
 }
 
 fn session_processes_from_snapshot(child_pid: u32, snapshot: &ProcessSnapshot) -> Vec<u32> {
@@ -2791,21 +2868,7 @@ fn session_processes_from_snapshot(child_pid: u32, snapshot: &ProcessSnapshot) -
     pids
 }
 
-pub fn signal_processes(pids: &[u32], signal: Signal) {
-    if signal == Signal::Hangup {
-        return;
-    }
-
-    for &pid in pids {
-        let Some(process) = ProcessHandle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
-            continue;
-        };
-        unsafe {
-            TerminateProcess(process.0, 1);
-        }
-    }
-}
-
+#[cfg(test)]
 pub fn process_exists(pid: u32) -> bool {
     let Some(process) = ProcessHandle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
         return false;

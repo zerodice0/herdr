@@ -58,12 +58,12 @@ pub(super) fn wait_for_output(
 
     let output = crate::pane::OutputWaitSlot::default();
     let mut recheck_delay = OUTPUT_RECHECK_MIN_DELAY;
-    loop {
-        if should_stop_connection(stream, running)? {
-            crate::logging::api_wait_completed(&request_id, &params.pane_id, "client_disconnected");
-            return Ok(None);
-        }
+    if should_stop_connection(stream, running)? {
+        crate::logging::api_wait_completed(&request_id, &params.pane_id, "client_disconnected");
+        return Ok(None);
+    }
 
+    loop {
         let read_request = Request {
             id: format!("{request_id}:read"),
             method: Method::PaneRead(crate::api::schema::PaneReadParams {
@@ -119,28 +119,41 @@ pub(super) fn wait_for_output(
             ));
         }
 
-        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-            crate::logging::api_wait_timed_out(&request_id, &params.pane_id);
-            return Ok(Some(
-                serde_json::to_string(&ErrorResponse {
-                    id: request_id,
-                    error: ErrorBody {
-                        code: "timeout".into(),
-                        message: "timed out waiting for output match".into(),
-                    },
-                })
-                .unwrap(),
-            ));
-        }
+        loop {
+            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                crate::logging::api_wait_timed_out(&request_id, &params.pane_id);
+                return Ok(Some(
+                    serde_json::to_string(&ErrorResponse {
+                        id: request_id,
+                        error: ErrorBody {
+                            code: "timeout".into(),
+                            message: "timed out waiting for output match".into(),
+                        },
+                    })
+                    .unwrap(),
+                ));
+            }
 
-        let waiting_since = std::time::Instant::now();
-        let changed = output.wait(poll_wait(deadline));
-        if waiting_since.elapsed() >= OUTPUT_QUIET_INTERVAL {
-            recheck_delay = OUTPUT_RECHECK_MIN_DELAY;
-        }
-        if changed {
-            std::thread::sleep(recheck_delay.min(poll_wait(deadline)));
-            recheck_delay = (recheck_delay * 2).min(CONNECTION_POLL_INTERVAL);
+            let waiting_since = std::time::Instant::now();
+            let changed = output.wait(poll_wait(deadline));
+            if waiting_since.elapsed() >= OUTPUT_QUIET_INTERVAL {
+                recheck_delay = OUTPUT_RECHECK_MIN_DELAY;
+            }
+            if changed {
+                std::thread::sleep(recheck_delay.min(poll_wait(deadline)));
+                recheck_delay = (recheck_delay * 2).min(CONNECTION_POLL_INTERVAL);
+            }
+            if should_stop_connection(stream, running)? {
+                crate::logging::api_wait_completed(
+                    &request_id,
+                    &params.pane_id,
+                    "client_disconnected",
+                );
+                return Ok(None);
+            }
+            if changed {
+                break;
+            }
         }
     }
 }

@@ -28,6 +28,7 @@ use super::super::api_helpers::{
 };
 #[cfg(test)]
 use super::super::api_helpers::{METADATA_SOURCE_MAX_CHARS, METADATA_TTL_MAX_MS};
+use super::super::runtime::{CopySearchCache, COPY_SEARCH_CACHE_TTL};
 use super::responses::{encode_error, encode_success};
 
 impl App {
@@ -304,6 +305,15 @@ impl App {
             return pane_not_found(id, &params.pane_id);
         };
         let before = runtime.content_seq();
+        let same_terminal = self.copy_search_cache.as_ref().filter(|cache| {
+            self.state.workspaces[ws_idx].terminal_id(pane_id) == Some(&cache.terminal_id)
+        });
+        let had_cached_terminal = same_terminal.is_some();
+        if same_terminal.is_some_and(|cache| {
+            cache.revision != before || !cache.runtime_identity.ptr_eq(&runtime.content_identity())
+        }) {
+            self.copy_search_cache = None;
+        }
         if params
             .content_revision
             .is_some_and(|revision| revision != before || !before.is_multiple_of(2))
@@ -388,6 +398,9 @@ impl App {
                 }),
         };
         let after = runtime.content_seq();
+        if had_cached_terminal && after != before {
+            self.copy_search_cache = None;
+        }
         if params.content_revision.is_some() && after != before {
             return encode_error(id, "stale_content", "pane content changed");
         }
@@ -418,14 +431,52 @@ impl App {
         else {
             return pane_not_found(id, &params.pane_id);
         };
+        let Some(terminal_id) = self.state.workspaces[ws_idx].terminal_id(pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
         const MAX_QUERY_BYTES: usize = 4096;
         const MAX_RETURNED_MATCHES: usize = 1024;
+        let before = runtime.content_seq();
+        let now = std::time::Instant::now();
+        if self.copy_search_cache.as_ref().is_some_and(|cache| {
+            cache.terminal_id != *terminal_id
+                || cache.revision != before
+                || now >= cache.expires_at
+                || !cache.runtime_identity.ptr_eq(&runtime.content_identity())
+        }) {
+            self.copy_search_cache = None;
+        }
         if params.query.len() > MAX_QUERY_BYTES {
             return encode_error(id, "query_too_large", "copy search query is too large");
         }
-        let before = runtime.content_seq();
         if before != params.content_revision || !before.is_multiple_of(2) {
             return encode_error(id, "stale_content", "pane content changed");
+        }
+        if self
+            .copy_search_cache
+            .as_ref()
+            .is_some_and(|cache| runtime.copy_search_geometry() != Some(cache.text.geometry()))
+        {
+            self.copy_search_cache = None;
+        }
+        if self.copy_search_cache.is_none() && !params.query.is_empty() {
+            let snapshot = runtime.screen_text_snapshot();
+            if runtime.content_seq() != before {
+                return encode_error(id, "stale_content", "pane content changed");
+            }
+            if let Some((screen, snapshot)) = snapshot {
+                self.copy_search_cache = Some(CopySearchCache {
+                    terminal_id: terminal_id.clone(),
+                    runtime_identity: runtime.content_identity(),
+                    revision: before,
+                    expires_at: now + COPY_SEARCH_CACHE_TTL,
+                    text: crate::pane::RetainedTextSearch::new(
+                        screen,
+                        snapshot.cols,
+                        snapshot.rows,
+                    ),
+                });
+            }
         }
         let cursor = crate::pane::TerminalTextPoint {
             row: params.cursor.row,
@@ -447,17 +498,27 @@ impl App {
             PaneCopySearchDirection::Forward => crate::pane::TerminalSearchDirection::Forward,
             PaneCopySearchDirection::Backward => crate::pane::TerminalSearchDirection::Backward,
         };
-        let result = runtime.search_text_window(
-            &params.query,
-            params.query.chars().any(char::is_uppercase),
-            direction,
-            cursor,
-            previous,
-            MAX_RETURNED_MATCHES,
+        let result = self.copy_search_cache.as_mut().map_or_else(
+            crate::pane::TerminalSearchWindow::default,
+            |cache| {
+                let case_sensitive = params.query.chars().any(char::is_uppercase);
+                cache.text.search_window(
+                    params.query,
+                    case_sensitive,
+                    direction,
+                    cursor,
+                    previous,
+                    MAX_RETURNED_MATCHES,
+                )
+            },
         );
         let after = runtime.content_seq();
         if after != before || !after.is_multiple_of(2) {
+            self.copy_search_cache = None;
             return encode_error(id, "stale_content", "pane content changed");
+        }
+        if let Some(cache) = &mut self.copy_search_cache {
+            cache.expires_at = std::time::Instant::now() + COPY_SEARCH_CACHE_TTL;
         }
         let matches = result
             .matches
@@ -2778,6 +2839,171 @@ mod tests {
             },
         );
         assert!(response.contains("stale_content"));
+    }
+
+    #[tokio::test]
+    async fn api_copy_search_cached_and_uncached_navigation_agree() {
+        let (mut app, public_pane_id) = app_with_test_workspace();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        app.state.insert_test_runtime(
+            pane_id,
+            crate::terminal::TerminalRuntime::test_with_screen_bytes(24, 5, b" alpha Alpha alpha"),
+        );
+
+        let point = |col| PaneTextPoint { row: 0, col };
+        let mut params = PaneCopySearchParams {
+            pane_id: public_pane_id,
+            query: "alpha".into(),
+            direction: PaneCopySearchDirection::Forward,
+            cursor: point(0),
+            content_revision: 0,
+            previous: None,
+        };
+        let _ = app.handle_pane_copy_search("req".into(), params.clone());
+        let middle = PaneTextRange {
+            start: point(7),
+            end: point(11),
+        };
+        use PaneCopySearchDirection::{Backward, Forward};
+
+        for (direction, col, previous, expected_current) in [
+            (Forward, 0, None, 0),
+            (Backward, 0, None, 2),
+            (Forward, 20, None, 0),
+            (Backward, 20, None, 2),
+            (Forward, 0, Some(middle), 2),
+            (Backward, 20, Some(middle), 0),
+        ] {
+            params.direction = direction;
+            params.cursor = point(col);
+            params.previous = previous;
+            let cached = app.handle_pane_copy_search("req".into(), params.clone());
+            app.copy_search_cache = None;
+            let uncached = app.handle_pane_copy_search("req".into(), params.clone());
+            assert_eq!(cached, uncached);
+
+            let success: SuccessResponse = serde_json::from_str(&cached).unwrap();
+            let ResponseResult::PaneCopySearch {
+                current,
+                current_global,
+                matches,
+                total,
+                ..
+            } = success.result
+            else {
+                panic!("expected copy search response");
+            };
+            assert_eq!(total, 3);
+            assert_eq!(matches[1], middle);
+            assert_eq!(current, Some(expected_current));
+            assert_eq!(current_global, Some(u64::from(expected_current)));
+        }
+
+        for (query, expected) in [("Alpha", vec![middle]), ("", vec![])] {
+            params.query = query.into();
+            let response = app.handle_pane_copy_search("req".into(), params.clone());
+            let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+            let ResponseResult::PaneCopySearch { matches, .. } = success.result else {
+                panic!("expected copy search response");
+            };
+            assert_eq!(matches, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn api_copy_search_invalidates_on_terminal_screen_output_and_resize() {
+        use crate::terminal::TerminalRuntime;
+
+        let (mut app, public_pane_id) = app_with_test_workspace();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let other = app.state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+        let other_public_id = app.public_pane_id(0, other).unwrap();
+        let terminal_id = app.state.terminal_id_for_pane(0, pane_id).unwrap();
+        let other_id = app.state.terminal_id_for_pane(0, other).unwrap();
+        app.terminal_runtimes.insert(
+            terminal_id.clone(),
+            TerminalRuntime::test_with_screen_bytes(8, 5, b"1234567Xy"),
+        );
+        app.terminal_runtimes.insert(
+            other_id.clone(),
+            TerminalRuntime::test_with_screen_bytes(8, 5, b"Xy"),
+        );
+
+        let mut params = PaneCopySearchParams {
+            pane_id: public_pane_id,
+            query: "Xy".into(),
+            direction: PaneCopySearchDirection::Forward,
+            cursor: PaneTextPoint { row: 0, col: 0 },
+            content_revision: 0,
+            previous: None,
+        };
+        let search = |app: &mut App, params: &PaneCopySearchParams| {
+            let response = app.handle_pane_copy_search("req".into(), params.clone());
+            let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+            let ResponseResult::PaneCopySearch { matches, .. } = success.result else {
+                panic!("expected copy search response");
+            };
+            matches
+        };
+
+        let wrapped = search(&mut app, &params);
+        assert_eq!(wrapped.len(), 1);
+        assert_ne!(wrapped[0].start.row, wrapped[0].end.row);
+        let other_params = PaneCopySearchParams {
+            pane_id: other_public_id,
+            ..params.clone()
+        };
+        let other_matches = search(&mut app, &other_params);
+        assert_eq!(other_matches.len(), 1);
+        assert_eq!(other_matches[0].start, PaneTextPoint { row: 0, col: 0 });
+
+        app.terminal_runtimes.insert(
+            other_id.clone(),
+            TerminalRuntime::test_with_screen_bytes(8, 5, b" Xy"),
+        );
+        let replacement_matches = search(&mut app, &other_params);
+        assert_eq!(replacement_matches.len(), 1);
+        assert_eq!(
+            replacement_matches[0].start,
+            PaneTextPoint { row: 0, col: 1 }
+        );
+
+        let runtime = app.terminal_runtimes.get(&other_id).unwrap();
+        runtime.test_enter_alternate_screen_without_content_seq();
+        assert!(search(&mut app, &other_params).is_empty());
+        assert_eq!(search(&mut app, &params), wrapped);
+
+        let runtime = app.terminal_runtimes.get(&terminal_id).unwrap();
+        runtime.test_process_pty_bytes(b"\r\nXy");
+        let output_revision = runtime.content_seq();
+        let stale = app.handle_pane_copy_search("req".into(), params.clone());
+        assert_eq!(metadata_error_code(&stale), "stale_content");
+        assert!(app.copy_search_cache.is_none());
+
+        params.content_revision = output_revision;
+        assert_eq!(search(&mut app, &params).len(), 2);
+        let runtime = app.terminal_runtimes.get(&terminal_id).unwrap();
+        runtime.resize(5, 16, 0, 0);
+        params.content_revision = runtime.content_seq();
+        let resized = search(&mut app, &params);
+        assert_eq!(resized.len(), 2);
+        assert_eq!(resized[0].start.row, resized[0].end.row);
+        assert_eq!(resized[0].end.col, 8);
+
+        let expires_at = app.copy_search_cache.as_ref().unwrap().expires_at;
+        let just_before = expires_at - std::time::Duration::from_nanos(1);
+        assert_eq!(
+            app.next_headless_loop_deadline_with_git_refresh(just_before, false, false),
+            Some(expires_at),
+        );
+        app.expire_copy_search_cache(just_before);
+        assert!(app.copy_search_cache.is_some());
+        app.expire_copy_search_cache(expires_at);
+        assert!(app.copy_search_cache.is_none());
+
+        assert_eq!(search(&mut app, &params), resized);
+        app.shutdown_terminal_runtime(terminal_id);
+        assert!(app.copy_search_cache.is_none());
     }
 
     #[tokio::test]

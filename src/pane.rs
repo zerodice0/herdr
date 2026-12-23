@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::path::Path;
 use std::sync::{
@@ -32,6 +32,7 @@ mod kitty_keyboard;
 mod osc;
 mod output_scan;
 mod output_watch;
+mod resize;
 mod state;
 mod terminal;
 mod xtgettcap;
@@ -47,13 +48,18 @@ use self::background_agent::{AgentJobStatus, AgentJobTracker};
 pub(crate) use self::output_watch::OutputWaitSlot;
 use self::output_watch::OutputWatch;
 #[cfg(test)]
-pub(crate) use self::terminal::test_encode_key_for_app;
+pub(crate) use self::output_watch::TestOutputWatch;
+pub(crate) use self::resize::BackgroundPaneResizer;
+use self::resize::{pane_size, PaneSize, ResizeEffects, ResizeTarget};
 #[cfg(unix)]
 pub use self::terminal::InputState;
+#[cfg(test)]
+pub(crate) use self::terminal::{test_encode_key_for_app, SCREEN_TEXT_SNAPSHOT_COUNT};
 use self::terminal::{GhosttyPaneTerminal, PaneTerminal};
 pub(crate) use self::terminal::{
-    TerminalCompressionStep, TerminalDirtyPatch, TerminalDirtyPatchOutcome, TerminalReadSnapshot,
-    TerminalSearchDirection, TerminalSearchWindow, TerminalTextPoint, TerminalWordMotion,
+    RetainedTextSearch, TerminalCompressionStep, TerminalDirtyPatch, TerminalDirtyPatchOutcome,
+    TerminalReadSnapshot, TerminalSearchDirection, TerminalSearchWindow, TerminalTextPoint,
+    TerminalWordMotion,
 };
 pub use self::{
     state::PaneState,
@@ -232,10 +238,17 @@ struct PendingAgentRelease {
     until: std::time::Instant,
 }
 
-#[derive(Clone, Copy, Default)]
+pub(crate) struct PreparedPaneTerminal(Arc<PaneTerminal>);
+
+pub(crate) enum PaneInitialHistory<'a> {
+    Ansi(&'a str),
+    Prepared(PreparedPaneTerminal),
+}
+
+#[derive(Default)]
 struct SpawnInitialState<'a> {
     detected_agent: Option<Agent>,
-    history_ansi: Option<&'a str>,
+    history: Option<PaneInitialHistory<'a>>,
     windows_powershell_prompt_cwd_reporting: bool,
 }
 
@@ -977,6 +990,7 @@ fn probe_foreground_process(pid: u32, foreground_pgid: Option<u32>) -> ProcessPr
 #[allow(clippy::too_many_arguments)]
 fn spawn_basic_detection_task(
     pane_id: PaneId,
+    io: &PaneRuntimeIo,
     child_pid: Arc<AtomicU32>,
     terminal: Arc<PaneTerminal>,
     content_seq: Arc<AtomicU64>,
@@ -993,6 +1007,7 @@ fn spawn_basic_detection_task(
     let detect_reset = detect_reset_notify.clone();
     let pending_release = Arc::new(Mutex::new(None));
     let pending_release_for_task = pending_release.clone();
+    let foreground_process_group = io.foreground_process_group_probe();
 
     let handle = tokio::spawn(async move {
         let mut agent_presence = AgentDetectionPresence::from_agent(None);
@@ -1088,9 +1103,7 @@ fn spawn_basic_detection_task(
                 continue;
             }
             let lifecycle_authority_active = authority == DetectionAuthority::Hook as u8;
-            let foreground_pgid = (pid > 0)
-                .then(|| crate::detect::foreground_process_group_id(pid))
-                .flatten();
+            let foreground_pgid = (pid > 0).then(|| foreground_process_group(pid)).flatten();
             let process_group_changed =
                 foreground_group_changed(foreground_pgid, last_foreground_pgid);
             let should_check_process = pid > 0 && {
@@ -1240,8 +1253,11 @@ fn spawn_basic_detection_task(
             });
             let content = &last_detection_text.text;
             last_screen_scan_detection_content_seq = current_detection_content_seq;
-            let osc_title = terminal.agent_osc_title();
-            let osc_progress = terminal.agent_osc_progress();
+            let (osc_title, osc_progress) = if agent.is_some() && !process_exited {
+                (terminal.agent_osc_title(), terminal.agent_osc_progress())
+            } else {
+                (String::new(), String::new())
+            };
             let screen_detection = detection_update_for_publish_with_osc(
                 agent,
                 content,
@@ -1558,6 +1574,43 @@ async fn run_terminal_compression_task(
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct PaneHistorySource {
+    terminal: Arc<PaneTerminal>,
+    content_seq: Arc<AtomicU64>,
+    compression: TerminalCompressionWake,
+}
+
+#[derive(Clone)]
+pub(crate) struct PaneHistoryRevision {
+    // A respawned shell can have the same terminal ID and start its sequence at zero.
+    source: std::sync::Weak<AtomicU64>,
+    value: u64,
+}
+
+impl PaneHistorySource {
+    pub(crate) fn matches_revision(&self, revision: &PaneHistoryRevision) -> bool {
+        std::ptr::eq(Arc::as_ptr(&self.content_seq), revision.source.as_ptr())
+            && self.content_seq.load(Ordering::Acquire) == revision.value
+    }
+
+    pub(crate) fn snapshot(&self) -> (Option<String>, Option<PaneHistoryRevision>) {
+        // The terminal core serializes formatting with PTY writes. A write announced
+        // before or during formatting prevents reuse, even if we got a coherent view.
+        let before = self.content_seq.load(Ordering::Acquire);
+        let (ansi, reusable) = self.terminal.history_ansi();
+        let after = self.content_seq.load(Ordering::Acquire);
+        self.compression.wake();
+        let revision = (reusable && before.is_multiple_of(2) && before == after).then(|| {
+            PaneHistoryRevision {
+                source: Arc::downgrade(&self.content_seq),
+                value: before,
+            }
+        });
+        ((!ansi.trim().is_empty()).then_some(ansi), revision)
+    }
+}
+
 /// PTY runtime for a pane. Owns the terminal, I/O channels, and background tasks.
 /// Dropping this aborts async tasks and closes the PTY. An already-running bounded
 /// compression step may finish before releasing its terminal reference.
@@ -1565,8 +1618,10 @@ pub struct PaneRuntime {
     pane_id: PaneId,
     terminal: Arc<PaneTerminal>,
     io: PaneRuntimeIo,
-    current_size: Cell<(u16, u16, u32, u32)>,
+    current_size: Cell<PaneSize>,
+    background_resize: RefCell<Option<Arc<ResizeTarget>>>,
     child_pid: Arc<AtomicU32>,
+    child_start_token: Option<u64>,
     reported_cwd: Arc<Mutex<Option<std::path::PathBuf>>>,
     persistence_cwd: Mutex<Option<std::path::PathBuf>>,
     cwd_process_exited: Arc<AtomicBool>,
@@ -1580,12 +1635,21 @@ pub struct PaneRuntime {
     self_reported_agent_active: Arc<AtomicBool>,
     detect_reset_notify: Arc<Notify>,
     pending_release: Arc<Mutex<Option<PendingAgentRelease>>>,
-    preserve_processes_on_drop: bool,
+    shutdown_state: PaneShutdownState,
     // Task handles for deterministic shutdown
     compression: TerminalCompressionTask,
     detect_handle: Option<tokio::task::AbortHandle>,
 }
 
+#[derive(PartialEq, Eq)]
+enum PaneShutdownState {
+    Owned,
+    #[cfg(any(unix, test))]
+    Preserved,
+    Finished,
+}
+
+#[derive(Clone)]
 enum PaneRuntimeIo {
     Actor(PtyIoActorHandle),
     #[cfg(test)]
@@ -1621,6 +1685,23 @@ impl PaneRuntimeIo {
             PaneRuntimeIo::Actor(actor) => actor.foreground_process_group_id(),
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { .. } => None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn foreground_process_group_probe(&self) -> impl Fn(u32) -> Option<u32> + use<> {
+        let actor = match self {
+            PaneRuntimeIo::Actor(actor) => Some(actor.clone()),
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { .. } => None,
+        };
+        move |pid| {
+            // The pane's controlling tty is the actor's PTY. Keep the
+            // PID-based lookup for masters that cannot report its group.
+            actor
+                .as_ref()
+                .and_then(PtyIoActorHandle::foreground_process_group_id)
+                .or_else(|| crate::detect::foreground_process_group_id(pid))
         }
     }
 
@@ -1766,20 +1847,33 @@ pub enum WheelRouting {
 
 impl Drop for PaneRuntime {
     fn drop(&mut self) {
-        // Abort detection task immediately and terminate the owned session.
-        // The PTY actor shuts down before the process/session policy runs.
-        if let Some(handle) = &self.detect_handle {
-            handle.abort();
+        if self.shutdown_state != PaneShutdownState::Finished {
+            Self::prepare_shutdown_batch(std::slice::from_mut(self), |runtime| runtime).terminate();
         }
-        self.compression.abort();
-        self.io.shutdown();
-        if !self.preserve_processes_on_drop {
-            shutdown_pane_processes(
-                self.pane_id,
-                self.child_pid.load(Ordering::Acquire),
-                self.child_wait_completed.as_deref(),
-            );
-        }
+        self.output_watch.notify();
+    }
+}
+
+pub(crate) struct PaneShutdownBatch(Vec<PaneShutdown>);
+
+impl PaneShutdownBatch {
+    pub(crate) fn terminate(self) {
+        shutdown_pane_processes(self.0);
+    }
+}
+
+struct PaneShutdown {
+    pane_id: PaneId,
+    child: crate::platform::ShutdownProcessId,
+    child_wait_completed: Option<Arc<AtomicBool>>,
+    processes: Vec<crate::platform::ShutdownProcess>,
+}
+
+impl PaneShutdown {
+    fn child_wait_completed(&self) -> bool {
+        self.child_wait_completed
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 }
 
@@ -1796,80 +1890,75 @@ fn process_alive_for_shutdown(
 }
 
 fn wait_for_processes_to_exit(
-    pids: &[u32],
-    child_pid: u32,
-    child_wait_completed: Option<&AtomicBool>,
+    panes: &mut Vec<PaneShutdown>,
+    signal: crate::platform::Signal,
     timeout: std::time::Duration,
-) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        let child_wait_completed =
-            child_wait_completed.is_some_and(|flag| flag.load(Ordering::Acquire));
-        if pids.iter().all(|pid| {
-            !process_alive_for_shutdown(
-                *pid,
-                child_pid,
-                child_wait_completed,
-                crate::platform::process_exists,
-            )
-        }) {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-}
-
-fn shutdown_pane_processes(
-    pane_id: PaneId,
-    child_pid: u32,
-    child_wait_completed: Option<&AtomicBool>,
 ) {
-    if child_pid == 0 {
-        return;
-    }
+    use std::time::{Duration, Instant};
 
-    let mut pids = crate::platform::session_processes(child_pid);
-    if pids.is_empty() {
-        pids.push(child_pid);
-    }
-    pids.sort_unstable();
-    pids.dedup();
-
-    for (signal, grace) in [
-        (
-            crate::platform::Signal::Hangup,
-            std::time::Duration::from_millis(250),
-        ),
-        (
-            crate::platform::Signal::Terminate,
-            std::time::Duration::from_millis(250),
-        ),
-        (
-            crate::platform::Signal::Kill,
-            std::time::Duration::from_millis(250),
-        ),
-    ] {
-        crate::platform::signal_processes(&pids, signal);
-        if wait_for_processes_to_exit(&pids, child_pid, child_wait_completed, grace) {
+    let deadline = Instant::now() + timeout;
+    let mut interval = Duration::from_millis(1);
+    loop {
+        panes.retain_mut(|pane| {
+            let child_wait_completed = pane.child_wait_completed();
+            pane.processes.retain(|process| {
+                process_alive_for_shutdown(
+                    process.pid(),
+                    pane.child.pid,
+                    child_wait_completed,
+                    |_| process.is_alive(),
+                )
+            });
+            if !pane.processes.is_empty() {
+                return true;
+            }
             info!(
-                pane = pane_id.raw(),
-                pid = child_pid,
+                pane = pane.pane_id.raw(),
+                pid = pane.child.pid,
                 ?signal,
                 "pane session terminated"
             );
+            false
+        });
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if panes.is_empty() || remaining.is_zero() {
             return;
         }
+        std::thread::sleep(interval.min(remaining));
+        interval = (interval * 2).min(Duration::from_millis(20));
+    }
+}
+
+fn shutdown_pane_processes(mut panes: Vec<PaneShutdown>) {
+    use crate::platform::Signal;
+
+    for signal in [Signal::Hangup, Signal::Terminate, Signal::Kill] {
+        if panes.is_empty() {
+            return;
+        }
+        for pane in &panes {
+            for process in &pane.processes {
+                if process_alive_for_shutdown(
+                    process.pid(),
+                    pane.child.pid,
+                    pane.child_wait_completed(),
+                    |_| true,
+                ) {
+                    process.signal(signal);
+                }
+            }
+        }
+        wait_for_processes_to_exit(&mut panes, signal, std::time::Duration::from_millis(250));
     }
 
-    warn!(
-        pane = pane_id.raw(),
-        pid = child_pid,
-        pids = ?pids,
-        "pane session still alive after forced shutdown"
-    );
+    for pane in panes {
+        warn!(
+            pane = pane.pane_id.raw(),
+            pid = pane.child.pid,
+            pids = ?pane.processes.iter().map(crate::platform::ShutdownProcess::pid).collect::<Vec<_>>(),
+            "pane session still alive after forced shutdown"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -2297,17 +2386,57 @@ fn publish_reported_cwd(
 
 impl PaneRuntime {
     pub fn shutdown(mut self) {
+        Self::prepare_shutdown_batch(std::slice::from_mut(&mut self), |runtime| runtime)
+            .terminate();
+    }
+
+    pub(crate) fn stop_background_tasks(&mut self) {
         if let Some(handle) = self.detect_handle.take() {
             handle.abort();
         }
         self.compression.abort();
-        self.io.shutdown();
-        shutdown_pane_processes(
-            self.pane_id,
-            self.child_pid.load(Ordering::Acquire),
-            self.child_wait_completed.as_deref(),
+    }
+
+    pub(crate) fn prepare_shutdown_batch<T>(
+        runtimes: &mut [T],
+        pane: impl Fn(&mut T) -> &mut Self,
+    ) -> PaneShutdownBatch {
+        let mut targets = Vec::new();
+        for runtime in runtimes.iter_mut().map(&pane) {
+            runtime.stop_background_tasks();
+            runtime.cancel_background_resize();
+            if runtime.shutdown_state != PaneShutdownState::Owned {
+                continue;
+            }
+            let pid = runtime.child_pid.load(Ordering::Acquire);
+            if pid != 0 {
+                targets.push(PaneShutdown {
+                    pane_id: runtime.pane_id,
+                    child: crate::platform::ShutdownProcessId {
+                        pid,
+                        start_token: runtime.child_start_token,
+                    },
+                    child_wait_completed: runtime.child_wait_completed.clone(),
+                    processes: Vec::new(),
+                });
+            }
+        }
+        // Keep the masters open until every session has been identified.
+        let sessions = crate::platform::shutdown_session_processes(
+            targets
+                .iter()
+                .map(|pane| (pane.child, pane.child_wait_completed())),
         );
-        self.preserve_processes_on_drop = true;
+        for (target, processes) in targets.iter_mut().zip(sessions) {
+            target.processes = processes;
+        }
+        for runtime in runtimes.iter_mut().map(pane) {
+            if runtime.shutdown_state != PaneShutdownState::Finished {
+                runtime.io.shutdown();
+                runtime.shutdown_state = PaneShutdownState::Finished;
+            }
+        }
+        PaneShutdownBatch(targets)
     }
 
     #[cfg(unix)]
@@ -2328,12 +2457,12 @@ impl PaneRuntime {
             handle.abort();
         }
         self.compression.abort();
-        self.preserve_processes_on_drop = true;
+        self.shutdown_state = PaneShutdownState::Preserved;
     }
 
     #[cfg(unix)]
     pub fn assume_handoff_ownership(&mut self) {
-        self.preserve_processes_on_drop = false;
+        self.shutdown_state = PaneShutdownState::Owned;
     }
 
     #[cfg(unix)]
@@ -2440,6 +2569,27 @@ impl PaneRuntime {
         )
     }
 
+    pub(crate) fn prepare_initial_history(
+        rows: u16,
+        cols: u16,
+        scrollback_limit_bytes: usize,
+        host_terminal_theme: crate::terminal_theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        shell_config: PaneShellConfig<'_>,
+        ansi: &str,
+    ) -> std::io::Result<PreparedPaneTerminal> {
+        let terminal = GhosttyPaneTerminal::prepare_spawn(
+            rows,
+            cols,
+            scrollback_limit_bytes,
+            host_terminal_theme,
+            host_terminal_appearance,
+            uses_windows_powershell_pane_shell(shell_config),
+            Some(ansi),
+        )?;
+        Ok(PreparedPaneTerminal(Arc::new(PaneTerminal::new(terminal))))
+    }
+
     // Runtime construction needs to thread PTY size, environment, theme, and render hooks together.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_with_initial_history(
@@ -2452,7 +2602,7 @@ impl PaneRuntime {
         host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
         shell_config: PaneShellConfig<'_>,
         launch_env: &PaneLaunchEnv,
-        initial_history_ansi: Option<&str>,
+        history: Option<PaneInitialHistory<'_>>,
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
         render_dirty: Arc<RenderSignal>,
@@ -2477,7 +2627,7 @@ impl PaneRuntime {
             "failed to spawn shell",
             SpawnInitialState {
                 detected_agent: None,
-                history_ansi: initial_history_ansi,
+                history,
                 windows_powershell_prompt_cwd_reporting,
             },
             AgentDetection::Enabled,
@@ -2628,6 +2778,9 @@ impl PaneRuntime {
         }
         let terminal = Arc::new(PaneTerminal::new(pane_terminal));
         let compression = TerminalCompressionTask::spawn(pane_id, terminal.clone());
+        let child_start_token = (child_pid != 0)
+            .then(|| crate::platform::process_start_token(child_pid))
+            .flatten();
         let child_pid = Arc::new(AtomicU32::new(child_pid));
         let reported_cwd = Arc::new(Mutex::new(None));
         let cwd_process_exited = Arc::new(AtomicBool::new(false));
@@ -2730,6 +2883,7 @@ impl PaneRuntime {
         let self_reported_agent_active = Arc::new(AtomicBool::new(program_status.is_some()));
         let (detect_handle, detect_reset_notify, pending_release) = spawn_basic_detection_task(
             pane_id,
+            &io,
             child_pid.clone(),
             terminal.clone(),
             content_seq.clone(),
@@ -2744,7 +2898,9 @@ impl PaneRuntime {
             terminal,
             io,
             current_size: Cell::new((rows, cols, cell_width_px, cell_height_px)),
+            background_resize: RefCell::default(),
             child_pid,
+            child_start_token,
             reported_cwd,
             persistence_cwd: Mutex::new(None),
             cwd_process_exited,
@@ -2758,7 +2914,7 @@ impl PaneRuntime {
             self_reported_agent_active,
             detect_reset_notify,
             pending_release,
-            preserve_processes_on_drop: true,
+            shutdown_state: PaneShutdownState::Preserved,
             compression,
             detect_handle: Some(detect_handle),
         })
@@ -2784,23 +2940,25 @@ impl PaneRuntime {
         crate::logging::pane_spawn_started(pane_id.raw(), rows, cols, scrollback_limit_bytes);
 
         let (response_tx, _response_rx) = mpsc::channel::<Bytes>(1);
-        let mut terminal = crate::ghostty::Terminal::new(cols, rows, scrollback_limit_bytes)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        if crate::kitty_graphics::is_enabled() {
-            terminal
-                .enable_kitty_graphics()
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-        }
-        let pane_terminal = GhosttyPaneTerminal::new(terminal, response_tx.clone())?;
-        pane_terminal.apply_host_terminal_theme(host_terminal_theme);
-        let _ = pane_terminal.apply_host_terminal_appearance(host_terminal_appearance);
-        pane_terminal.set_windows_powershell_prompt_cwd_reporting(
-            initial_state.windows_powershell_prompt_cwd_reporting,
-        );
-        if let Some(ansi) = initial_state.history_ansi {
-            pane_terminal.seed_history_ansi(ansi);
-        }
-        let terminal = Arc::new(PaneTerminal::new(pane_terminal));
+        let terminal = match initial_state.history {
+            Some(PaneInitialHistory::Prepared(prepared)) => prepared.0,
+            history => {
+                let ansi = match history {
+                    Some(PaneInitialHistory::Ansi(ansi)) => Some(ansi),
+                    _ => None,
+                };
+                let terminal = GhosttyPaneTerminal::prepare_spawn(
+                    rows,
+                    cols,
+                    scrollback_limit_bytes,
+                    host_terminal_theme,
+                    host_terminal_appearance,
+                    initial_state.windows_powershell_prompt_cwd_reporting,
+                    ansi,
+                )?;
+                Arc::new(PaneTerminal::new(terminal))
+            }
+        };
         let compression = TerminalCompressionTask::spawn(pane_id, terminal.clone());
         let kitty_keyboard_flags = Arc::new(AtomicU16::new(0));
         let content_write_lock = Arc::new(Mutex::new(()));
@@ -2809,7 +2967,9 @@ impl PaneRuntime {
             .inspect_err(|err| error!(pane = pane_id.raw(), err = %err, "{spawn_error_message}"))?;
 
         // --- Child watcher task ---
-        let child_pid = Arc::new(AtomicU32::new(0));
+        let pid = spawned.child.process_id();
+        let child_start_token = pid.and_then(crate::platform::process_start_token);
+        let child_pid = Arc::new(AtomicU32::new(pid.unwrap_or(0)));
         let reported_cwd = Arc::new(Mutex::new(None));
         let child_wait_completed = Arc::new(AtomicBool::new(false));
         let content_seq = Arc::new(AtomicU64::new(0));
@@ -2818,12 +2978,10 @@ impl PaneRuntime {
         let detection_authority = Arc::new(AtomicU8::new(DetectionAuthority::Process as u8));
         let self_reported_agent_active = Arc::new(AtomicBool::new(false));
         {
-            let child_pid = child_pid.clone();
             let child_wait_completed = child_wait_completed.clone();
             let events = events.clone();
             let child = spawned.child;
-            if let Some(pid) = child.process_id() {
-                child_pid.store(pid, Ordering::Release);
+            if let Some(pid) = pid {
                 crate::logging::pane_spawned(pane_id.raw(), pid);
             }
             tokio::spawn(async move {
@@ -2932,7 +3090,6 @@ impl PaneRuntime {
         let (detect_handle, detect_reset_notify, pending_release) = if agent_detection
             == AgentDetection::Enabled
         {
-            use crate::detect;
             use std::time::{Duration, Instant};
 
             const TICK_UNIDENTIFIED: Duration = Duration::from_millis(500);
@@ -2952,6 +3109,10 @@ impl PaneRuntime {
             let detect_reset = detect_reset_notify.clone();
             let pending_release = Arc::new(Mutex::new(None));
             let pending_release_for_task = pending_release.clone();
+            #[cfg(unix)]
+            let foreground_process_group = io.foreground_process_group_probe();
+            #[cfg(not(unix))]
+            let foreground_process_group = crate::detect::foreground_process_group_id;
 
             let handle = tokio::spawn(async move {
                 let mut agent_presence =
@@ -3096,7 +3257,7 @@ impl PaneRuntime {
                     let foreground_observation_due = true;
                     let foreground_pgid = match (pid, foreground_observation_due) {
                         (0, _) => None,
-                        (_, true) => detect::foreground_process_group_id(pid),
+                        (_, true) => foreground_process_group(pid),
                         _ => last_foreground_pgid,
                     };
                     #[cfg(windows)]
@@ -3283,8 +3444,11 @@ impl PaneRuntime {
                         });
                     let content = &last_detection_text.text;
                     last_screen_scan_detection_content_seq = current_detection_content_seq;
-                    let osc_title = terminal.agent_osc_title();
-                    let osc_progress = terminal.agent_osc_progress();
+                    let (osc_title, osc_progress) = if agent.is_some() && !process_exited {
+                        (terminal.agent_osc_title(), terminal.agent_osc_progress())
+                    } else {
+                        (String::new(), String::new())
+                    };
                     let screen_detection = detection_update_for_publish_with_osc(
                         agent,
                         content,
@@ -3375,7 +3539,9 @@ impl PaneRuntime {
             terminal,
             io,
             current_size: Cell::new((rows, cols, 0, 0)),
+            background_resize: RefCell::default(),
             child_pid,
+            child_start_token,
             reported_cwd,
             persistence_cwd: Mutex::new(None),
             cwd_process_exited: child_wait_completed.clone(),
@@ -3389,7 +3555,7 @@ impl PaneRuntime {
             self_reported_agent_active,
             detect_reset_notify,
             pending_release,
-            preserve_processes_on_drop: false,
+            shutdown_state: PaneShutdownState::Owned,
             compression,
             detect_handle,
         })
@@ -3435,6 +3601,7 @@ impl PaneRuntime {
         self.terminal.accept_reported_shell_return(observed_at)
     }
 
+    /// A hidden pane's wanted geometry can be newer than its terminal grid.
     pub(crate) fn current_size(&self) -> (u16, u16) {
         let (rows, cols, _, _) = self.current_size.get();
         (rows, cols)
@@ -3449,34 +3616,53 @@ impl PaneRuntime {
         self.content_seq.load(Ordering::Acquire)
     }
 
-    /// Resize if the dimensions actually changed.
+    pub(crate) fn content_identity(&self) -> std::sync::Weak<AtomicU64> {
+        Arc::downgrade(&self.content_seq)
+    }
+
+    /// Apply the current geometry immediately, including a pending resize to the same size.
     pub fn resize(&self, rows: u16, cols: u16, cell_width_px: u32, cell_height_px: u32) {
-        let rows = rows.max(MIN_PANE_ROWS);
-        let cols = cols.max(MIN_PANE_COLS);
-        let size = (rows, cols, cell_width_px, cell_height_px);
-        if self.current_size.get() == size {
+        let size = pane_size(rows, cols, cell_width_px, cell_height_px);
+        let previous = self.current_size.replace(size);
+        if let Some(target) = self.background_resize.take() {
+            target.finish(Some(size));
+        } else if previous != size {
+            let guard = self
+                .content_write_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            ResizeEffects::for_runtime(self).apply(size, guard);
+        }
+    }
+
+    pub(crate) fn schedule_background_resize(
+        &self,
+        worker: &BackgroundPaneResizer,
+        rows: u16,
+        cols: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) {
+        let size = pane_size(rows, cols, cell_width_px, cell_height_px);
+        let previous = self.current_size.get();
+        if previous == size {
             return;
         }
-        self.current_size.set(size);
-        let _content_write_guard = match self.content_write_lock.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
+        let Some(queue) = worker.queue() else {
+            self.resize(rows, cols, cell_width_px, cell_height_px);
+            return;
         };
-        self.content_seq.fetch_add(1, Ordering::AcqRel);
-        let terminal_responses = self
-            .terminal
-            .resize(rows, cols, cell_width_px, cell_height_px);
-        self.content_seq.fetch_add(1, Ordering::Release);
-        drop(_content_write_guard);
-        self.compression.wake();
-        mark_detection_content_changed(&self.detection_content_seq);
-        self.io.resize(
-            rows,
-            cols,
-            cell_width_px,
-            cell_height_px,
-            terminal_responses,
-        );
+        self.current_size.set(size);
+        self.background_resize
+            .borrow_mut()
+            .get_or_insert_with(|| Arc::new(ResizeTarget::new(self, queue, previous)))
+            .schedule(queue, size);
+    }
+
+    fn cancel_background_resize(&mut self) {
+        if let Some(target) = self.background_resize.get_mut().take() {
+            target.finish(None);
+        }
     }
 
     #[cfg(unix)]
@@ -3489,12 +3675,14 @@ impl PaneRuntime {
     /// Scroll up by N lines (into scrollback history).
     pub fn scroll_up(&self, lines: usize) {
         self.terminal.scroll_up(lines);
+        self.output_watch.notify();
         self.compression.wake();
     }
 
     /// Scroll down by N lines (toward live output).
     pub fn scroll_down(&self, lines: usize) {
         self.terminal.scroll_down(lines);
+        self.output_watch.notify();
         self.compression.wake();
     }
 
@@ -3507,6 +3695,7 @@ impl PaneRuntime {
         let result = self.terminal.clear_screen();
         self.content_seq.fetch_add(1, Ordering::Release);
         drop(guard);
+        self.output_watch.notify();
         self.compression.wake();
         mark_detection_content_changed(&self.detection_content_seq);
         result
@@ -3515,12 +3704,14 @@ impl PaneRuntime {
     /// Reset scroll to live view (offset = 0).
     pub fn scroll_reset(&self) {
         self.terminal.scroll_reset();
+        self.output_watch.notify();
         self.compression.wake();
     }
 
     /// Set scrollback offset measured from the live bottom of the terminal.
     pub fn set_scroll_offset_from_bottom(&self, lines: usize) {
         self.terminal.set_scroll_offset_from_bottom(lines);
+        self.output_watch.notify();
         self.compression.wake();
     }
 
@@ -3528,28 +3719,15 @@ impl PaneRuntime {
         self.terminal.scroll_metrics()
     }
 
-    pub(crate) fn search_text_window(
-        &self,
-        query: &str,
-        case_sensitive: bool,
-        direction: crate::pane::TerminalSearchDirection,
-        cursor: crate::pane::TerminalTextPoint,
-        previous: Option<(
-            crate::pane::TerminalTextPoint,
-            crate::pane::TerminalTextPoint,
-        )>,
-        limit: usize,
-    ) -> crate::pane::TerminalSearchWindow {
-        let result = self.terminal.search_text_window(
-            query,
-            case_sensitive,
-            direction,
-            cursor,
-            previous,
-            limit,
-        );
-        self.compression.wake();
-        result
+    pub(crate) fn copy_search_geometry(&self) -> Option<(crate::ghostty::ActiveScreen, u16)> {
+        self.terminal.copy_search_geometry()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_enter_alternate_screen_without_content_seq(&self) {
+        let (tx, _rx) = mpsc::channel(1);
+        self.terminal
+            .process_pty_bytes(self.pane_id, 0, b"\x1b[?1049h", &tx);
     }
 
     pub(crate) fn word_motion_target(
@@ -3604,6 +3782,10 @@ impl PaneRuntime {
 
     pub fn alternate_screen_active(&self) -> bool {
         self.terminal.alternate_screen_active()
+    }
+
+    pub(crate) fn alternate_screen_active_for_resize(&self) -> bool {
+        self.terminal.ghostty.alternate_screen_active_for_resize()
     }
 
     pub fn cursor_state(&self, area: Rect, show_cursor: bool) -> Option<TerminalCursorState> {
@@ -3672,6 +3854,7 @@ impl PaneRuntime {
         result
     }
 
+    #[cfg(any(unix, test))]
     pub fn recent_unwrapped_ansi(&self, lines: usize) -> String {
         let result = self.terminal.recent_unwrapped_ansi(lines);
         self.compression.wake();
@@ -3684,9 +3867,18 @@ impl PaneRuntime {
         result
     }
 
+    #[cfg(any(unix, test))]
     pub fn snapshot_history(&self) -> Option<String> {
         let ansi = self.recent_unwrapped_ansi(usize::MAX);
         (!ansi.trim().is_empty()).then_some(ansi)
+    }
+
+    pub(crate) fn history_source(&self) -> PaneHistorySource {
+        PaneHistorySource {
+            terminal: Arc::clone(&self.terminal),
+            content_seq: Arc::clone(&self.content_seq),
+            compression: self.compression.notifier(),
+        }
     }
 
     pub fn extract_selection(&self, selection: &crate::selection::Selection) -> Option<String> {
@@ -3845,15 +4037,22 @@ impl PaneRuntime {
         self.terminal.wheel_routing()
     }
 
+    pub(crate) fn screen_kind_and_rows(&self) -> Option<(crate::ghostty::ActiveScreen, usize)> {
+        self.terminal.screen_kind_and_rows()
+    }
+
     pub(crate) fn screen_text_snapshot(
         &self,
+        alt_harvest_limit: Option<usize>,
     ) -> Option<(
         crate::ghostty::ActiveScreen,
         u16,
         Vec<crate::ghostty::ScreenTextRow>,
     )> {
-        let result = self.terminal.screen_text_snapshot();
-        self.compression.wake();
+        let result = self.terminal.capture_screen_text(alt_harvest_limit);
+        if result.is_some() {
+            self.compression.wake();
+        }
         result
     }
 
@@ -4040,6 +4239,7 @@ impl PaneRuntime {
         let (events, receiver) = mpsc::channel(8);
         let (handle, reset, release) = spawn_basic_detection_task(
             self.pane_id,
+            &self.io,
             self.child_pid.clone(),
             self.terminal.clone(),
             self.content_seq.clone(),
@@ -4183,7 +4383,9 @@ impl PaneRuntime {
                     resize_tx,
                 },
                 current_size: Cell::new((rows, cols, 0, 0)),
+                background_resize: RefCell::default(),
                 child_pid: Arc::new(AtomicU32::new(0)),
+                child_start_token: None,
                 reported_cwd: Arc::new(Mutex::new(None)),
                 persistence_cwd: Mutex::new(None),
                 cwd_process_exited: Arc::new(AtomicBool::new(false)),
@@ -4197,7 +4399,7 @@ impl PaneRuntime {
                 self_reported_agent_active: Arc::new(AtomicBool::new(false)),
                 detect_reset_notify: Arc::new(Notify::new()),
                 pending_release: Arc::new(Mutex::new(None)),
-                preserve_processes_on_drop: true,
+                shutdown_state: PaneShutdownState::Preserved,
                 compression,
                 detect_handle: Some(tokio::spawn(async {}).abort_handle()),
             },
@@ -4682,6 +4884,129 @@ mod tests {
     #[test]
     fn shutdown_liveness_treats_missing_process_as_gone() {
         assert!(!process_alive_for_shutdown(43, 42, false, |_| false));
+    }
+
+    #[cfg(unix)]
+    fn ready_shutdown_runtime(command: &str) -> (PaneRuntime, u32) {
+        let (events, _receiver) = mpsc::channel(32);
+        let runtime = PaneRuntime::spawn_shell_command(
+            PaneId::from_raw(42),
+            24,
+            80,
+            std::env::current_dir().expect("test cwd"),
+            command,
+            &PaneLaunchEnv::default(),
+            AgentDetection::Disabled,
+            0,
+            crate::terminal_theme::TerminalTheme::default(),
+            None,
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        )
+        .expect("spawn shutdown test pane");
+        let watch = OutputWaitSlot::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            runtime.arm_output_wait(&watch);
+            if let Some(pid) = runtime
+                .visible_text()
+                .lines()
+                .find_map(|line| line.strip_prefix("ready:"))
+                .and_then(|pid| pid.trim().parse().ok())
+            {
+                return (runtime, pid);
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "pane never reported signal readiness");
+            watch.wait(remaining);
+        }
+    }
+
+    #[cfg(unix)]
+    fn capture_shutdown_test_session(
+        runtime: &PaneRuntime,
+    ) -> Vec<crate::platform::ShutdownProcess> {
+        let child = crate::platform::ShutdownProcessId {
+            pid: runtime.child_pid().expect("pane child PID"),
+            start_token: runtime.child_start_token,
+        };
+        crate::platform::shutdown_session_processes(std::iter::once((child, false)))
+            .pop()
+            .expect("pane session")
+    }
+
+    #[cfg(unix)]
+    fn assert_shutdown_test_session_exited(processes: Vec<crate::platform::ShutdownProcess>) {
+        let mut alive = Vec::new();
+        for process in processes {
+            if process.is_alive() {
+                alive.push(process.pid());
+                process.signal(crate::platform::Signal::Kill);
+            }
+        }
+        assert!(
+            alive.is_empty(),
+            "shutdown left session processes alive: {alive:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shuts_down_pane_when_start_token_is_unavailable() {
+        let (mut runtime, _) =
+            ready_shutdown_runtime("trap '' HUP TERM; printf 'ready:0\\n'; exec sleep 30");
+        let processes = capture_shutdown_test_session(&runtime);
+        assert_eq!(processes.len(), 1);
+        runtime.child_start_token = None;
+
+        runtime.shutdown();
+
+        assert_shutdown_test_session_exited(processes);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shuts_down_session_when_pane_child_is_not_its_leader() {
+        let (mut runtime, member) = ready_shutdown_runtime(
+            "trap '' HUP TERM; sleep 30 & printf 'ready:%s\\n' \"$!\"; exec sleep 30",
+        );
+        let leader = runtime.child_pid().expect("pane session leader");
+        let processes = capture_shutdown_test_session(&runtime);
+        assert_ne!(leader, member);
+        assert!(processes.iter().any(|process| process.pid() == leader));
+        assert!(processes.iter().any(|process| process.pid() == member));
+        runtime.child_pid = Arc::new(AtomicU32::new(member));
+        runtime.child_start_token =
+            Some(crate::platform::process_start_token(member).expect("session member start token"));
+        runtime.child_wait_completed = None;
+
+        runtime.shutdown();
+
+        assert_shutdown_test_session_exited(processes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_does_not_target_other_members_of_the_server_session() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn child in server session");
+        let id = crate::platform::ShutdownProcessId {
+            pid: child.id(),
+            start_token: crate::platform::process_start_token(child.id()),
+        };
+        let targets = crate::platform::shutdown_session_processes(std::iter::once((id, false)));
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let pids: Vec<_> = targets
+            .into_iter()
+            .flatten()
+            .map(|process| process.pid())
+            .collect();
+        assert_eq!(pids, [id.pid]);
     }
 
     #[cfg(unix)]
@@ -5540,7 +5865,9 @@ mod tests {
                 resize_tx,
             },
             current_size: Cell::new((80, 24, 0, 0)),
+            background_resize: RefCell::default(),
             child_pid: Arc::new(AtomicU32::new(0)),
+            child_start_token: None,
             reported_cwd: Arc::new(Mutex::new(None)),
             child_wait_completed: None,
             kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
@@ -5551,7 +5878,7 @@ mod tests {
             detection_authority: Arc::new(AtomicU8::new(DetectionAuthority::Process as u8)),
             detect_reset_notify: Arc::new(Notify::new()),
             pending_release: Arc::new(Mutex::new(None)),
-            preserve_processes_on_drop: true,
+            shutdown_state: PaneShutdownState::Preserved,
             compression,
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
         };
@@ -5581,7 +5908,9 @@ mod tests {
                 resize_tx,
             },
             current_size: Cell::new((80, 24, 0, 0)),
+            background_resize: RefCell::default(),
             child_pid: Arc::new(AtomicU32::new(0)),
+            child_start_token: None,
             reported_cwd: Arc::new(Mutex::new(None)),
             child_wait_completed: None,
             kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
@@ -5592,7 +5921,7 @@ mod tests {
             detection_authority: Arc::new(AtomicU8::new(DetectionAuthority::Process as u8)),
             detect_reset_notify: Arc::new(Notify::new()),
             pending_release: Arc::new(Mutex::new(None)),
-            preserve_processes_on_drop: true,
+            shutdown_state: PaneShutdownState::Preserved,
             compression,
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
         };

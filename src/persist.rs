@@ -16,7 +16,8 @@ pub(crate) use self::restore::restored_worktree_space_membership;
 #[cfg(unix)]
 pub use self::restore::{handoff_pane_aliases, restore_handoff};
 pub use self::snapshot::{
-    capture, capture_history, DirectionSnapshot, LayoutSnapshot, SessionHistorySnapshot,
-    SessionSnapshot, TabSnapshot, WorkspaceSnapshot,
+    capture, DirectionSnapshot, LayoutSnapshot, SessionHistorySnapshot, SessionSnapshot,
+    TabSnapshot, WorkspaceSnapshot,
 };
+pub(crate) use self::snapshot::{capture_history_sources, SessionHistorySources};
 pub(crate) use self::writer::SessionWriter;

@@ -1,7 +1,7 @@
 use std::{
     collections::{HashSet, VecDeque},
     io::{Read, Write},
-    os::fd::RawFd,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     path::PathBuf,
     process::{Command, Stdio},
     sync::OnceLock,
@@ -9,7 +9,9 @@ use std::{
 
 pub(super) const REMOTE_BRIDGE_CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
 
-use super::{ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess, Signal};
+use super::{
+    ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess, ShutdownProcessId, Signal,
+};
 
 mod clipboard;
 
@@ -656,9 +658,8 @@ pub fn foreground_process_group_id(child_pid: u32) -> Option<u32> {
     // The (comm) field can contain spaces and parens, so we find the last ')' first.
     let stat = std::fs::read_to_string(format!("/proc/{child_pid}/stat")).ok()?;
     let rest = stat.get(stat.rfind(')')? + 2..)?;
-    let fields: Vec<&str> = rest.split_whitespace().collect();
     // After (comm): state(0) ppid(1) pgrp(2) session(3) tty_nr(4) tpgid(5)
-    let tpgid: i32 = fields.get(5)?.parse().ok()?;
+    let tpgid: i32 = rest.split_whitespace().nth(5)?.parse().ok()?;
     (tpgid > 0).then_some(tpgid as u32)
 }
 
@@ -701,13 +702,13 @@ fn process_job_stat(pid: u32) -> Option<ProcessJobStat> {
 
 fn process_job_stat_from_stat(stat: &str) -> Option<ProcessJobStat> {
     let rest = stat.get(stat.rfind(')')? + 2..)?;
-    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let mut fields = rest.split_whitespace();
     // After (comm): state(0) ppid(1) pgrp(2) session(3) ... starttime(19)
     Some(ProcessJobStat {
-        state: fields.first()?.chars().next()?,
-        pgrp: fields.get(2)?.parse().ok()?,
-        session: fields.get(3)?.parse().ok()?,
-        start_time: fields.get(19)?.parse().ok()?,
+        state: fields.next()?.chars().next()?,
+        pgrp: fields.nth(1)?.parse().ok()?,
+        session: fields.next()?.parse().ok()?,
+        start_time: fields.nth(15)?.parse().ok()?,
     })
 }
 
@@ -798,37 +799,166 @@ pub fn process_agent_hint(pid: u32) -> Option<crate::detect::Agent> {
     super::parse_agent_env_hint(&environ)
 }
 
-pub fn session_processes(child_pid: u32) -> Vec<u32> {
-    let Some(session_id) = process_session_id(child_pid) else {
-        return Vec::new();
-    };
-
-    let mut pids = Vec::new();
-    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let file_name = entry.file_name();
-        let Some(pid_str) = file_name.to_str() else {
-            continue;
-        };
-        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-
-        let Ok(pid) = pid_str.parse::<u32>() else {
-            continue;
-        };
-        if process_session_id(pid) == Some(session_id) {
-            pids.push(pid);
-        }
-    }
-    pids
+pub(crate) struct ShutdownProcess {
+    id: ShutdownProcessId,
+    pidfd: Option<OwnedFd>,
 }
 
-pub fn signal_processes(pids: &[u32], signal: Signal) {
-    let sig = match signal {
+impl ShutdownProcess {
+    fn capture(id: ShutdownProcessId) -> Option<Self> {
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, id.pid, 0) };
+        let process = Self {
+            id,
+            pidfd: (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as RawFd) }),
+        };
+        // The numeric PID may have changed between reading stat and opening the pidfd.
+        (process.pidfd.is_none() || id.start_token.is_none() || process.matches_live_process())
+            .then_some(process)
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.id.pid
+    }
+
+    fn matches_live_process(&self) -> bool {
+        match process_job_stat(self.id.pid) {
+            Some(stat) => {
+                !matches!(stat.state, 'Z' | 'X' | 'x')
+                    && self
+                        .id
+                        .start_token
+                        .is_none_or(|start| start == stat.start_time)
+            }
+            None => self.id.start_token.is_none() && process_exists(self.id.pid),
+        }
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        if let Some(pidfd) = &self.pidfd {
+            if let Ok(exited) = super::poll_fd_readable(pidfd.as_raw_fd(), 0) {
+                return !exited;
+            }
+        }
+        self.matches_live_process()
+    }
+
+    pub(crate) fn signal(&self, signal: Signal) {
+        if let Some(pidfd) = &self.pidfd {
+            let result = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    pidfd.as_raw_fd(),
+                    native_signal(signal),
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            };
+            if result == 0
+                || !matches!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ENOSYS | libc::EPERM)
+                )
+            {
+                return;
+            }
+        }
+        if self.matches_live_process() {
+            signal_processes(&[self.id.pid], signal);
+        }
+    }
+}
+
+fn shutdown_session_id(child: ShutdownProcessId, reaped: bool) -> Option<i32> {
+    let pid = i32::try_from(child.pid).ok()?;
+    let stat = process_job_stat(child.pid);
+    let sid = stat.map_or_else(|| unsafe { libc::getsid(pid) }, |stat| stat.session);
+    if sid <= 0 {
+        // A leader's session can outlive the leader itself.
+        return Some(pid);
+    }
+    if (reaped && child.start_token.is_none())
+        || child
+            .start_token
+            .is_some_and(|start| stat.is_none_or(|stat| stat.start_time != start))
+    {
+        return None;
+    }
+    Some(sid)
+}
+
+pub(crate) fn shutdown_session_processes(
+    children: impl ExactSizeIterator<Item = (ShutdownProcessId, bool)>,
+) -> Vec<Vec<ShutdownProcess>> {
+    let mut sessions: Vec<Vec<ShutdownProcess>> = (0..children.len()).map(|_| Vec::new()).collect();
+    if sessions.is_empty() {
+        return sessions;
+    }
+    let server_sid = unsafe { libc::getsid(0) };
+    let children: Vec<_> = children
+        .map(|(child, reaped)| (child, reaped, shutdown_session_id(child, reaped)))
+        .collect();
+    let mut targets = std::collections::HashMap::<i32, Vec<usize>>::new();
+    for (index, &(_, _, sid)) in children.iter().enumerate() {
+        if let Some(sid) = sid.filter(|&sid| sid != server_sid) {
+            targets.entry(sid).or_default().push(index);
+        }
+    }
+
+    if !targets.is_empty() {
+        for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse().ok())
+            else {
+                continue;
+            };
+            let Some(stat) = process_job_stat(pid) else {
+                continue;
+            };
+            let Some(indices) = targets.get(&stat.session) else {
+                continue;
+            };
+            if matches!(stat.state, 'Z' | 'X' | 'x') {
+                continue;
+            }
+            for &index in indices {
+                let (child, _, _) = children[index];
+                if stat.session == child.pid as i32
+                    && child
+                        .start_token
+                        .is_some_and(|start| stat.start_time < start)
+                {
+                    continue;
+                }
+                let id = ShutdownProcessId {
+                    pid,
+                    start_token: Some(stat.start_time),
+                };
+                sessions[index].extend(ShutdownProcess::capture(id));
+            }
+        }
+    }
+    for (processes, (child, reaped, sid)) in sessions.iter_mut().zip(children) {
+        if sid.is_none() || shutdown_session_id(child, reaped).is_none() {
+            processes.clear();
+        } else if processes.is_empty() && !reaped {
+            processes.extend(ShutdownProcess::capture(child).filter(ShutdownProcess::is_alive));
+        }
+    }
+    sessions
+}
+
+fn native_signal(signal: Signal) -> libc::c_int {
+    match signal {
         Signal::Hangup => libc::SIGHUP,
         Signal::Terminate => libc::SIGTERM,
         Signal::Kill => libc::SIGKILL,
-    };
+    }
+}
+
+pub fn signal_processes(pids: &[u32], signal: Signal) {
+    let sig = native_signal(signal);
 
     for &pid in pids {
         if pid == 0 {
@@ -1159,13 +1289,6 @@ fn read_wsl_clipboard_image_with_command(
         command,
         std::time::Instant::now() + clipboard::TIMEOUT,
     )
-}
-
-fn process_session_id(pid: u32) -> Option<i32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = stat.get(stat.rfind(')')? + 2..)?;
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    fields.get(3)?.parse().ok()
 }
 
 #[cfg(test)]

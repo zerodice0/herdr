@@ -1,6 +1,8 @@
-use std::collections::{hash_map::DefaultHasher, VecDeque};
-use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -20,6 +22,12 @@ use crate::protocol::CellData;
 mod migration_tests;
 #[cfg(windows)]
 mod windows_recent_fallback;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SCREEN_TEXT_SNAPSHOT_COUNT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 use super::cursor::CURSOR_POSITION_SETTLE;
@@ -70,9 +78,6 @@ pub(crate) struct TerminalTextPoint {
 pub(crate) struct TerminalTextMatch {
     pub start: TerminalTextPoint,
     pub end: TerminalTextPoint,
-    pub source_fingerprint: u64,
-    pub scan_cols: u16,
-    pub scan_screen: crate::ghostty::ActiveScreen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +86,7 @@ pub(crate) enum TerminalSearchDirection {
     Backward,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TerminalSearchWindow {
     pub matches: Vec<TerminalTextMatch>,
     pub current: Option<usize>,
@@ -195,6 +200,7 @@ pub(crate) enum TerminalCompressionStep {
 
 pub(crate) struct GhosttyPaneTerminal {
     pub core: Mutex<GhosttyPaneCore>,
+    alternate_screen_for_resize: AtomicBool,
     #[cfg(test)]
     pub(super) scroll_metrics_reads: std::sync::atomic::AtomicUsize,
     #[cfg(all(test, unix))]
@@ -355,7 +361,8 @@ impl PaneTerminal {
         self.ghostty.scroll_metrics()
     }
 
-    pub(crate) fn search_text_window(
+    #[cfg(test)]
+    fn search_text_window(
         &self,
         query: &str,
         case_sensitive: bool,
@@ -364,23 +371,12 @@ impl PaneTerminal {
         previous: Option<(TerminalTextPoint, TerminalTextPoint)>,
         limit: usize,
     ) -> TerminalSearchWindow {
-        let Some((buffer, active_screen)) = self.retained_text_buffer() else {
-            return TerminalSearchWindow {
-                matches: Vec::new(),
-                current: None,
-                current_global: None,
-                total: 0,
-            };
+        let Some((_, cols, rows)) = self.screen_text_snapshot() else {
+            return TerminalSearchWindow::default();
         };
-        buffer.search_window(
-            query,
-            case_sensitive,
-            active_screen,
-            direction,
-            cursor,
-            previous,
-            limit,
-        )
+        let buffer = RetainedTextBuffer::new_search(cols, rows);
+        let matches = buffer.find_matches(query, case_sensitive);
+        buffer.search_window(&matches, direction, cursor, previous, limit)
     }
 
     pub(crate) fn word_motion_target(
@@ -501,15 +497,12 @@ impl PaneTerminal {
         None
     }
 
-    fn retained_text_buffer(&self) -> Option<(RetainedTextBuffer, crate::ghostty::ActiveScreen)> {
-        let (cols, rows, active_screen) = {
-            let core = self.ghostty.core.lock().ok()?;
-            let cols = core.terminal.cols().ok()?;
-            let rows = core.terminal.screen_text_rows().ok()?;
-            let active_screen = core.terminal.active_screen().ok()?;
-            (cols, rows, active_screen)
-        };
-        Some((RetainedTextBuffer::new_search(cols, rows, 0), active_screen))
+    pub(crate) fn copy_search_geometry(&self) -> Option<(crate::ghostty::ActiveScreen, u16)> {
+        let core = self.ghostty.core.lock().ok()?;
+        Some((
+            core.terminal.active_screen().ok()?,
+            core.terminal.cols().ok()?,
+        ))
     }
 
     #[cfg(any(unix, test))]
@@ -549,6 +542,11 @@ impl PaneTerminal {
         self.ghostty.wheel_routing()
     }
 
+    pub(crate) fn screen_kind_and_rows(&self) -> Option<(crate::ghostty::ActiveScreen, usize)> {
+        self.ghostty.screen_kind_and_rows()
+    }
+
+    #[cfg(test)]
     pub(crate) fn screen_text_snapshot(
         &self,
     ) -> Option<(
@@ -556,7 +554,18 @@ impl PaneTerminal {
         u16,
         Vec<crate::ghostty::ScreenTextRow>,
     )> {
-        self.ghostty.screen_text_snapshot()
+        self.ghostty.screen_text_snapshot(None)
+    }
+
+    pub(crate) fn capture_screen_text(
+        &self,
+        alt_harvest_limit: Option<usize>,
+    ) -> Option<(
+        crate::ghostty::ActiveScreen,
+        u16,
+        Vec<crate::ghostty::ScreenTextRow>,
+    )> {
+        self.ghostty.screen_text_snapshot(alt_harvest_limit)
     }
 
     pub fn cursor_state(&self) -> Option<TerminalCursorState> {
@@ -615,8 +624,28 @@ impl PaneTerminal {
         self.ghostty.recent_unwrapped_text_snapshot(lines)
     }
 
+    #[cfg(any(unix, test))]
     pub fn recent_unwrapped_ansi(&self, lines: usize) -> String {
         self.ghostty.recent_unwrapped_ansi(lines)
+    }
+
+    pub(super) fn history_ansi(&self) -> (String, bool) {
+        let Ok(core) = self.ghostty.core.lock() else {
+            return (String::new(), false);
+        };
+        let Ok(text) = ghostty_recent_ansi_for_terminal(&core.terminal, usize::MAX, true) else {
+            return (String::new(), false);
+        };
+        #[cfg(windows)]
+        if text.trim().is_empty() {
+            // The fallback may refresh without a content revision.
+            let mut core = core;
+            return (
+                finish_recent_snapshot(&mut core, text, usize::MAX, true).text,
+                false,
+            );
+        }
+        (text, true)
     }
 
     pub(crate) fn recent_unwrapped_ansi_snapshot(&self, lines: usize) -> TerminalReadSnapshot {
@@ -783,13 +812,78 @@ struct TextSpan {
 #[derive(Debug, Default)]
 struct LogicalTextLine {
     text: String,
-    spans: Vec<TextSpan>,
+    span_start: usize,
+}
+
+#[derive(Debug)]
+struct RetainedTextMatch {
+    start_span: usize,
+    end_span: usize,
+}
+
+struct RetainedTextQuery {
+    query: String,
+    case_sensitive: bool,
+    matches: Vec<RetainedTextMatch>,
+}
+
+pub(crate) struct RetainedTextSearch {
+    active_screen: crate::ghostty::ActiveScreen,
+    buffer: RetainedTextBuffer,
+    last_query: Option<RetainedTextQuery>,
+}
+
+impl RetainedTextSearch {
+    pub(crate) fn new(
+        active_screen: crate::ghostty::ActiveScreen,
+        cols: u16,
+        rows: Vec<crate::ghostty::ScreenTextRow>,
+    ) -> Self {
+        Self {
+            active_screen,
+            buffer: RetainedTextBuffer::new_search(cols, rows),
+            last_query: None,
+        }
+    }
+
+    pub(crate) fn geometry(&self) -> (crate::ghostty::ActiveScreen, u16) {
+        (self.active_screen, self.buffer.cols)
+    }
+
+    pub(crate) fn search_window(
+        &mut self,
+        query: String,
+        case_sensitive: bool,
+        direction: TerminalSearchDirection,
+        cursor: TerminalTextPoint,
+        previous: Option<(TerminalTextPoint, TerminalTextPoint)>,
+        limit: usize,
+    ) -> TerminalSearchWindow {
+        if limit == 0 {
+            return TerminalSearchWindow::default();
+        }
+        if self
+            .last_query
+            .as_ref()
+            .is_some_and(|cached| cached.query != query || cached.case_sensitive != case_sensitive)
+        {
+            self.last_query = None;
+        }
+        let cached = self.last_query.get_or_insert_with(|| RetainedTextQuery {
+            matches: self.buffer.find_matches(&query, case_sensitive),
+            query,
+            case_sensitive,
+        });
+        self.buffer
+            .search_window(&cached.matches, direction, cursor, previous, limit)
+    }
 }
 
 #[derive(Debug)]
 struct RetainedTextBuffer {
     cols: u16,
     lines: Vec<LogicalTextLine>,
+    spans: Vec<TextSpan>,
     atoms: Vec<TextAtom>,
 }
 
@@ -799,8 +893,8 @@ impl RetainedTextBuffer {
         Self::build(cols, rows, 0, true, true)
     }
 
-    fn new_search(cols: u16, rows: Vec<crate::ghostty::ScreenTextRow>, row_offset: u32) -> Self {
-        Self::build(cols, rows, row_offset, true, false)
+    fn new_search(cols: u16, rows: Vec<crate::ghostty::ScreenTextRow>) -> Self {
+        Self::build(cols, rows, 0, true, false)
     }
 
     fn new_words(cols: u16, rows: Vec<crate::ghostty::ScreenTextRow>, row_offset: u32) -> Self {
@@ -816,6 +910,7 @@ impl RetainedTextBuffer {
     ) -> Self {
         let mut lines = Vec::new();
         let mut line = LogicalTextLine::default();
+        let mut spans = Vec::new();
         let mut atoms: Vec<TextAtom> = Vec::new();
 
         for (row_idx, row) in rows.into_iter().enumerate() {
@@ -857,7 +952,7 @@ impl RetainedTextBuffer {
                     let byte_start = line.text.len();
                     line.text.push_str(&text);
                     let byte_end = line.text.len();
-                    line.spans.push(TextSpan {
+                    spans.push(TextSpan {
                         byte_start,
                         byte_end,
                         start,
@@ -879,15 +974,16 @@ impl RetainedTextBuffer {
 
             if build_lines {
                 let trimmed_len = line.text.trim_end().len();
-                while line
-                    .spans
-                    .last()
-                    .is_some_and(|span| span.byte_start >= trimmed_len)
+                while spans.len() > line.span_start
+                    && spans
+                        .last()
+                        .is_some_and(|span| span.byte_start >= trimmed_len)
                 {
-                    line.spans.pop();
+                    spans.pop();
                 }
                 line.text.truncate(trimmed_len);
                 lines.push(std::mem::take(&mut line));
+                line.span_start = spans.len();
             }
             if build_atoms {
                 atoms.push(TextAtom {
@@ -898,123 +994,94 @@ impl RetainedTextBuffer {
             }
         }
 
-        if build_lines && (!line.text.is_empty() || !line.spans.is_empty()) {
+        if build_lines && !line.text.is_empty() {
             lines.push(line);
         }
 
-        Self { cols, lines, atoms }
+        Self {
+            cols,
+            lines,
+            spans,
+            atoms,
+        }
     }
 
-    fn search_window(
-        &self,
-        query: &str,
-        case_sensitive: bool,
-        active_screen: crate::ghostty::ActiveScreen,
-        direction: TerminalSearchDirection,
-        cursor: TerminalTextPoint,
-        previous: Option<(TerminalTextPoint, TerminalTextPoint)>,
-        limit: usize,
-    ) -> TerminalSearchWindow {
-        if query.is_empty() || limit == 0 {
-            return TerminalSearchWindow {
-                matches: Vec::new(),
-                current: None,
-                current_global: None,
-                total: 0,
-            };
+    fn find_matches(&self, query: &str, case_sensitive: bool) -> Vec<RetainedTextMatch> {
+        if query.is_empty() {
+            return Vec::new();
         }
         let Ok(regex) = regex::RegexBuilder::new(&regex::escape(query))
             .case_insensitive(!case_sensitive)
             .build()
         else {
-            return TerminalSearchWindow {
-                matches: Vec::new(),
-                current: None,
-                current_global: None,
-                total: 0,
-            };
+            return Vec::new();
         };
-        let to_match = |line: &LogicalTextLine, found: regex::Match<'_>| {
-            let start_index = line
-                .spans
-                .binary_search_by_key(&found.start(), |span| span.byte_start)
-                .ok()?;
-            let end_index = line
-                .spans
-                .binary_search_by_key(&found.end(), |span| span.byte_end)
-                .ok()?;
-            let start_span = &line.spans[start_index];
-            let end_span = &line.spans[end_index];
-            Some(TerminalTextMatch {
-                start: start_span.start,
-                end: end_span.end,
-                source_fingerprint: text_fingerprint(found.as_str()),
-                scan_cols: self.cols,
-                scan_screen: active_screen,
-            })
-        };
+        let mut matches = Vec::new();
+        for (i, line) in self.lines.iter().enumerate() {
+            let span_end = self
+                .lines
+                .get(i + 1)
+                .map_or(self.spans.len(), |next| next.span_start);
+            let spans = &self.spans[line.span_start..span_end];
+            for found in regex.find_iter(&line.text) {
+                let Ok(start_span) =
+                    spans.binary_search_by_key(&found.start(), |span| span.byte_start)
+                else {
+                    continue;
+                };
+                let Ok(end_span) = spans.binary_search_by_key(&found.end(), |span| span.byte_end)
+                else {
+                    continue;
+                };
+                matches.push(RetainedTextMatch {
+                    start_span: line.span_start + start_span,
+                    end_span: line.span_start + end_span,
+                });
+            }
+        }
+        matches
+    }
 
-        let origin = match direction {
-            TerminalSearchDirection::Forward => previous.map_or(cursor, |(_, end)| end),
-            TerminalSearchDirection::Backward => previous.map_or(cursor, |(start, _)| start),
+    fn search_window(
+        &self,
+        offsets: &[RetainedTextMatch],
+        direction: TerminalSearchDirection,
+        cursor: TerminalTextPoint,
+        previous: Option<(TerminalTextPoint, TerminalTextPoint)>,
+        limit: usize,
+    ) -> TerminalSearchWindow {
+        let total = offsets.len();
+        if total == 0 || limit == 0 {
+            return TerminalSearchWindow::default();
+        }
+
+        // Matches don't overlap and spans follow cell order, so both endpoints
+        // are sorted and suitable for partitioning by the previous range.
+        let target = match direction {
+            TerminalSearchDirection::Forward => {
+                let origin = previous.map_or(cursor, |(_, end)| end);
+                let next = offsets.partition_point(|m| self.spans[m.start_span].start <= origin);
+                if next < total {
+                    next
+                } else {
+                    0
+                }
+            }
+            TerminalSearchDirection::Backward => {
+                let origin = previous.map_or(cursor, |(start, _)| start);
+                let next = offsets.partition_point(|m| self.spans[m.end_span].end < origin);
+                next.checked_sub(1).unwrap_or(total - 1)
+            }
         };
-        let mut total = 0usize;
-        let mut target = None;
-        for line in &self.lines {
-            for found in regex.find_iter(&line.text) {
-                let Some(text_match) = to_match(line, found) else {
-                    continue;
-                };
-                match direction {
-                    TerminalSearchDirection::Forward
-                        if target.is_none() && text_match.start > origin =>
-                    {
-                        target = Some(total);
-                    }
-                    TerminalSearchDirection::Backward if text_match.end < origin => {
-                        target = Some(total);
-                    }
-                    _ => {}
-                }
-                total = total.saturating_add(1);
-            }
-        }
-        if total == 0 {
-            return TerminalSearchWindow {
-                matches: Vec::new(),
-                current: None,
-                current_global: None,
-                total: 0,
-            };
-        }
-        let target = target.unwrap_or(match direction {
-            TerminalSearchDirection::Forward => 0,
-            TerminalSearchDirection::Backward => total - 1,
-        });
         let retained = limit.min(total);
-        let start = target
-            .saturating_sub(retained / 2)
-            .min(total.saturating_sub(retained));
-        let end = start.saturating_add(retained);
-        let mut index = 0usize;
-        let mut matches = Vec::with_capacity(retained);
-        for line in &self.lines {
-            for found in regex.find_iter(&line.text) {
-                let Some(text_match) = to_match(line, found) else {
-                    continue;
-                };
-                if index >= start && index < end {
-                    matches.push(text_match);
-                }
-                index = index.saturating_add(1);
-                if index >= end {
-                    break;
-                }
-            }
-            if index >= end {
-                break;
-            }
-        }
+        let start = target.saturating_sub(retained / 2).min(total - retained);
+        let matches = offsets[start..start + retained]
+            .iter()
+            .map(|m| TerminalTextMatch {
+                start: self.spans[m.start_span].start,
+                end: self.spans[m.end_span].end,
+            })
+            .collect();
         TerminalSearchWindow {
             matches,
             current: Some(target - start),
@@ -1227,17 +1294,44 @@ fn text_class(text: &str) -> TextClass {
     }
 }
 
-fn text_fingerprint(text: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
-    hasher.finish()
-}
-
 impl GhosttyPaneTerminal {
+    #[cfg(any(unix, test))]
     pub fn new(
-        mut terminal: crate::ghostty::Terminal,
+        terminal: crate::ghostty::Terminal,
         _response_writer: mpsc::Sender<Bytes>,
     ) -> std::io::Result<Self> {
+        Self::with_response_buffer(terminal)
+    }
+
+    pub(super) fn prepare_spawn(
+        rows: u16,
+        cols: u16,
+        scrollback_limit_bytes: usize,
+        host_terminal_theme: crate::terminal_theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        windows_powershell_prompt_cwd_reporting: bool,
+        initial_history_ansi: Option<&str>,
+    ) -> std::io::Result<Self> {
+        let mut terminal = crate::ghostty::Terminal::new(cols, rows, scrollback_limit_bytes)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        if crate::kitty_graphics::is_enabled() {
+            terminal
+                .enable_kitty_graphics()
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+        }
+        // The callback buffers replay replies for the first live PTY read.
+        let pane_terminal = Self::with_response_buffer(terminal)?;
+        pane_terminal.apply_host_terminal_theme(host_terminal_theme);
+        let _ = pane_terminal.apply_host_terminal_appearance(host_terminal_appearance);
+        pane_terminal
+            .set_windows_powershell_prompt_cwd_reporting(windows_powershell_prompt_cwd_reporting);
+        if let Some(ansi) = initial_history_ansi {
+            pane_terminal.seed_history_ansi(ansi);
+        }
+        Ok(pane_terminal)
+    }
+
+    fn with_response_buffer(mut terminal: crate::ghostty::Terminal) -> std::io::Result<Self> {
         let pending_pty_responses = Arc::new(Mutex::new(Vec::new()));
         let callback_responses = pending_pty_responses.clone();
         terminal
@@ -1260,6 +1354,9 @@ impl GhosttyPaneTerminal {
             crate::ghostty::KeyEncoder::new().map_err(|e| std::io::Error::other(e.to_string()))?;
         configure_key_encoder(&mut key_encoder, &terminal);
         Ok(Self {
+            alternate_screen_for_resize: AtomicBool::new(
+                terminal.active_screen().ok() == Some(crate::ghostty::ActiveScreen::Alternate),
+            ),
             #[cfg(test)]
             scroll_metrics_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(test, unix))]
@@ -1578,6 +1675,7 @@ impl GhosttyPaneTerminal {
         if synchronized_output {
             crate::render_prof::event("pty.synchronized_output_suppressed");
         }
+        self.update_alternate_screen_for_resize(&core);
         ProcessBytesResult {
             request_render,
             render_delay,
@@ -1690,6 +1788,7 @@ impl GhosttyPaneTerminal {
         if let Ok(mut key_encoder) = self.key_encoder.lock() {
             configure_key_encoder(&mut key_encoder, &core.terminal);
         }
+        self.update_alternate_screen_for_resize(&core);
     }
 
     #[cfg(unix)]
@@ -1754,6 +1853,7 @@ impl GhosttyPaneTerminal {
         if let Ok(mut key_encoder) = self.key_encoder.lock() {
             configure_key_encoder(&mut key_encoder, &core.terminal);
         }
+        self.update_alternate_screen_for_resize(&core);
     }
 
     #[cfg(unix)]
@@ -1777,6 +1877,7 @@ impl GhosttyPaneTerminal {
         if let Ok(mut key_encoder) = self.key_encoder.lock() {
             configure_key_encoder(&mut key_encoder, &core.terminal);
         }
+        self.update_alternate_screen_for_resize(&core);
     }
 
     pub fn resize(
@@ -1865,6 +1966,7 @@ impl GhosttyPaneTerminal {
                     remaining -= 1;
                 }
             }
+            self.update_alternate_screen_for_resize(&core);
             terminal_responses
         } else {
             Vec::new()
@@ -1903,6 +2005,7 @@ impl GhosttyPaneTerminal {
                 windows_recent_fallback::update(&mut core);
             }
         }
+        self.update_alternate_screen_for_resize(&core);
         Ok(())
     }
 
@@ -2002,6 +2105,18 @@ impl GhosttyPaneTerminal {
         self.core.lock().is_ok_and(|core| {
             core.terminal.active_screen().ok() == Some(crate::ghostty::ActiveScreen::Alternate)
         })
+    }
+
+    // Called with the terminal core locked after operations that can change the active screen.
+    fn update_alternate_screen_for_resize(&self, core: &GhosttyPaneCore) {
+        self.alternate_screen_for_resize.store(
+            core.terminal.active_screen().ok() == Some(crate::ghostty::ActiveScreen::Alternate),
+            Ordering::Release,
+        );
+    }
+
+    pub(super) fn alternate_screen_active_for_resize(&self) -> bool {
+        self.alternate_screen_for_resize.load(Ordering::Acquire)
     }
 
     // This aggregate snapshot performs multiple terminal queries. Pane-scaled
@@ -2244,19 +2359,37 @@ impl GhosttyPaneTerminal {
             .filter(|bytes| !bytes.is_empty())
     }
 
+    pub(crate) fn screen_kind_and_rows(&self) -> Option<(crate::ghostty::ActiveScreen, usize)> {
+        let core = self.core.lock().ok()?;
+        Some((
+            core.terminal.active_screen().ok()?,
+            core.terminal.total_rows().ok()?,
+        ))
+    }
+
     pub(crate) fn screen_text_snapshot(
         &self,
+        alt_harvest_limit: Option<usize>,
     ) -> Option<(
         crate::ghostty::ActiveScreen,
         u16,
         Vec<crate::ghostty::ScreenTextRow>,
     )> {
         let core = self.core.lock().ok()?;
-        Some((
-            core.terminal.active_screen().ok()?,
-            core.terminal.cols().ok()?,
-            core.terminal.screen_text_rows().ok()?,
-        ))
+        let screen = core.terminal.active_screen().ok()?;
+        if let Some(lines) = alt_harvest_limit {
+            // Test eligibility under the same lock as the copy: the PTY may switch screens.
+            if screen != crate::ghostty::ActiveScreen::Alternate
+                || core.terminal.total_rows().ok()? >= lines
+                || !core.terminal.mouse_tracking_enabled().ok()?
+            {
+                return None;
+            }
+        }
+        let cols = core.terminal.cols().ok()?;
+        #[cfg(test)]
+        SCREEN_TEXT_SNAPSHOT_COUNT.with(|count| count.set(count.get() + 1));
+        Some((screen, cols, core.terminal.screen_text_rows().ok()?))
     }
 
     pub fn visible_text(&self) -> String {
@@ -2376,6 +2509,7 @@ impl GhosttyPaneTerminal {
             .unwrap_or_default()
     }
 
+    #[cfg(any(unix, test))]
     pub fn recent_unwrapped_ansi(&self, lines: usize) -> String {
         self.recent_unwrapped_ansi_snapshot(lines).text
     }
@@ -3947,11 +4081,10 @@ mod tests {
         query: &str,
         case_sensitive: bool,
     ) -> Vec<TerminalTextMatch> {
+        let matches = buffer.find_matches(query, case_sensitive);
         buffer
             .search_window(
-                query,
-                case_sensitive,
-                crate::ghostty::ActiveScreen::Primary,
+                &matches,
                 TerminalSearchDirection::Forward,
                 TerminalTextPoint { row: 0, col: 0 },
                 None,
@@ -4049,6 +4182,31 @@ mod tests {
         assert_eq!(
             buffer.word_motion(0, 0, TerminalWordMotion::NextEnd),
             Some(TerminalTextPoint { row: 1, col: 4 })
+        );
+    }
+
+    #[test]
+    fn retained_text_search_does_not_report_overlapping_matches() {
+        let buffer = RetainedTextBuffer::new(
+            5,
+            vec![text_row(
+                "aaaaa".chars().map(|ch| text_cell(&ch.to_string())),
+                false,
+            )],
+        );
+        let matches = search_primary(&buffer, "aa", true);
+        assert_eq!(
+            matches,
+            [
+                TerminalTextMatch {
+                    start: TerminalTextPoint { row: 0, col: 0 },
+                    end: TerminalTextPoint { row: 0, col: 1 },
+                },
+                TerminalTextMatch {
+                    start: TerminalTextPoint { row: 0, col: 2 },
+                    end: TerminalTextPoint { row: 0, col: 3 },
+                },
+            ]
         );
     }
 

@@ -1123,20 +1123,124 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
     Some(PathBuf::from(OsStr::from_bytes(&vip_path[..nul])))
 }
 
-pub fn session_processes(child_pid: u32) -> Vec<u32> {
-    if child_pid == 0 {
-        return Vec::new();
+pub(crate) struct ShutdownProcess {
+    id: super::ShutdownProcessId,
+    sid: Option<libc::pid_t>,
+}
+
+impl ShutdownProcess {
+    pub(crate) fn pid(&self) -> u32 {
+        self.id.pid
     }
 
-    let target_session = unsafe { libc::getsid(child_pid as libc::c_int) };
-    if target_session <= 0 {
-        return Vec::new();
+    pub(crate) fn is_alive(&self) -> bool {
+        if self.id.start_token.is_none()
+            && self
+                .sid
+                .is_some_and(|sid| unsafe { libc::getsid(self.id.pid as libc::pid_t) } != sid)
+        {
+            return false;
+        }
+        match process_bsdinfo(self.id.pid) {
+            Some(info) => {
+                info.pbi_status != libc::SZOMB
+                    && self
+                        .id
+                        .start_token
+                        .is_none_or(|start| bsdinfo_start_token(&info) == start)
+            }
+            None => self.id.start_token.is_none() && process_exists(self.id.pid),
+        }
     }
 
-    all_pids()
-        .into_iter()
-        .filter(|pid| unsafe { libc::getsid(*pid as libc::pid_t) } == target_session)
-        .collect()
+    pub(crate) fn signal(&self, signal: Signal) {
+        if self.is_alive() {
+            signal_processes(&[self.id.pid], signal);
+        }
+    }
+}
+
+fn shutdown_session_id(child: super::ShutdownProcessId, reaped: bool) -> Option<libc::pid_t> {
+    let pid = libc::pid_t::try_from(child.pid).ok()?;
+    let sid = unsafe { libc::getsid(pid) };
+    if sid <= 0 {
+        // A leader's session can outlive the leader itself.
+        return Some(pid);
+    }
+    if (reaped && child.start_token.is_none())
+        || child
+            .start_token
+            .is_some_and(|start| process_start_token(child.pid) != Some(start))
+    {
+        return None;
+    }
+    Some(sid)
+}
+
+pub(crate) fn shutdown_session_processes(
+    children: impl ExactSizeIterator<Item = (super::ShutdownProcessId, bool)>,
+) -> Vec<Vec<ShutdownProcess>> {
+    let mut sessions: Vec<Vec<ShutdownProcess>> = (0..children.len()).map(|_| Vec::new()).collect();
+    if sessions.is_empty() {
+        return sessions;
+    }
+    let server_sid = unsafe { libc::getsid(0) };
+    let children: Vec<_> = children
+        .map(|(child, reaped)| (child, reaped, shutdown_session_id(child, reaped)))
+        .collect();
+    let mut targets = std::collections::HashMap::<libc::pid_t, Vec<usize>>::new();
+    for (index, &(_, _, sid)) in children.iter().enumerate() {
+        if let Some(sid) = sid.filter(|&sid| sid != server_sid) {
+            targets.entry(sid).or_default().push(index);
+        }
+    }
+
+    if !targets.is_empty() {
+        for pid in all_pids() {
+            let sid = unsafe { libc::getsid(pid as libc::pid_t) };
+            let Some(indices) = targets.get(&sid) else {
+                continue;
+            };
+            let info = process_bsdinfo(pid);
+            if info
+                .as_ref()
+                .is_some_and(|info| info.pbi_status == libc::SZOMB)
+                || unsafe { libc::getsid(pid as libc::pid_t) } != sid
+            {
+                continue;
+            }
+            let start_token = info.as_ref().map(bsdinfo_start_token);
+            for &index in indices {
+                let (child, _, _) = children[index];
+                if sid == child.pid as libc::pid_t
+                    && child
+                        .start_token
+                        .zip(start_token)
+                        .is_some_and(|(child, start)| start < child)
+                {
+                    continue;
+                }
+                sessions[index].push(ShutdownProcess {
+                    id: super::ShutdownProcessId { pid, start_token },
+                    sid: Some(sid),
+                });
+            }
+        }
+    }
+    for (processes, (child, reaped, sid)) in sessions.iter_mut().zip(children) {
+        if sid.is_none() || shutdown_session_id(child, reaped).is_none() {
+            processes.clear();
+        } else if processes.is_empty() && !reaped {
+            let process = ShutdownProcess {
+                id: child,
+                sid: None,
+            };
+            if process.is_alive() {
+                processes.push(process);
+            }
+        }
+    }
+    sessions
 }
 
 fn all_pids() -> Vec<u32> {

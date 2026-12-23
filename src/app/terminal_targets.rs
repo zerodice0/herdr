@@ -1,4 +1,6 @@
 use super::{api_helpers::pane_agent_status, App};
+use crate::layout::{Node, PaneId};
+use crate::terminal::TerminalId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TerminalTarget {
@@ -34,12 +36,9 @@ impl App {
         &self,
         target: &str,
     ) -> Result<TerminalTarget, TerminalTargetError> {
-        let terminal_matches: Vec<_> = self
-            .terminal_targets()
-            .into_iter()
-            .filter(|candidate| candidate.terminal_id == target)
-            .collect();
-        if let Some(resolved) = self.single_terminal_match(target, terminal_matches)? {
+        if let Some(resolved) =
+            self.single_terminal_match(target, |terminal_id| terminal_id.as_str() == target)?
+        {
             return Ok(resolved);
         }
 
@@ -49,20 +48,15 @@ impl App {
             }
         }
 
-        let agent_matches: Vec<_> = self
-            .terminal_targets()
-            .into_iter()
-            .filter(|candidate| {
-                self.state
-                    .terminals
-                    .get(candidate.terminal_id.as_str())
-                    .is_some_and(|terminal| {
-                        terminal.agent_name.as_deref() == Some(target)
-                            || terminal.effective_agent_label() == Some(target)
-                    })
-            })
-            .collect();
-        if let Some(resolved) = self.single_terminal_match(target, agent_matches)? {
+        if let Some(resolved) = self.single_terminal_match(target, |terminal_id| {
+            self.state
+                .terminals
+                .get(terminal_id)
+                .is_some_and(|terminal| {
+                    terminal.agent_name.as_deref() == Some(target)
+                        || terminal.effective_agent_label() == Some(target)
+                })
+        })? {
             return Ok(resolved);
         }
 
@@ -84,17 +78,12 @@ impl App {
             }
         }
 
-        let name_matches: Vec<_> = self
-            .terminal_targets()
-            .into_iter()
-            .filter(|candidate| {
-                self.state
-                    .terminals
-                    .get(candidate.terminal_id.as_str())
-                    .is_some_and(|terminal| terminal.agent_name.as_deref() == Some(target))
-            })
-            .collect();
-        if let Some(resolved) = self.single_terminal_match(target, name_matches)? {
+        if let Some(resolved) = self.single_terminal_match(target, |terminal_id| {
+            self.state
+                .terminals
+                .get(terminal_id)
+                .is_some_and(|terminal| terminal.agent_name.as_deref() == Some(target))
+        })? {
             return Ok(resolved);
         }
 
@@ -113,23 +102,68 @@ impl App {
     fn single_terminal_match(
         &self,
         target: &str,
-        matches: Vec<TerminalTarget>,
+        matches: impl Fn(&TerminalId) -> bool,
     ) -> Result<Option<TerminalTarget>, TerminalTargetError> {
-        match matches.len() {
-            0 => Ok(None),
-            1 => Ok(matches.into_iter().next()),
-            _ => Err(TerminalTargetError::Ambiguous {
+        let mut first = None;
+        let mut ambiguous = None;
+        self.for_each_terminal_target(|ws_idx, tab_idx, pane_id, terminal_id| {
+            if !matches(terminal_id) {
+                return;
+            }
+            if let Some((first_ws_idx, _, first_pane_id, _)) = first {
+                let candidates = ambiguous.get_or_insert_with(|| {
+                    let mut candidates = Vec::new();
+                    candidates.extend(self.terminal_target_candidate(first_ws_idx, first_pane_id));
+                    candidates
+                });
+                candidates.extend(self.terminal_target_candidate(ws_idx, pane_id));
+            } else {
+                first = Some((ws_idx, tab_idx, pane_id, terminal_id));
+            }
+        });
+        if let Some(candidates) = ambiguous {
+            return Err(TerminalTargetError::Ambiguous {
                 target: target.to_string(),
-                candidates: matches
-                    .into_iter()
-                    .filter_map(|candidate| {
-                        self.terminal_target_candidate(candidate.ws_idx, candidate.pane_id)
-                    })
-                    .collect(),
+                candidates,
+            });
+        }
+        Ok(
+            first.map(|(ws_idx, tab_idx, pane_id, terminal_id)| TerminalTarget {
+                ws_idx,
+                tab_idx,
+                pane_id,
+                terminal_id: terminal_id.to_string(),
             }),
+        )
+    }
+
+    fn for_each_terminal_target<'a>(
+        &'a self,
+        mut visit: impl FnMut(usize, usize, PaneId, &'a TerminalId),
+    ) {
+        fn visit_panes(node: &Node, visit: &mut impl FnMut(PaneId)) {
+            match node {
+                Node::Pane(id) => visit(*id),
+                Node::Split { first, second, .. } => {
+                    visit_panes(first, visit);
+                    visit_panes(second, visit);
+                }
+            }
+        }
+
+        for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+            for (tab_idx, tab) in ws.tabs.iter().enumerate() {
+                // Layout order is the order of ambiguity candidates.
+                visit_panes(tab.layout.root(), &mut |pane_id| {
+                    if let Some(terminal_id) = tab.terminal_id(pane_id) {
+                        visit(ws_idx, tab_idx, pane_id, terminal_id);
+                    }
+                });
+            }
         }
     }
 
+    #[cfg(test)]
     fn terminal_targets(&self) -> Vec<TerminalTarget> {
         self.state
             .workspaces

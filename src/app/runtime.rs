@@ -1,11 +1,42 @@
-use std::time::Instant;
+use std::sync::{mpsc, Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant};
 
-#[cfg(test)]
-use std::time::Duration;
+use crate::terminal::{TerminalId, TerminalRuntime};
 
 use super::{
     background_update_check_enabled, App, AUTO_UPDATE_CHECK_INTERVAL, MIN_RENDER_INTERVAL,
 };
+
+pub(super) const COPY_SEARCH_CACHE_TTL: Duration = Duration::from_secs(30);
+
+pub(super) struct CopySearchCache {
+    pub(super) terminal_id: crate::terminal::TerminalId,
+    // A replacement runtime can keep the terminal ID and restart its revision counter.
+    pub(super) runtime_identity: std::sync::Weak<std::sync::atomic::AtomicU64>,
+    pub(super) revision: u64,
+    pub(super) expires_at: Instant,
+    pub(super) text: crate::pane::RetainedTextSearch,
+}
+
+#[derive(Clone)]
+pub(crate) struct TerminalShutdown(Arc<Mutex<mpsc::Receiver<()>>>);
+
+impl TerminalShutdown {
+    fn is_pending(&self) -> bool {
+        match self.0.try_lock() {
+            Ok(done) => matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Poisoned(err)) => {
+                matches!(err.into_inner().try_recv(), Err(mpsc::TryRecvError::Empty))
+            }
+        }
+    }
+
+    pub(crate) fn wait(self) {
+        let _ = self.0.lock().unwrap_or_else(|err| err.into_inner()).recv();
+    }
+}
+
 fn retain_detached_process_after_wait(
     pid: u32,
     result: std::io::Result<Option<std::process::ExitStatus>>,
@@ -27,16 +58,94 @@ impl App {
             .retain_mut(|child| retain_detached_process_after_wait(child.id(), child.try_wait()));
     }
 
-    pub(crate) fn shutdown_terminal_runtime(&mut self, terminal_id: crate::terminal::TerminalId) {
-        if let Some(runtime) = self.terminal_runtimes.remove(&terminal_id) {
-            runtime.shutdown();
+    pub(super) fn take_terminal_runtime_for_shutdown(
+        &mut self,
+        terminal_id: &TerminalId,
+    ) -> Option<TerminalRuntime> {
+        if self
+            .copy_search_cache
+            .as_ref()
+            .is_some_and(|cache| &cache.terminal_id == terminal_id)
+        {
+            self.copy_search_cache = None;
+        }
+        let mut runtime = self.terminal_runtimes.remove(terminal_id)?;
+        runtime.stop_background_tasks();
+        Some(runtime)
+    }
+
+    pub(crate) fn shutdown_terminal_runtime(&mut self, terminal_id: TerminalId) {
+        if let Some(runtime) = self.take_terminal_runtime_for_shutdown(&terminal_id) {
+            self.shutdown_terminal_runtimes_in_background(vec![runtime]);
         }
     }
 
     pub(crate) fn shutdown_detached_terminal_runtimes(&mut self) {
         let terminal_ids = std::mem::take(&mut self.state.terminal_runtime_shutdowns);
-        for terminal_id in terminal_ids {
-            self.shutdown_terminal_runtime(terminal_id);
+        let runtimes = terminal_ids
+            .iter()
+            .filter_map(|terminal_id| self.take_terminal_runtime_for_shutdown(terminal_id))
+            .collect();
+        self.shutdown_terminal_runtimes_in_background(runtimes);
+    }
+
+    pub(crate) fn shutdown_terminal_runtimes_in_background(
+        &mut self,
+        runtimes: Vec<TerminalRuntime>,
+    ) {
+        if runtimes.is_empty() {
+            return;
+        }
+        let done = self.track_terminal_shutdown();
+        if let Err(((runtimes, done), err)) = crate::thread_spawn::spawn_named_with(
+            "herdr-pane-shutdown",
+            (runtimes, done),
+            |(runtimes, done)| {
+                TerminalRuntime::shutdown_batch(runtimes);
+                drop(done);
+            },
+        ) {
+            tracing::warn!(%err, "failed to start terminal shutdown thread; shutting down inline");
+            TerminalRuntime::shutdown_batch(runtimes);
+            drop(done);
+        }
+    }
+
+    // The worker drops the sender after process shutdown, also disconnecting it on unwind.
+    pub(crate) fn track_terminal_shutdown(&mut self) -> mpsc::Sender<()> {
+        self.pending_terminal_shutdowns
+            .retain(TerminalShutdown::is_pending);
+        let (done, completion) = mpsc::channel();
+        self.pending_terminal_shutdowns
+            .push(TerminalShutdown(Arc::new(Mutex::new(completion))));
+        done
+    }
+
+    pub(crate) fn outstanding_terminal_shutdowns(&mut self) -> Vec<TerminalShutdown> {
+        self.pending_terminal_shutdowns
+            .retain(TerminalShutdown::is_pending);
+        self.pending_terminal_shutdowns.clone()
+    }
+
+    pub(crate) fn finish_terminal_shutdowns(&mut self) {
+        for completion in self.pending_terminal_shutdowns.drain(..) {
+            completion.wait();
+        }
+        let runtimes = self
+            .terminal_runtimes
+            .drain()
+            .map(|(_, runtime)| runtime)
+            .collect();
+        TerminalRuntime::shutdown_batch(runtimes);
+    }
+
+    pub(crate) fn expire_copy_search_cache(&mut self, now: Instant) {
+        if self
+            .copy_search_cache
+            .as_ref()
+            .is_some_and(|cache| now >= cache.expires_at)
+        {
+            self.copy_search_cache = None;
         }
     }
 
@@ -166,6 +275,9 @@ impl App {
             self.next_auto_update_check,
             self.next_agent_manifest_update_check,
             self.agent_metadata_deadline,
+            self.copy_search_cache
+                .as_ref()
+                .map(|cache| cache.expires_at),
             self.pending_agent_resume_deadline,
             self.pending_host_appearance_deadline,
             self.session_save_deadline,

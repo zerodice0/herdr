@@ -537,6 +537,7 @@ impl HeadlessServer {
         }
 
         let mut broken_clients: Vec<u64> = Vec::new();
+        let mut shell_projection = None;
         for (client_id, (cols, rows), cell_size, _is_foreground, mode) in render_targets {
             #[cfg(unix)]
             if matches!(mode, ClientConnectionMode::TerminalObserve { .. })
@@ -603,31 +604,34 @@ impl HeadlessServer {
             };
             let mut shell_projection_revision = 0;
             if matches!(mode, ClientConnectionMode::ClientShell) {
-                let location = self
-                    .clients
-                    .get(&client_id)
-                    .and_then(|client| client.shell_location.clone());
-                let agent_view = self.app.state.agent_view_override.clone();
+                let agent_view = self.app.state.agent_view_override.as_ref();
                 let Some(client) = self.clients.get_mut(&client_id) else {
                     continue;
                 };
-                let (mut candidate, mut completions) = client_shell_snapshot(
-                    &self.app,
-                    &self.client_shell_boot_id,
-                    client.shell_projection_revision,
-                    None,
-                    location.as_ref(),
-                );
-                candidate.config_diagnostic = if client.shell_uses_endpoint_keybindings {
-                    self.server_config_diagnostic.clone()
+                let config_diagnostic = if client.shell_uses_endpoint_keybindings {
+                    self.server_config_diagnostic.as_deref()
                 } else {
-                    self.server_config_diagnostic_without_keybindings.clone()
+                    self.server_config_diagnostic_without_keybindings.as_deref()
                 };
-                candidate.revision = client.shell_projection_revision;
-                if client.shell_snapshot.as_ref() != Some(&candidate)
-                    || client.shell_agent_completions.as_ref() != Some(&completions)
-                    || client.shell_agent_view != agent_view
+                let (candidate, completions) = shell_projection
+                    .get_or_insert_with(|| {
+                        crate::server::client_shell::ShellProjection::new(
+                            &self.app,
+                            &self.client_shell_boot_id,
+                        )
+                    })
+                    .prepare(
+                        &self.app,
+                        client.shell_projection_revision,
+                        config_diagnostic,
+                        client.shell_location.as_ref(),
+                    );
+                if client.shell_snapshot.as_ref() != Some(candidate)
+                    || client.shell_agent_completions.as_ref() != Some(completions)
+                    || client.shell_agent_view.as_ref() != agent_view
                 {
+                    let mut candidate = candidate.clone();
+                    let mut completions = completions.clone();
                     client.shell_projection_revision =
                         client.shell_projection_revision.saturating_add(1);
                     candidate.revision = client.shell_projection_revision;
@@ -651,7 +655,7 @@ impl HeadlessServer {
                         match crate::protocol::endpoint::agent_view_projection_message(
                             &candidate.boot_id,
                             candidate.revision,
-                            agent_view.as_ref(),
+                            agent_view,
                         ) {
                             Ok(message) => Some(message),
                             Err(err) => {
@@ -706,7 +710,7 @@ impl HeadlessServer {
                     }
                     client.shell_snapshot = Some(candidate);
                     client.shell_agent_completions = Some(completions);
-                    client.shell_agent_view = agent_view;
+                    client.shell_agent_view = agent_view.cloned();
                 }
                 shell_projection_revision = client.shell_projection_revision;
                 if !client.shell_surface_active {

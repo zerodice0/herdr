@@ -9,25 +9,32 @@ use tracing::{error, warn};
 use crate::detect::AgentState;
 use crate::events::AppEvent;
 use crate::layout::{Node, PaneId, TileLayout};
-use crate::pane::{PaneLaunchEnv, PaneState};
+use crate::pane::{
+    PaneInitialHistory, PaneLaunchEnv, PaneShellConfig, PaneState, PreparedPaneTerminal,
+};
 use crate::render_signal::RenderSignal;
 use crate::terminal::{TerminalId, TerminalRuntime, TerminalState};
 use crate::workspace::Workspace;
 
 use super::snapshot::{
-    PaneAgentResumeSnapshot, PaneAgentSessionSnapshot, PaneHistorySnapshot, TabHistorySnapshot,
-    WorkspaceHistorySnapshot,
+    PaneAgentResumeSnapshot, PaneAgentSessionSnapshot, PaneHistorySnapshot, PaneSnapshot,
 };
 use super::{
     DirectionSnapshot, LayoutSnapshot, SessionHistorySnapshot, SessionSnapshot, TabSnapshot,
     WorkspaceSnapshot,
 };
 
-struct AgentRestoreState<'a> {
-    enabled: bool,
-    resumed_sessions: &'a mut HashSet<String>,
+struct PaneRestorePlan<'a> {
+    cwd: PathBuf,
+    startup: Option<PaneRestoreStartup<'a>>,
+    size: (u16, u16),
+    prepared_terminal: Option<PreparedPaneTerminal>,
 }
 
+type TabRestorePlans<'a> = HashMap<u32, PaneRestorePlan<'a>>;
+type WorkspaceRestorePlans<'a> = Vec<TabRestorePlans<'a>>;
+
+#[derive(Default)]
 struct PaneRestoreStartup<'a> {
     restore_plan: Option<crate::agent_resume::AgentResumePlan>,
     initial_history_ansi: Option<&'a str>,
@@ -76,20 +83,23 @@ pub fn restore(
     render_notify: Arc<Notify>,
     render_dirty: Arc<RenderSignal>,
 ) -> RestoredSession {
-    let mut imported_panes = HashMap::new();
-    restore_with_imports(
+    let shell_config = PaneShellConfig::new(default_shell, shell_mode);
+    let mut plans = plan_history_replays(snapshot, history, (rows, cols), resume_agents_on_restore);
+    prepare_history_replays(&mut plans, scrollback_limit_bytes, shell_config);
+    restore_with_imports_and_failures(
         snapshot,
-        history,
+        &mut plans,
         rows,
         cols,
         scrollback_limit_bytes,
-        crate::pane::PaneShellConfig::new(default_shell, shell_mode),
+        shell_config,
         resume_agents_on_restore,
-        &mut imported_panes,
+        &mut HashMap::new(),
         events,
         render_notify,
         render_dirty,
     )
+    .0
 }
 
 #[cfg(unix)]
@@ -105,7 +115,6 @@ pub fn restore_handoff(
 ) -> std::io::Result<RestoredSession> {
     restore_with_imports_strict(
         snapshot,
-        None,
         24,
         80,
         scrollback_limit_bytes,
@@ -188,7 +197,6 @@ fn collect_layout_snapshot_pane_ids(node: &LayoutSnapshot, ids: &mut Vec<u32>) {
 #[cfg(unix)]
 fn restore_with_imports_strict(
     snapshot: &SessionSnapshot,
-    history: Option<&SessionHistorySnapshot>,
     rows: u16,
     cols: u16,
     scrollback_limit_bytes: usize,
@@ -201,7 +209,7 @@ fn restore_with_imports_strict(
 ) -> std::io::Result<RestoredSession> {
     let (restored, failed_imports) = restore_with_imports_and_failures(
         snapshot,
-        history,
+        &mut [],
         rows,
         cols,
         scrollback_limit_bytes,
@@ -226,38 +234,120 @@ fn restore_with_imports_strict(
     Ok(restored)
 }
 
-fn restore_with_imports(
+fn plan_history_replays<'a>(
     snapshot: &SessionSnapshot,
-    history: Option<&SessionHistorySnapshot>,
-    rows: u16,
-    cols: u16,
-    scrollback_limit_bytes: usize,
-    shell_config: crate::pane::PaneShellConfig<'_>,
+    history: Option<&'a SessionHistorySnapshot>,
+    size: (u16, u16),
     resume_agents_on_restore: bool,
-    imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
-    events: mpsc::Sender<AppEvent>,
-    render_notify: Arc<Notify>,
-    render_dirty: Arc<RenderSignal>,
-) -> RestoredSession {
-    restore_with_imports_and_failures(
-        snapshot,
-        history,
-        rows,
-        cols,
-        scrollback_limit_bytes,
-        shell_config,
-        resume_agents_on_restore,
-        imported_panes,
-        events,
-        render_notify,
-        render_dirty,
-    )
-    .0
+) -> Vec<WorkspaceRestorePlans<'a>> {
+    let Some(history) = history else {
+        return Vec::new();
+    };
+    if history.layout_fingerprint.is_none()
+        || history.layout_fingerprint != super::snapshot::layout_fingerprint(snapshot)
+    {
+        warn!("Ignoring pane history without a matching session layout");
+        return Vec::new();
+    }
+
+    snapshot
+        .workspaces
+        .iter()
+        .zip(&history.workspaces)
+        .map(|(workspace, history)| {
+            workspace
+                .tabs
+                .iter()
+                .zip(&history.tabs)
+                .map(|(tab, history)| {
+                    let mut plans = HashMap::new();
+                    if !history.panes.is_empty() {
+                        let mut pane_ids = Vec::new();
+                        collect_layout_snapshot_pane_ids(&tab.layout, &mut pane_ids);
+                        for id in pane_ids {
+                            if let Some(pane_history) =
+                                history.panes.get(&id).filter(|pane| !pane.ansi.is_empty())
+                            {
+                                plans.entry(id).or_insert_with(|| {
+                                    PaneRestorePlan::new(
+                                        tab.panes.get(&id),
+                                        Some(pane_history),
+                                        size,
+                                        resume_agents_on_restore,
+                                        false,
+                                    )
+                                });
+                            }
+                        }
+                    }
+                    plans
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn prepare_history_replays(
+    plans: &mut [WorkspaceRestorePlans<'_>],
+    scrollback_limit_bytes: usize,
+    shell_config: PaneShellConfig<'_>,
+) {
+    let jobs: Vec<_> = plans
+        .iter_mut()
+        .flatten()
+        .flat_map(HashMap::values_mut)
+        .filter_map(|plan| {
+            let ansi = plan.startup.as_ref()?.initial_history_ansi?;
+            Some((plan.size, ansi, &mut plan.prepared_terminal))
+        })
+        .collect();
+    if jobs.len() < 2 {
+        return;
+    }
+    let worker_count = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(8)
+        .min(jobs.len());
+    if worker_count < 2 {
+        return;
+    }
+    let jobs = std::sync::Mutex::new(jobs.into_iter());
+    std::thread::scope(|scope| {
+        let mut workers = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let jobs = &jobs;
+            if let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, move || loop {
+                let job = jobs.lock().ok().and_then(|mut jobs| jobs.next());
+                let Some(((rows, cols), ansi, prepared)) = job else {
+                    break;
+                };
+                // Leave the original ANSI available for serial replay unless preparation succeeds.
+                if let Ok(Ok(terminal)) = std::panic::catch_unwind(|| {
+                    TerminalRuntime::prepare_initial_history(
+                        rows,
+                        cols,
+                        scrollback_limit_bytes,
+                        crate::terminal_theme::TerminalTheme::default(),
+                        None,
+                        shell_config,
+                        ansi,
+                    )
+                }) {
+                    *prepared = Some(terminal);
+                }
+            }) {
+                workers.push(worker);
+            }
+        }
+        for worker in workers {
+            let _ = worker.join();
+        }
+    });
 }
 
 fn restore_with_imports_and_failures(
     snapshot: &SessionSnapshot,
-    history: Option<&SessionHistorySnapshot>,
+    plans: &mut [WorkspaceRestorePlans<'_>],
     rows: u16,
     cols: u16,
     scrollback_limit_bytes: usize,
@@ -268,14 +358,6 @@ fn restore_with_imports_and_failures(
     render_notify: Arc<Notify>,
     render_dirty: Arc<RenderSignal>,
 ) -> RestoreFailures<RestoredSession> {
-    let history = history.filter(|history| {
-        let matches = history.layout_fingerprint.is_some()
-            && history.layout_fingerprint == super::snapshot::layout_fingerprint(snapshot);
-        if !matches {
-            tracing::warn!("Ignoring pane history without a matching session layout");
-        }
-        matches
-    });
     let mut workspaces = Vec::new();
     let mut terminals = HashMap::new();
     let mut terminal_runtimes = HashMap::new();
@@ -292,7 +374,7 @@ fn restore_with_imports_and_failures(
         };
         let (restored, workspace_failed_imports) = restore_workspace(
             ws_snap,
-            history.and_then(|history| history.workspaces.get(idx)),
+            plans.get_mut(idx),
             rows,
             cols,
             &runtime_context,
@@ -314,7 +396,7 @@ fn restore_with_imports_and_failures(
 
 fn restore_workspace(
     snap: &WorkspaceSnapshot,
-    history: Option<&WorkspaceHistorySnapshot>,
+    mut plans: Option<&mut WorkspaceRestorePlans<'_>>,
     rows: u16,
     cols: u16,
     runtime_context: &RestoreRuntimeContext<'_>,
@@ -366,7 +448,7 @@ fn restore_workspace(
         let tab_number = snap.public_tab_numbers.get(idx).copied().unwrap_or(idx + 1);
         let (restored_tab, tab_failed_imports) = restore_tab(
             tab_snap,
-            history.and_then(|history| history.tabs.get(idx)),
+            plans.as_deref_mut().and_then(|plans| plans.get_mut(idx)),
             tab_number,
             &workspace_id,
             rows,
@@ -490,7 +572,7 @@ pub(crate) fn restored_worktree_space_membership(
 
 fn restore_tab(
     snap: &TabSnapshot,
-    history: Option<&TabHistorySnapshot>,
+    mut plans: Option<&mut TabRestorePlans<'_>>,
     number: usize,
     workspace_id: &str,
     rows: u16,
@@ -514,13 +596,23 @@ fn restore_tab(
     for id in &pane_ids {
         let old_id = reverse_id_map.get(id);
         let saved_pane = old_id.and_then(|old_id| snap.panes.get(old_id));
-        let saved_cwd = saved_pane
-            .map(|p| p.cwd.clone())
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| "/".into()));
-
-        let cwd = saved_cwd;
-        let has_import = old_id.is_some_and(|old_id| imported_panes.contains_key(old_id));
-        if !has_import && !cwd.is_dir() {
+        let PaneRestorePlan {
+            cwd,
+            startup,
+            size: (rows, cols),
+            prepared_terminal,
+        } = old_id
+            .and_then(|old_id| plans.as_deref_mut()?.remove(old_id))
+            .unwrap_or_else(|| {
+                PaneRestorePlan::new(
+                    saved_pane,
+                    None,
+                    (rows, cols),
+                    runtime_context.resume_agents_on_restore,
+                    old_id.is_some_and(|old_id| imported_panes.contains_key(old_id)),
+                )
+            });
+        let Some(mut startup) = startup else {
             let terminal = unavailable_restored_terminal(
                 saved_pane,
                 cwd,
@@ -530,7 +622,8 @@ fn restore_tab(
             panes.insert(*id, PaneState::new(terminal.id.clone()));
             terminals.push(terminal);
             continue;
-        }
+        };
+        startup.reserve_native_session(resumed_agent_sessions);
 
         let saved_label = saved_pane.and_then(|p| p.label.clone());
         let saved_agent_name = saved_pane.and_then(|p| p.agent_name.clone());
@@ -540,21 +633,6 @@ fn restore_tab(
         let saved_launch_argv = saved_pane.and_then(|p| p.launch_argv.clone());
         let saved_agent_session = saved_pane.and_then(|p| p.agent_session.as_ref());
         let saved_agent_resume = saved_pane.and_then(saved_reported_resume);
-        let saved_history =
-            old_id.and_then(|old_id| history.and_then(|history| history.panes.get(old_id)));
-        let startup = {
-            let mut agent_restore = AgentRestoreState {
-                enabled: runtime_context.resume_agents_on_restore,
-                resumed_sessions: resumed_agent_sessions,
-            };
-            pane_restore_startup(
-                saved_agent_session,
-                saved_agent_resume,
-                &cwd,
-                saved_history,
-                &mut agent_restore,
-            )
-        };
         let restored_agent_resume = saved_agent_resume
             .filter(|_| !startup.duplicate_agent_session)
             .map(reported_resume_from_snapshot);
@@ -635,6 +713,9 @@ fn restore_tab(
             continue;
         }
 
+        let history = prepared_terminal
+            .map(PaneInitialHistory::Prepared)
+            .or_else(|| startup.initial_history_ansi.map(PaneInitialHistory::Ansi));
         let runtime_result = {
             #[cfg(unix)]
             if let Some(imported) = imported_runtime {
@@ -661,7 +742,7 @@ fn restore_tab(
                     None,
                     runtime_context.shell_config,
                     &launch_env,
-                    startup.initial_history_ansi,
+                    history,
                     runtime_context.events.clone(),
                     runtime_context.render_notify.clone(),
                     runtime_context.render_dirty.clone(),
@@ -680,7 +761,7 @@ fn restore_tab(
                     None,
                     runtime_context.shell_config,
                     &launch_env,
-                    startup.initial_history_ansi,
+                    history,
                     runtime_context.events.clone(),
                     runtime_context.render_notify.clone(),
                     runtime_context.render_dirty.clone(),
@@ -819,55 +900,74 @@ fn restore_tab(
     )
 }
 
-fn pane_restore_startup<'a>(
-    session: Option<&PaneAgentSessionSnapshot>,
-    reported_resume: Option<&PaneAgentResumeSnapshot>,
-    cwd: &std::path::Path,
-    history: Option<&'a PaneHistorySnapshot>,
-    agent_restore: &mut AgentRestoreState<'_>,
-) -> PaneRestoreStartup<'a> {
-    // Native agent resume owns the conversation history. If a pane has a
-    // resumable agent session and resume is enabled, do not replay saved pane
-    // presentation history into that terminal, even when this pane is a
-    // duplicate suppressed by session de-duplication.
-    let restore_plan = if !agent_restore.enabled {
-        None
-    } else if let Some(resume) = reported_resume {
-        Some(reported_resume_from_snapshot(resume).plan(cwd))
-    } else {
-        session.and_then(|session| restore_plan_for_snapshot(session, true))
-    };
-    let has_native_agent_restore = restore_plan.is_some();
-    // Reserve before spawning so later panes in the same restore pass cannot
-    // launch the same native agent session. The caller rolls this reservation
-    // back if runtime spawn fails before any agent process is started.
-    let mut reserved_agent_session = None;
-    let duplicate_agent_session = restore_plan.as_ref().is_some_and(|plan| {
-        if agent_restore
-            .resumed_sessions
-            .insert(plan.dedupe_key.clone())
-        {
-            reserved_agent_session = Some(plan.dedupe_key.clone());
-            false
-        } else {
-            true
+impl<'a> PaneRestorePlan<'a> {
+    fn new(
+        saved_pane: Option<&PaneSnapshot>,
+        history: Option<&'a PaneHistorySnapshot>,
+        size: (u16, u16),
+        resume_agents_on_restore: bool,
+        has_import: bool,
+    ) -> Self {
+        let cwd = saved_pane
+            .map(|p| p.cwd.clone())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| "/".into()));
+        let startup = (has_import || cwd.is_dir()).then(|| {
+            PaneRestoreStartup::new(
+                saved_pane.and_then(|p| p.agent_session.as_ref()),
+                saved_pane.and_then(saved_reported_resume),
+                &cwd,
+                history,
+                resume_agents_on_restore,
+            )
+        });
+        Self {
+            cwd,
+            startup,
+            size,
+            prepared_terminal: None,
         }
-    });
-    let restore_plan = if duplicate_agent_session {
-        None
-    } else {
-        restore_plan
-    };
+    }
+}
 
-    PaneRestoreStartup {
-        restore_plan,
-        initial_history_ansi: if has_native_agent_restore {
+impl<'a> PaneRestoreStartup<'a> {
+    fn new(
+        session: Option<&PaneAgentSessionSnapshot>,
+        reported_resume: Option<&PaneAgentResumeSnapshot>,
+        cwd: &std::path::Path,
+        history: Option<&'a PaneHistorySnapshot>,
+        resume_agents_on_restore: bool,
+    ) -> Self {
+        let restore_plan = if !resume_agents_on_restore {
+            None
+        } else if let Some(resume) = reported_resume {
+            Some(reported_resume_from_snapshot(resume).plan(cwd))
+        } else {
+            session.and_then(|session| restore_plan_for_snapshot(session, true))
+        };
+        // Native resume owns the history even for panes suppressed by de-duplication.
+        let initial_history_ansi = if restore_plan.is_some() {
             None
         } else {
             history.map(|history| history.ansi.as_str())
-        },
-        duplicate_agent_session,
-        reserved_agent_session,
+        };
+        Self {
+            restore_plan,
+            initial_history_ansi,
+            ..Self::default()
+        }
+    }
+
+    fn reserve_native_session(&mut self, resumed_sessions: &mut HashSet<String>) {
+        let Some(plan) = &self.restore_plan else {
+            return;
+        };
+        // Reserve in restore order so a failed import can release its reservation.
+        if resumed_sessions.insert(plan.dedupe_key.clone()) {
+            self.reserved_agent_session = Some(plan.dedupe_key.clone());
+        } else {
+            self.duplicate_agent_session = true;
+            self.restore_plan = None;
+        }
     }
 }
 
@@ -1021,7 +1121,31 @@ fn collect_ids_inner(node: &Node, ids: &mut Vec<PaneId>) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::snapshot::WorkspaceHistorySnapshot;
     use super::*;
+
+    struct AgentRestoreState<'a> {
+        enabled: bool,
+        resumed_sessions: &'a mut HashSet<String>,
+    }
+
+    fn pane_restore_startup<'a>(
+        session: Option<&PaneAgentSessionSnapshot>,
+        reported_resume: Option<&PaneAgentResumeSnapshot>,
+        cwd: &std::path::Path,
+        history: Option<&'a PaneHistorySnapshot>,
+        agent_restore: &mut AgentRestoreState<'_>,
+    ) -> PaneRestoreStartup<'a> {
+        let mut startup = PaneRestoreStartup::new(
+            session,
+            reported_resume,
+            cwd,
+            history,
+            agent_restore.enabled,
+        );
+        startup.reserve_native_session(agent_restore.resumed_sessions);
+        startup
+    }
 
     fn test_session_path(name: &str) -> String {
         std::env::current_dir()
@@ -2128,6 +2252,90 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let _ = runtime.try_send_bytes(bytes::Bytes::from_static(b"exit\n"));
+    }
+
+    #[tokio::test]
+    async fn restore_replays_each_panes_history_at_its_own_size() {
+        let cases = [
+            (0, 5, 40, "PANE_ALPHA"),
+            (1, 7, 52, "PANE_BRAVO"),
+            (2, 9, 64, "PANE_CHARLIE"),
+        ];
+        let (mut snapshot, mut history) = snapshot_with_saved_pane_history();
+        let tab = &mut snapshot.workspaces[0].tabs[0];
+        let tab_history = &mut history.workspaces[0].tabs[0];
+        tab_history.panes.get_mut(&0).unwrap().ansi = format!("{}\r\n", cases[0].3);
+        for (old_id, _, _, marker) in cases.into_iter().skip(1) {
+            let (mut pane_snapshot, _) = snapshot_with_saved_pane_history();
+            let pane = pane_snapshot.workspaces[0].tabs[0]
+                .panes
+                .remove(&0)
+                .unwrap();
+            tab.panes.insert(old_id, pane);
+            tab.layout = LayoutSnapshot::Split {
+                direction: DirectionSnapshot::Horizontal,
+                ratio: 0.5,
+                first: Box::new(std::mem::replace(
+                    &mut tab.layout,
+                    LayoutSnapshot::Pane(old_id),
+                )),
+                second: Box::new(LayoutSnapshot::Pane(old_id)),
+            };
+            tab_history.panes.insert(
+                old_id,
+                PaneHistorySnapshot {
+                    ansi: format!("{marker}\r\n"),
+                    lines: 1,
+                },
+            );
+        }
+        history.layout_fingerprint = super::super::snapshot::layout_fingerprint(&snapshot);
+
+        let shell_config = PaneShellConfig::new(
+            test_restore_shell(),
+            crate::config::ShellModeConfig::NonLogin,
+        );
+        let mut plans = plan_history_replays(&snapshot, Some(&history), (24, 80), false);
+        for (old_id, rows, cols, _) in cases {
+            plans[0][0].get_mut(&old_id).unwrap().size = (rows, cols);
+        }
+        prepare_history_replays(&mut plans, 4096, shell_config);
+        let (events, _rx) = mpsc::channel(8);
+        let ((workspaces, _, runtimes), _) = restore_with_imports_and_failures(
+            &snapshot,
+            &mut plans,
+            24,
+            80,
+            4096,
+            shell_config,
+            false,
+            &mut HashMap::new(),
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        );
+        let tab = &workspaces[0].tabs[0];
+        let pane_ids = tab.layout.pane_ids();
+        assert_eq!(pane_ids.len(), cases.len());
+        for (pane, (_, rows, _, marker)) in pane_ids.into_iter().zip(cases) {
+            let terminal_id = tab.terminal_id(pane).unwrap();
+            let runtime = &runtimes[terminal_id];
+            assert_eq!(
+                runtime.scroll_metrics().unwrap().viewport_rows,
+                usize::from(rows),
+            );
+            let text = runtime.recent_unwrapped_text(10);
+            for (_, _, _, other) in cases {
+                assert_eq!(
+                    text.matches(other).count(),
+                    if other == marker { 1 } else { 0 },
+                    "unexpected history for {marker}: {text:?}",
+                );
+            }
+        }
+        for runtime in runtimes.into_values() {
+            runtime.shutdown();
+        }
     }
 
     #[tokio::test]

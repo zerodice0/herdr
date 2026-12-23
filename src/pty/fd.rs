@@ -109,7 +109,10 @@ pub(crate) fn drain_wake_fd(fd: RawFd) -> std::io::Result<()> {
     loop {
         let read = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
         if read == 0 {
-            return Ok(());
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "PTY actor wake pipe closed",
+            ));
         }
         if read > 0 {
             continue;
@@ -208,10 +211,17 @@ pub(crate) fn poll_pty_and_wake(
             ));
         }
 
+        if wake_revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "poll encountered closed or failed PTY actor wake pipe",
+            ));
+        }
+
         return Ok(PtyWakeReadiness {
             pty_read_ready: pty_revents & (libc::POLLIN | libc::POLLHUP) != 0,
             pty_write_ready: pty_revents & (libc::POLLOUT | libc::POLLHUP) != 0,
-            wake_ready: wake_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0,
+            wake_ready: wake_revents & libc::POLLIN != 0,
         });
     }
 }

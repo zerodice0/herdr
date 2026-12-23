@@ -3,11 +3,12 @@ use regex::Regex;
 use crate::api::event_hub::EventHistoryError;
 use crate::api::schema::{
     ErrorBody, ErrorResponse, EventKind, Method, PaneAgentStatusChangedEvent,
-    PaneOutputMatchedEvent, PaneScrollChangedEvent, PaneScrollInfo, Request, Subscription,
-    SubscriptionEventData, SubscriptionEventEnvelope, SubscriptionEventKind,
+    PaneOutputMatchedEvent, PaneReadResult, PaneScrollChangedEvent, PaneScrollInfo, Request,
+    Subscription, SubscriptionEventData, SubscriptionEventEnvelope, SubscriptionEventKind,
 };
 use crate::api::server::{dispatch_to_app_with_timeout, APP_RESPONSE_TIMEOUT};
 use crate::api::{ApiRequestSender, EventHub};
+use crate::pane::OutputWaitSlot;
 
 pub(super) fn output_match_read_source(
     source: &crate::api::schema::ReadSource,
@@ -44,6 +45,9 @@ pub(super) struct ActiveOutputMatchedSubscription {
     regex: Option<Regex>,
     strip_ansi: bool,
     currently_matching: bool,
+    output: OutputWaitSlot,
+    initial_read: Option<PaneReadResult>,
+    retry_read: bool,
     request_prefix: String,
 }
 
@@ -182,26 +186,23 @@ impl ActiveSubscription {
                     crate::api::schema::OutputMatch::Substring { .. } => None,
                 };
 
-                let probe = pane_read(
-                    format!("{request_id}:sub:{index}:probe"),
-                    &pane_id,
-                    source,
-                    lines,
-                    strip_ansi,
-                    api_tx,
-                );
-                probe?;
-
-                Ok(Self::OutputMatched(ActiveOutputMatchedSubscription {
+                let mut subscription = ActiveOutputMatchedSubscription {
                     pane_id,
-                    source,
+                    source: output_match_read_source(&source),
                     lines,
                     matcher: r#match,
                     regex,
                     strip_ansi,
                     currently_matching: false,
+                    output: OutputWaitSlot::default(),
+                    initial_read: None,
+                    retry_read: false,
                     request_prefix: format!("{request_id}:sub:{index}"),
-                }))
+                };
+                let probe = subscription.read("probe", api_tx)?;
+                subscription.pane_id.clone_from(&probe.pane_id);
+                subscription.initial_read = Some(probe);
+                Ok(Self::OutputMatched(subscription))
             }
             Subscription::PaneAgentStatusChanged {
                 pane_id,
@@ -365,16 +366,78 @@ impl ActiveEventSubscription {
 }
 
 impl ActiveOutputMatchedSubscription {
-    fn poll(&mut self, api_tx: &ApiRequestSender) -> Option<SubscriptionEventEnvelope> {
-        let read = pane_read(
-            format!("{}:read", self.request_prefix),
-            &self.pane_id,
-            output_match_read_source(&self.source),
-            self.lines,
-            self.strip_ansi,
+    fn read(
+        &self,
+        suffix: &str,
+        api_tx: &ApiRequestSender,
+    ) -> Result<PaneReadResult, ErrorResponse> {
+        let request_id = format!("{}:{suffix}", self.request_prefix);
+        let response = dispatch_to_app_with_timeout(
+            Request {
+                id: request_id.clone(),
+                method: Method::PaneRead(crate::api::schema::PaneReadParams {
+                    pane_id: self.pane_id.clone(),
+                    source: self.source,
+                    lines: self.lines,
+                    format: crate::api::schema::ReadFormat::Text,
+                    strip_ansi: self.strip_ansi,
+                    intent: crate::api::schema::ReadIntent::Watch(self.output.clone()),
+                }),
+            },
             api_tx,
-        )
-        .ok()?;
+            Some(APP_RESPONSE_TIMEOUT),
+        );
+        let mut value: serde_json::Value =
+            serde_json::from_str(&response).map_err(|_| ErrorResponse {
+                id: request_id.clone(),
+                error: ErrorBody {
+                    code: "internal_error".into(),
+                    message: "failed to decode pane read response".into(),
+                },
+            })?;
+        if value.get("error").is_some() {
+            return Err(
+                serde_json::from_value(value).unwrap_or_else(|_| ErrorResponse {
+                    id: request_id,
+                    error: ErrorBody {
+                        code: "internal_error".into(),
+                        message: "failed to decode pane read error".into(),
+                    },
+                }),
+            );
+        }
+        let read = value
+            .get_mut("result")
+            .and_then(|result| result.get_mut("read"))
+            .map(serde_json::Value::take)
+            .unwrap_or_default();
+        serde_json::from_value(read).map_err(|_| ErrorResponse {
+            id: request_id,
+            error: ErrorBody {
+                code: "internal_error".into(),
+                message: "failed to decode pane read result".into(),
+            },
+        })
+    }
+
+    fn poll(&mut self, api_tx: &ApiRequestSender) -> Option<SubscriptionEventEnvelope> {
+        let initial = self.initial_read.take();
+        let read = if std::mem::take(&mut self.retry_read) || self.output.has_changed() {
+            match self.read("read", api_tx) {
+                Ok(read) => read,
+                Err(error) => {
+                    if error.error.code == "pane_not_found" {
+                        self.output.disarm();
+                    } else {
+                        // The app may have rearmed the slot even though we did not get a snapshot.
+                        self.retry_read = true;
+                    }
+                    return None;
+                }
+            }
+        } else {
+            initial?
+        };
 
         let matched_line = match_output(&read.text, &self.matcher, self.regex.as_ref());
         match matched_line {
@@ -581,54 +644,6 @@ impl ActiveScrollChangedSubscription {
     }
 }
 
-fn pane_read(
-    request_id: String,
-    pane_id: &str,
-    source: crate::api::schema::ReadSource,
-    lines: Option<u32>,
-    strip_ansi: bool,
-    api_tx: &ApiRequestSender,
-) -> Result<crate::api::schema::PaneReadResult, ErrorResponse> {
-    let response = dispatch_to_app_with_timeout(
-        Request {
-            id: request_id.clone(),
-            method: Method::PaneRead(crate::api::schema::PaneReadParams {
-                pane_id: pane_id.to_string(),
-                source,
-                lines,
-                format: crate::api::schema::ReadFormat::Text,
-                strip_ansi,
-                intent: crate::api::schema::ReadIntent::Passive,
-            }),
-        },
-        api_tx,
-        Some(APP_RESPONSE_TIMEOUT),
-    );
-    let value: serde_json::Value = serde_json::from_str(&response).map_err(|_| ErrorResponse {
-        id: request_id.clone(),
-        error: ErrorBody {
-            code: "internal_error".into(),
-            message: "failed to decode pane read response".into(),
-        },
-    })?;
-    if value.get("error").is_some() {
-        return serde_json::from_value(value).map_err(|_| ErrorResponse {
-            id: request_id,
-            error: ErrorBody {
-                code: "internal_error".into(),
-                message: "failed to decode pane read error".into(),
-            },
-        });
-    }
-    serde_json::from_value(value["result"]["read"].clone()).map_err(|_| ErrorResponse {
-        id: request_id,
-        error: ErrorBody {
-            code: "internal_error".into(),
-            message: "failed to decode pane read result".into(),
-        },
-    })
-}
-
 fn pane_get(
     request_id: String,
     pane_id: &str,
@@ -674,9 +689,18 @@ fn pane_get(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
 
     use super::*;
-    use crate::api::schema::{AgentStatus, EventData, EventEnvelope, EventKind, PaneInfo};
+    use crate::api::schema::{
+        AgentStatus, EventData, EventEnvelope, EventKind, OutputMatch, PaneInfo, ReadIntent,
+        ReadSource, ResponseResult, SuccessResponse,
+    };
+    use crate::api::ApiRequestMessage;
+    use crate::pane::{PaneRuntime, TestOutputWatch};
 
     fn presentation_event(title: Option<&str>) -> EventEnvelope {
         EventEnvelope {
@@ -724,6 +748,248 @@ mod tests {
             agent_session: None,
             scroll,
             revision: 0,
+        }
+    }
+
+    #[test]
+    fn output_subscription_samples_only_after_a_pane_change() {
+        type Change = Box<dyn FnOnce(&mut Option<PaneRuntime>, &mut &'static str) + Send>;
+
+        let (api_tx, mut api_rx) = tokio::sync::mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (change_tx, mut change_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(Change, std::sync::mpsc::Sender<()>)>();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let app_reads = Arc::clone(&reads);
+        let app = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let mut pane = Some(PaneRuntime::test_with_scrollback_bytes(
+                        20,
+                        4,
+                        100_000,
+                        b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nneedle\r\nseven",
+                    ));
+                    let mut tab_id = "tab_1";
+                    loop {
+                        tokio::select! {
+                            Some((change, done)) = change_rx.recv() => {
+                                change(&mut pane, &mut tab_id);
+                                done.send(()).unwrap();
+                            }
+                            Some(message) = api_rx.recv() => {
+                                let Method::PaneRead(params) = message.request.method else {
+                                    panic!("expected pane read");
+                                };
+                                let response = if let Some(pane) = &pane {
+                                    let ReadIntent::Watch(slot) = params.intent else {
+                                        panic!("expected a watched read");
+                                    };
+                                    pane.arm_output_wait(&slot);
+                                    serde_json::to_string(&SuccessResponse {
+                                        id: message.request.id,
+                                        result: ResponseResult::PaneRead {
+                                            read: PaneReadResult {
+                                                pane_id: params.pane_id,
+                                                workspace_id: "workspace_1".into(),
+                                                tab_id: tab_id.into(),
+                                                source: params.source,
+                                                format: params.format,
+                                                text: pane.visible_text(),
+                                                revision: 0,
+                                                truncated: false,
+                                            },
+                                        },
+                                    })
+                                } else {
+                                    serde_json::to_string(&ErrorResponse {
+                                        id: message.request.id,
+                                        error: ErrorBody {
+                                            code: "pane_not_found".into(),
+                                            message: "pane_1 not found".into(),
+                                        },
+                                    })
+                                };
+                                app_reads.fetch_add(1, Ordering::Relaxed);
+                                message.respond_to.send(response.unwrap()).unwrap();
+                            }
+                            else => break,
+                        }
+                    }
+                });
+        });
+
+        let event_hub = EventHub::default();
+        let subscribe = || {
+            ActiveSubscription::new(
+                Subscription::PaneOutputMatched {
+                    pane_id: "pane_1".into(),
+                    source: ReadSource::Visible,
+                    lines: None,
+                    r#match: OutputMatch::Substring {
+                        value: "needle".into(),
+                    },
+                    strip_ansi: true,
+                },
+                "test",
+                0,
+                &api_tx,
+                &event_hub,
+                event_hub.current_sequence(),
+            )
+        };
+        let mut subscription = subscribe().unwrap();
+        let poll = |subscription: &mut ActiveSubscription, sample_due| {
+            subscription
+                .poll_batch(&api_tx, &event_hub, sample_due)
+                .unwrap()
+        };
+        assert!(poll(&mut subscription, false).is_empty());
+        let initial = poll(&mut subscription, true);
+        assert_eq!(initial[0]["data"]["matched_line"], "needle");
+        for _ in 0..4 {
+            assert!(poll(&mut subscription, true).is_empty());
+        }
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+        let change_and_sample = |subscription: &mut ActiveSubscription, change: Change| {
+            let before = reads.load(Ordering::Relaxed);
+            let (done, changed) = std::sync::mpsc::channel();
+            assert!(change_tx.send((change, done)).is_ok());
+            changed.recv().unwrap();
+            assert!(poll(subscription, false).is_empty());
+            assert_eq!(reads.load(Ordering::Relaxed), before);
+            let events = poll(subscription, true);
+            assert_eq!(reads.load(Ordering::Relaxed), before + 1);
+            events
+        };
+        let unmatched = change_and_sample(
+            &mut subscription,
+            Box::new(|pane, _| pane.as_ref().unwrap().scroll_up(2)),
+        );
+        assert!(unmatched.is_empty());
+        let matched = change_and_sample(
+            &mut subscription,
+            Box::new(|pane, tab_id| {
+                *tab_id = "tab_2";
+                pane.as_ref().unwrap().scroll_down(2);
+            }),
+        );
+        assert_eq!(matched[0]["data"]["read"]["tab_id"], "tab_2");
+        assert_eq!(matched[0]["data"]["matched_line"], "needle");
+
+        let offset = change_and_sample(
+            &mut subscription,
+            Box::new(|pane, _| pane.as_ref().unwrap().set_scroll_offset_from_bottom(2)),
+        );
+        assert!(offset.is_empty());
+        let reset = change_and_sample(
+            &mut subscription,
+            Box::new(|pane, _| pane.as_ref().unwrap().scroll_reset()),
+        );
+        assert_eq!(reset[0]["data"]["matched_line"], "needle");
+        let resized = change_and_sample(
+            &mut subscription,
+            Box::new(|pane, _| pane.as_ref().unwrap().resize(5, 24, 0, 0)),
+        );
+        assert!(resized.is_empty());
+        let cleared = change_and_sample(
+            &mut subscription,
+            Box::new(|pane, _| pane.as_ref().unwrap().clear_screen().unwrap()),
+        );
+        assert!(cleared.is_empty());
+
+        let replaced = change_and_sample(
+            &mut subscription,
+            Box::new(|pane, _| {
+                *pane = Some(PaneRuntime::test_with_screen_bytes(24, 5, b"new needle"));
+            }),
+        );
+        assert_eq!(replaced[0]["data"]["matched_line"], "new needle");
+        assert!(change_and_sample(&mut subscription, Box::new(|pane, _| *pane = None)).is_empty());
+        let after_close = reads.load(Ordering::Relaxed);
+        assert!(poll(&mut subscription, true).is_empty());
+        assert_eq!(reads.load(Ordering::Relaxed), after_close);
+        assert_eq!(subscribe().err().unwrap().error.code, "pane_not_found");
+
+        drop(api_tx);
+        drop(change_tx);
+        app.join().unwrap();
+    }
+
+    #[test]
+    fn output_subscription_retries_a_failed_read_without_another_change() {
+        for malformed_response in [None, Some(r#"{"result":{"read":null}}"#)] {
+            let (api_tx, mut api_rx) = tokio::sync::mpsc::unbounded_channel::<ApiRequestMessage>();
+            let watch = Arc::new(TestOutputWatch::default());
+            let app_watch = Arc::clone(&watch);
+            let app = std::thread::spawn(move || {
+                for text in [Some("quiet"), None, Some("needle")] {
+                    let message = api_rx.blocking_recv().unwrap();
+                    let Method::PaneRead(params) = message.request.method else {
+                        panic!("expected pane read");
+                    };
+                    let ReadIntent::Watch(slot) = params.intent else {
+                        panic!("expected a watched read");
+                    };
+                    app_watch.arm(&slot);
+                    let response = if let Some(text) = text {
+                        serde_json::to_string(&SuccessResponse {
+                            id: message.request.id,
+                            result: ResponseResult::PaneRead {
+                                read: PaneReadResult {
+                                    pane_id: params.pane_id,
+                                    workspace_id: "workspace_1".into(),
+                                    tab_id: "tab_1".into(),
+                                    source: params.source,
+                                    format: params.format,
+                                    text: text.into(),
+                                    revision: 0,
+                                    truncated: false,
+                                },
+                            },
+                        })
+                        .unwrap()
+                    } else if let Some(response) = malformed_response {
+                        response.to_owned()
+                    } else {
+                        // Drop the response channel after arming, as when dispatch loses the response.
+                        continue;
+                    };
+                    message.respond_to.send(response).unwrap();
+                }
+            });
+
+            let event_hub = EventHub::default();
+            let mut subscription = ActiveSubscription::new(
+                Subscription::PaneOutputMatched {
+                    pane_id: "pane_1".into(),
+                    source: ReadSource::Visible,
+                    lines: None,
+                    r#match: OutputMatch::Substring {
+                        value: "needle".into(),
+                    },
+                    strip_ansi: true,
+                },
+                "retry",
+                0,
+                &api_tx,
+                &event_hub,
+                event_hub.current_sequence(),
+            )
+            .unwrap();
+            let mut poll = |due| subscription.poll_batch(&api_tx, &event_hub, due).unwrap();
+            assert!(poll(true).is_empty());
+            watch.notify();
+            assert!(poll(true).is_empty());
+            assert!(poll(false).is_empty());
+            let events = poll(true);
+            assert_eq!(events[0]["data"]["matched_line"], "needle");
+            assert!(poll(true).is_empty());
+
+            app.join().unwrap();
         }
     }
 

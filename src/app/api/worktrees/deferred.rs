@@ -344,12 +344,16 @@ impl App {
             }
         }
 
-        let shutdown_panes =
+        let (shutdown_panes, runtimes, prior_shutdowns) =
             if Self::should_shutdown_workspace_terminal_runtimes_for_worktree_remove(params.force) {
-                self.shutdown_workspace_terminal_runtimes_for_worktree_remove(ws_idx)
+                let (panes, runtimes) =
+                    self.take_workspace_terminal_runtimes_for_worktree_remove(ws_idx);
+                // A pane detached by an earlier close may still have this checkout open.
+                (panes, runtimes, self.outstanding_terminal_shutdowns())
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new(), Vec::new())
             };
+        let shutdown_done = (!runtimes.is_empty()).then(|| self.track_terminal_shutdown());
 
         let operation_id = self.next_api_worktree_operation_id();
         self.pending_api_worktree_removes
@@ -385,8 +389,13 @@ impl App {
         };
         let spawned = crate::thread_spawn::spawn_named_with(
             "herdr-worktree-remove",
-            finished,
-            move |mut finished| {
+            (finished, runtimes, shutdown_done),
+            move |(mut finished, runtimes, shutdown_done)| {
+                crate::terminal::TerminalRuntime::shutdown_batch(runtimes);
+                drop(shutdown_done);
+                for shutdown in prior_shutdowns {
+                    shutdown.wait();
+                }
                 finished.result = crate::worktree::run_worktree_remove_command_with_recovery(
                     &command,
                     &repo_root,
@@ -398,7 +407,9 @@ impl App {
                     event_tx.blocking_send(AppEvent::WorktreeRemoveFinished(Box::new(finished)));
             },
         );
-        if let Err((mut finished, err)) = spawned {
+        if let Err(((mut finished, runtimes, shutdown_done), err)) = spawned {
+            crate::terminal::TerminalRuntime::shutdown_batch(runtimes);
+            drop(shutdown_done);
             finished.result = Err(format!("could not start worktree removal: {err}"));
             self.queue_worktree_spawn_failure(AppEvent::WorktreeRemoveFinished(Box::new(finished)));
         }

@@ -577,19 +577,44 @@ impl HeadlessServer {
             crate::kitty_graphics::HostCellSize::default()
         };
         let area = Rect::new(0, 0, cols, rows);
-        if self.app_client_count() == 1 {
-            for (workspace_index, workspace) in self.app.state.workspaces.iter().enumerate() {
-                for tab_index in 0..workspace.tabs.len() {
-                    crate::ui::resize_tab_surface(
-                        &self.app.state,
-                        &self.app.terminal_runtimes,
-                        workspace_index,
-                        tab_index,
-                        area,
-                        cell_size,
-                    );
-                }
+        if let Some(only_client_id) = self.only_attached_shell_client_id() {
+            let visible = self.shell_target_for_client(only_client_id);
+            if let Some(visible) = visible {
+                crate::ui::resize_tab_surface(
+                    &self.app.state,
+                    &self.app.terminal_runtimes,
+                    visible.workspace_index,
+                    visible.tab_index,
+                    area,
+                    cell_size,
+                );
             }
+            crate::ui::resize_background_tab_panes(
+                &self.app.state,
+                &self.app.terminal_runtimes,
+                visible,
+                area,
+                cell_size,
+                Some(&self.background_pane_resizer),
+            );
+        } else if (!client.is_active_shell_client()
+            || self.shell_target_for_client(client_id) != Some(target))
+            && self.has_app_client()
+            && !self.clients.iter().any(|(&id, shell)| {
+                shell.is_active_shell_client()
+                    && shell.writer.is_some()
+                    && self.shell_target_for_client(id) == Some(target)
+            })
+        {
+            crate::ui::resize_tab_surface_with_worker(
+                &self.app.state,
+                &self.app.terminal_runtimes,
+                target.workspace_index,
+                target.tab_index,
+                area,
+                cell_size,
+                Some(&self.background_pane_resizer),
+            );
         } else {
             crate::ui::compute_tab_surface_for(
                 &self.app.state,
@@ -610,24 +635,20 @@ impl HeadlessServer {
         true
     }
 
+    fn only_attached_shell_client_id(&self) -> Option<u64> {
+        let mut attached = self.clients.iter().filter_map(|(&id, client)| {
+            (client.is_active_shell_client() && client.writer.is_some()).then_some(id)
+        });
+        let only = attached.next()?;
+        attached.next().is_none().then_some(only)
+    }
+
     pub(super) fn resize_tabs_for_only_shell_client(
         &mut self,
         start_pending_agent_resumes: bool,
     ) -> bool {
-        let active_shell_count = self
-            .clients
-            .values()
-            .filter(|client| client.is_active_shell_client() && client.writer.is_some())
-            .count();
-        if active_shell_count != 1 {
-            return false;
-        }
-        let Some(client_id) = self.clients.iter().find_map(|(&client_id, client)| {
-            (client.is_active_shell_client() && client.writer.is_some()).then_some(client_id)
-        }) else {
-            return false;
-        };
-        self.apply_shell_tab_geometry(client_id, start_pending_agent_resumes)
+        self.only_attached_shell_client_id()
+            .is_some_and(|id| self.apply_shell_tab_geometry(id, start_pending_agent_resumes))
     }
 
     pub(super) fn reapply_controlled_shell_tab_geometry(

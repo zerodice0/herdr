@@ -1,7 +1,7 @@
-//! Wakes API waiters when a pane receives output, without costing panes nobody waits on.
+//! Signals API readers when a pane's output or viewport changes.
 
 use std::sync::{
-    atomic::{fence, AtomicUsize, Ordering},
+    atomic::{AtomicUsize, Ordering},
     Arc, Condvar, Mutex, MutexGuard,
 };
 use std::time::Duration;
@@ -17,9 +17,9 @@ pub(crate) struct OutputWatch {
 impl OutputWatch {
     /// Call after the output is readable.
     pub(super) fn notify(&self) {
-        // Pairs with the registration in `OutputWaiter::new`: either this load sees the
-        // waiter, or the waiter's following read sees the output.
-        fence(Ordering::SeqCst);
+        // A snapshot takes the same terminal lock as a concurrent PTY write. If
+        // the snapshot goes first, registration precedes this load through that
+        // lock; if the write goes first, the snapshot already sees the change.
         if self.waiters.load(Ordering::Relaxed) == 0 {
             return;
         }
@@ -43,7 +43,6 @@ struct OutputWaiter {
 impl OutputWaiter {
     fn new(watch: Arc<OutputWatch>) -> Self {
         watch.waiters.fetch_add(1, Ordering::Relaxed);
-        fence(Ordering::SeqCst);
         let seen = *watch.generation();
         Self { watch, seen }
     }
@@ -55,8 +54,8 @@ impl Drop for OutputWaiter {
     }
 }
 
-/// Carried by a passive read: the app arms it with the pane's watch before reading, and
-/// the requesting thread then waits for output newer than that read.
+/// The app arms this before taking a snapshot, so one reader cannot consume
+/// another reader's notifications.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct OutputWaitSlot(Arc<Mutex<Option<OutputWaiter>>>);
 
@@ -77,6 +76,16 @@ impl OutputWaitSlot {
             }
             _ => *slot = Some(OutputWaiter::new(Arc::clone(watch))),
         }
+    }
+
+    pub(crate) fn has_changed(&self) -> bool {
+        self.waiter()
+            .as_ref()
+            .is_some_and(|waiter| *waiter.watch.generation() != waiter.seen)
+    }
+
+    pub(crate) fn disarm(&self) {
+        *self.waiter() = None;
     }
 
     /// Returns whether output arrived after the armed read, waiting up to `timeout`.
@@ -100,6 +109,21 @@ impl OutputWaitSlot {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestOutputWatch(Arc<OutputWatch>);
+
+#[cfg(test)]
+impl TestOutputWatch {
+    pub(crate) fn arm(&self, slot: &OutputWaitSlot) {
+        slot.arm(&self.0);
+    }
+
+    pub(crate) fn notify(&self) {
+        self.0.notify();
     }
 }
 
@@ -129,6 +153,21 @@ mod tests {
         });
         assert!(slot.wait(LONG));
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn rearming_one_slot_does_not_consume_another_slots_change() {
+        let watch = Arc::new(OutputWatch::default());
+        let first = OutputWaitSlot::default();
+        let second = OutputWaitSlot::default();
+        first.arm(&watch);
+        second.arm(&watch);
+
+        watch.notify();
+        assert!(first.has_changed());
+        first.arm(&watch);
+        assert!(!first.has_changed());
+        assert!(second.has_changed());
     }
 
     #[test]

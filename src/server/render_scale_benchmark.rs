@@ -263,19 +263,15 @@ fn profile_snapshot_encoding(
             }
         }
         let started = Instant::now();
-        let (template, completions) = super::client_shell::snapshot_with_completions(
-            &pipeline.app,
-            "bench-boot",
-            1,
-            None,
-            None,
-        );
-        let construction_elapsed = started.elapsed();
+        let mut projection = super::client_shell::ShellProjection::new(&pipeline.app, "bench-boot");
+        let mut construction_elapsed = started.elapsed();
         for client_index in 0..client_count {
-            let mut snapshot = template.clone();
-            snapshot.revision = client_index as u64 + 1;
-            let mut completions = completions.clone();
-            completions.revision = snapshot.revision;
+            let construction_started = Instant::now();
+            let (snapshot, completions) =
+                projection.prepare(&pipeline.app, client_index as u64 + 1, None, None);
+            let snapshot = snapshot.clone();
+            let completions = completions.clone();
+            construction_elapsed += construction_started.elapsed();
             let companion = crate::protocol::endpoint::agent_completions_message(&completions)
                 .expect("benchmark completion projection should serialize");
             black_box(

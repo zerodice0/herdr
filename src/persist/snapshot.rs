@@ -5,7 +5,8 @@ use ratatui::layout::Direction;
 use serde::{Deserialize, Serialize};
 
 use crate::layout::Node;
-use crate::terminal::TerminalRuntimeRegistry;
+use crate::pane::PaneHistorySource;
+use crate::terminal::{TerminalId, TerminalRuntimeRegistry};
 use crate::workspace::Workspace;
 
 /// Current snapshot format version.
@@ -413,8 +414,48 @@ pub(super) fn layout_fingerprint(snapshot: &SessionSnapshot) -> Option<String> {
     Some(format!("{:x}", Sha256::digest(bytes)))
 }
 
+pub(crate) struct SessionHistorySources(pub(super) Vec<Vec<Vec<HistoryPane>>>);
+
+pub(super) struct HistoryPane {
+    pub pane_id: u32,
+    pub terminal_id: TerminalId,
+    pub source: PaneHistorySource,
+}
+
+pub(crate) fn capture_history_sources(
+    workspaces: &[Workspace],
+    terminal_runtimes: &TerminalRuntimeRegistry,
+) -> SessionHistorySources {
+    SessionHistorySources(
+        workspaces
+            .iter()
+            .map(|workspace| {
+                workspace
+                    .tabs
+                    .iter()
+                    .map(|tab| {
+                        tab.panes
+                            .iter()
+                            .filter_map(|(pane_id, pane)| {
+                                let terminal_id = &pane.attached_terminal_id;
+                                let runtime = terminal_runtimes.get(terminal_id)?;
+                                Some(HistoryPane {
+                                    pane_id: pane_id.raw(),
+                                    terminal_id: terminal_id.clone(),
+                                    source: runtime.history_source(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect(),
+    )
+}
+
 /// Capture pane screen history separately from the structural session snapshot.
-pub fn capture_history(
+#[cfg(test)]
+pub(super) fn capture_history(
     snapshot: &SessionSnapshot,
     workspaces: &[Workspace],
     terminal_runtimes: &TerminalRuntimeRegistry,
@@ -437,6 +478,7 @@ pub fn capture_history(
     }
 }
 
+#[cfg(test)]
 fn capture_tab_history(
     tab: &crate::workspace::Tab,
     terminal_runtimes: &TerminalRuntimeRegistry,
@@ -450,6 +492,7 @@ fn capture_tab_history(
     panes
 }
 
+#[cfg(test)]
 fn capture_pane_history(
     pane: Option<&crate::pane::PaneState>,
     terminal_runtimes: &TerminalRuntimeRegistry,

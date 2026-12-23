@@ -67,14 +67,6 @@ impl TerminalRuntimeRegistry {
         }
     }
 
-    #[cfg(unix)]
-    pub(crate) fn drain_for_handoff(
-        &mut self,
-    ) -> impl Iterator<Item = (TerminalId, TerminalRuntime)> + '_ {
-        self.runtimes.drain()
-    }
-
-    #[cfg(test)]
     pub(crate) fn drain(&mut self) -> impl Iterator<Item = (TerminalId, TerminalRuntime)> + '_ {
         self.runtimes.drain()
     }

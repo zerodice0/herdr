@@ -59,14 +59,11 @@ impl HeadlessServer {
         let _ = reject_pending_client_connections(&self.client_listener);
 
         let mut paused_terminal_ids = Vec::new();
-        for terminal_id in pane_by_terminal.keys() {
-            if let Some(runtime) = self.app.terminal_runtimes.get(terminal_id) {
-                if let Err(err) = runtime.pause_handoff_reader(Duration::from_secs(2)) {
-                    self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
-                    return Err(err);
-                }
-                paused_terminal_ids.push(terminal_id.clone());
-            }
+        if let Err(err) =
+            self.pause_handoff_runtimes(pane_by_terminal.keys(), &mut paused_terminal_ids)
+        {
+            self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
+            return Err(err);
         }
 
         let snapshot = crate::persist::capture(
@@ -211,13 +208,18 @@ impl HeadlessServer {
             return Err(err);
         }
 
-        for (terminal_id, runtime) in self.app.terminal_runtimes.drain_for_handoff() {
+        let mut untransferred = Vec::new();
+        for (terminal_id, mut runtime) in self.app.terminal_runtimes.drain() {
             if !pane_by_terminal.contains_key(&terminal_id) {
+                runtime.stop_background_tasks();
+                untransferred.push(runtime);
                 continue;
             }
             debug!(terminal = %terminal_id, "preserving pane runtime for handoff");
             runtime.preserve_for_handoff();
         }
+        self.app
+            .shutdown_terminal_runtimes_in_background(untransferred);
         crate::server::handoff::wait_owned_ack(&mut stream);
 
         Ok(())
@@ -236,6 +238,23 @@ impl HeadlessServer {
         _params: crate::api::schema::ServerLiveHandoffParams,
     ) -> io::Result<()> {
         Err(io::Error::other("live handoff is only supported on Unix"))
+    }
+
+    #[cfg(unix)]
+    pub(super) fn pause_handoff_runtimes<'a>(
+        &self,
+        terminal_ids: impl IntoIterator<Item = &'a crate::terminal::TerminalId>,
+        paused_terminal_ids: &mut Vec<crate::terminal::TerminalId>,
+    ) -> io::Result<()> {
+        // Quiescing the actors drains resize requests already sent to their PTYs.
+        self.background_pane_resizer.flush();
+        for terminal_id in terminal_ids {
+            if let Some(runtime) = self.app.terminal_runtimes.get(terminal_id) {
+                runtime.pause_handoff_reader(Duration::from_secs(2))?;
+                paused_terminal_ids.push(terminal_id.clone());
+            }
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -294,9 +313,13 @@ impl HeadlessServer {
             return;
         }
         self.pending_handoff_repaint_nudge = false;
-        self.app
-            .terminal_runtimes
-            .nudge_child_redraw_after_handoff();
+        if self.app.terminal_runtimes.values().next().is_some() {
+            // A nudge restores the passed PTY size. Apply the wanted geometry first.
+            self.background_pane_resizer.flush();
+            self.app
+                .terminal_runtimes
+                .nudge_child_redraw_after_handoff();
+        }
     }
 
     #[cfg(not(unix))]
@@ -364,6 +387,14 @@ impl HeadlessServer {
         self.cleanup_sockets()?;
 
         Ok(())
+    }
+
+    pub(super) fn finalize_shutdown(&mut self) {
+        // Session persistence still needs the live terminal runtimes.
+        if self.app.policy.persist_session {
+            self.app.save_session_on_shutdown();
+        }
+        self.app.finish_terminal_shutdowns();
     }
 
     /// Removes socket files created by the server.

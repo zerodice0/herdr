@@ -126,13 +126,9 @@ impl DetectionTextCache {
         read: impl FnOnce() -> (String, bool),
     ) -> bool {
         let before = content_seq.load(Ordering::Acquire);
-        // Identified agents retain their existing screen-read behavior everywhere.
-        if agent.is_none()
-            // The terminal accessor also returns empty on failure; keep retrying it.
-            && !self.text.is_empty()
-            && before.is_multiple_of(2)
-            && self.revision == Some(before)
-        {
+        // A cached revision confirms a reusable read, even if the text was empty.
+        // Identified agents retain their existing screen-read behavior.
+        if agent.is_none() && self.revision == Some(before) {
             return false;
         }
         let (text, reusable) = read();
@@ -419,6 +415,20 @@ mod tests {
         sequence.store(6, Ordering::Release);
         assert!(cache.refresh(None, &sequence, || (String::new(), false)));
         assert!(cache.refresh(None, &sequence, || ("retry after empty read".into(), true)));
+    }
+
+    #[test]
+    fn unidentified_text_cache_reads_unchanged_empty_screen_once() {
+        let sequence = AtomicU64::new(0);
+        let mut cache = DetectionTextCache::default();
+        let mut reads = 0;
+        for _ in 0..3 {
+            assert!(!cache.refresh(None, &sequence, || {
+                reads += 1;
+                (String::new(), true)
+            }));
+        }
+        assert_eq!(reads, 1);
     }
 
     #[test]
