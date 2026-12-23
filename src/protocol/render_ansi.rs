@@ -148,9 +148,10 @@ impl BlitEncoder {
         suppress_visible_cursor: bool,
     ) -> Option<EncodedBlit> {
         let frame = self.last_frame.as_ref()?;
-        if rows.iter().any(|row| !patch_row_fits(frame, row)) || patch_rows_overlap(rows) {
+        if rows.iter().any(|row| !patch_row_fits(frame, row)) {
             return None;
         }
+        let ordered_rows = patch_rows_in_screen_order(rows)?;
         // Metadata revisions need no output unless the cursor's display policy changed.
         if rows.is_empty()
             && cursor == frame.cursor
@@ -170,7 +171,7 @@ impl BlitEncoder {
         blit_patch_to(
             &mut bytes,
             frame,
-            rows,
+            &ordered_rows,
             cursor,
             &mut next_last_visible_cursor,
             &mut next_last_cursor_shape,
@@ -571,18 +572,19 @@ fn patch_cell_mut(rows: &mut [PaneSurfacePatchRow], x: u16, y: u16) -> Option<&m
     })
 }
 
-fn patch_rows_overlap(rows: &[PaneSurfacePatchRow]) -> bool {
-    if rows.len() < 2 {
-        return false;
-    }
-    let mut spans = rows
-        .iter()
-        .map(|row| (row.y, row.x, row.x.saturating_add(row.cells.len() as u16)))
-        .collect::<Vec<_>>();
-    spans.sort_unstable();
-    spans
+/// The column behind a span that passed [`patch_row_fits`].
+fn patch_row_end(row: &PaneSurfacePatchRow) -> u16 {
+    row.x.saturating_add(row.cells.len() as u16)
+}
+
+/// Returns `None` when spans overlap.
+fn patch_rows_in_screen_order(rows: &[PaneSurfacePatchRow]) -> Option<Vec<&PaneSurfacePatchRow>> {
+    let mut ordered = rows.iter().collect::<Vec<_>>();
+    ordered.sort_unstable_by_key(|row| (row.y, row.x));
+    ordered
         .windows(2)
-        .any(|pair| pair[0].0 == pair[1].0 && pair[1].1 < pair[0].2)
+        .all(|pair| pair[0].y != pair[1].y || patch_row_end(pair[0]) <= pair[1].x)
+        .then_some(ordered)
 }
 
 fn patch_row_fits(frame: &FrameData, row: &PaneSurfacePatchRow) -> bool {
@@ -603,10 +605,11 @@ fn patch_row_fits(frame: &FrameData, row: &PaneSurfacePatchRow) -> bool {
         .is_some_and(|cells| cells.iter().all(|cell| cell.hyperlink.is_none()))
 }
 
+/// Writes the changed cells of `rows`, which must be in screen order.
 fn blit_patch_to(
     mut writer: impl Write,
     frame: &FrameData,
-    rows: &[PaneSurfacePatchRow],
+    rows: &[&PaneSurfacePatchRow],
     cursor: Option<CursorState>,
     last_visible_cursor: &mut Option<(u16, u16)>,
     last_cursor_shape: &mut u8,
@@ -617,10 +620,24 @@ fn blit_patch_to(
     let mut last_sgr = String::new();
     let mut last_style = None;
     let mut active_hyperlink = None;
+    let mut invalidated = 0usize;
+    let mut to_skip = 0usize;
+    let mut next_inline_col = None;
+    let mut previous_end = None;
     for row in rows {
-        let mut invalidated = 0usize;
-        let mut to_skip = 0usize;
-        let mut next_inline_col = None;
+        if previous_end != Some((row.x, row.y)) {
+            // A span can start behind a wide glyph that it leaves unchanged. Writing the
+            // covered cell would erase that glyph.
+            let covered = row
+                .x
+                .checked_sub(1)
+                .and_then(|x| frame_cell_index(frame, x, row.y))
+                .map_or(0, |idx| cell_width(&frame.cells[idx]).saturating_sub(1));
+            invalidated = covered;
+            to_skip = covered;
+            next_inline_col = None;
+        }
+        previous_end = Some((patch_row_end(row), row.y));
         for (offset, cell) in row.cells.iter().enumerate() {
             let col = row.x + offset as u16;
             let idx = usize::from(row.y) * usize::from(frame.width) + usize::from(col);
@@ -1876,6 +1893,57 @@ mod tests {
             .encode_patch(&rows, None, false)
             .expect("valid retained patch");
         assert_eq!(patch.bytes, full_diff.bytes);
+    }
+
+    #[test]
+    fn retained_patch_keeps_unchanged_wide_glyphs_before_and_between_spans() {
+        let line = |symbols: &[&str]| {
+            symbols
+                .iter()
+                .map(|symbol| make_cell(symbol, 0, 0, 0))
+                .collect::<Vec<_>>()
+        };
+        let span = |x: u16, symbols: &[&str]| PaneSurfacePatchRow {
+            x,
+            y: 0,
+            cells: line(symbols),
+        };
+        // Row patches and complete renders store the cell behind a wide glyph differently,
+        // so a span can start there although the glyph itself did not change.
+        let previous = ["한", "", "글", "", "a", "b"];
+        for (next, spans) in [
+            (
+                ["한", " ", "글", " ", "a", "b"],
+                vec![span(1, &[" ", "글", " ", "a"])],
+            ),
+            (
+                ["한", " ", "글", " ", "a", "c"],
+                vec![span(5, &["c"]), span(1, &[" "]), span(3, &[" "])],
+            ),
+            (
+                ["한", " ", "나", " ", "a", "b"],
+                vec![span(3, &[" ", "a"]), span(1, &[" ", "나"])],
+            ),
+            (
+                ["x", "y", "글", " ", "a", "b"],
+                vec![span(1, &["y", "글", " "]), span(0, &["x"])],
+            ),
+        ] {
+            let previous = make_frame(6, 1, line(&previous));
+            let next = make_frame(6, 1, line(&next));
+            let mut encoder = BlitEncoder::new();
+            let initial = encoder.encode(&previous, false);
+            encoder.commit(previous, initial);
+
+            let full_diff = encoder.encode(&next, false);
+            let patch = encoder.encode_patch(&spans, None, false).unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&patch.bytes),
+                String::from_utf8_lossy(&full_diff.bytes)
+            );
+            assert!(encoder.commit_patch(&spans, None, patch));
+            assert!(encoder.is_current(&next));
+        }
     }
 
     #[test]
