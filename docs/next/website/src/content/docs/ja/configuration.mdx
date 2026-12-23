@@ -117,9 +117,12 @@ worktree チェックアウトの削除は明示的に行います。グルー�
 ```toml
 [remote]
 manage_ssh_config = true
+start_server = true
 ```
 
 有効な場合、`herdr --remote` は最初にユーザーとシステムの SSH 設定を取り込み、その後にフォールバックの `ServerAliveInterval` と `ServerAliveCountMax` の値を加えた、プライベートな一時 SSH 設定を書き込みます。ユーザー自身のキープアライブ設定が優先されます。Linux と macOS クライアントは、最初に認証した接続を再利用するため、アタッチごとにプライベートな OpenSSH コントロールソケットも使います。Windows OpenSSH ではこの接続再利用を使いません。Herdr が生成した設定やコントロールソケットを使わず、通常の `ssh` でリモートアタッチを実行するには `manage_ssh_config = false` を設定してください。
+
+`start_server` は接続される側のマシンに適用されます。デフォルトでは、SSH 接続を受けたときに Herdr サーバーが動作していなければ自動的に起動します。macOS でターミナルアプリの権限をサーバーに引き継ぐ場合など、ローカルのターミナルから起動する必要があるときは、そのマシンで `start_server = false` を設定します。ほかのマシンには切断中と表示され、そのマシンで `herdr` を実行すると再接続します。
 
 ## キーバインド
 

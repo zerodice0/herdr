@@ -117,9 +117,12 @@ Remote attach manages its SSH connection with temporary keepalives and, where su
 ```toml
 [remote]
 manage_ssh_config = true
+start_server = true
 ```
 
 When enabled, `herdr --remote` writes a private temporary SSH config that includes your user and system SSH configs first, then adds fallback `ServerAliveInterval` and `ServerAliveCountMax` values. Your own keepalive settings win. Linux and macOS clients also use a private per-attach OpenSSH control socket to reuse the first authenticated connection; Windows OpenSSH does not. Set `manage_ssh_config = false` to run remote attach through plain `ssh` without Herdr's generated config or control socket.
+
+`start_server` applies to the machine being connected to. By default, an incoming SSH connection starts that machine's Herdr server when none is running. Set `start_server = false` there when the server must be started from a local terminal app, for example so macOS grants it that app's permissions. Other machines then show it as disconnected and reconnect after you run `herdr` on it.
 
 ## Keybindings
 

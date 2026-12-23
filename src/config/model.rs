@@ -1062,12 +1062,16 @@ pub struct RemoteConfig {
     /// Add keepalive fallbacks and private connection reuse for `herdr --remote`.
     /// Set false to run plain ssh unchanged. Default: true.
     pub manage_ssh_config: bool,
+    /// Start this machine's server when another machine connects over SSH and none is
+    /// running. Set false to wait until `herdr` is started here. Default: true.
+    pub start_server: bool,
 }
 
 impl Default for RemoteConfig {
     fn default() -> Self {
         Self {
             manage_ssh_config: true,
+            start_server: true,
         }
     }
 }

@@ -411,6 +411,11 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # Set false to run plain ssh against your ssh config unchanged — this does not
 # force keepalive or multiplexing off, it only stops herdr from adding its own.
 # manage_ssh_config = true
+# Whether another machine connecting over SSH may start this machine's server
+# when none is running. Set false when the server must be started from a local
+# terminal app, for example so macOS grants it that app's permissions. The other
+# machine then shows this one as disconnected and reconnects once it is running.
+# start_server = true
 
 [experimental]
 # Allow launching herdr from inside a herdr-managed pane.

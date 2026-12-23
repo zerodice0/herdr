@@ -58,6 +58,14 @@ fn ensure_remote_server_running() -> io::Result<()> {
         ));
     }
 
+    // Clients retry this failure, so its wording must not match the phrases that
+    // `saved_ssh_failure_needs_attention` treats as needing the user.
+    if !crate::config::Config::load().config.remote.start_server {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "the Herdr server on this machine is stopped, and remote.start_server = false keeps SSH connections from starting it; run `herdr` on this machine",
+        ));
+    }
     crate::server::autodetect::spawn_server_daemon()?;
     crate::server::autodetect::wait_for_server_socket(&socket_path, Duration::from_secs(5))
 }
