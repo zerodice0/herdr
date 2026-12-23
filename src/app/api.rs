@@ -50,6 +50,10 @@ impl App {
                 self.handle_internal_event(ev);
                 false
             }
+            // Repeats for as long as a suspended agent waits behind its shell.
+            ev @ AppEvent::ReportedAgentShellReturned { .. } => {
+                !self.handle_internal_event_with_pane_updates(ev).is_empty()
+            }
             ev => {
                 self.handle_internal_event(ev);
                 true
@@ -209,6 +213,7 @@ impl App {
         if let AppEvent::ReportedAgentShellReturned {
             pane_id,
             observed_at,
+            ..
         } = &ev
         {
             if self

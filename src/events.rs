@@ -135,9 +135,11 @@ pub enum AppEvent {
         argv: Vec<String>,
     },
     /// A pane held by a self-reported agent is back at its idle shell.
+    /// `background_agents` are still alive behind it, for example after ctrl-z.
     ReportedAgentShellReturned {
         pane_id: PaneId,
         observed_at: std::time::Instant,
+        background_agents: Vec<Agent>,
     },
     /// Display-only agent metadata was reported for a pane.
     HookMetadataReported {

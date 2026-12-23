@@ -403,32 +403,92 @@ async fn apply_agent_detection_publish_update(
 const AGENT_MISS_CONFIRMATION_ATTEMPTS: u8 = 6;
 const SELF_REPORTED_AGENT_SHELL_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Herdr cannot identify a self-reported agent's process, so the pane's shell
+/// The idle-shell check of a pane whose agent reports its own status.
+#[derive(Debug, Default)]
+struct SelfReportedAgentWatch {
+    last_check: Option<std::time::Instant>,
+    /// The process last seen in front for each agent Herdr could identify.
+    agents: Vec<(Agent, AgentJobTracker)>,
+}
+
+impl SelfReportedAgentWatch {
+    /// `Some` once the pane shell is idle, with the agents that are only
+    /// stopped or running behind it.
+    fn idle_shell(
+        &mut self,
+        shell_pid: u32,
+        processes: &impl AgentProcessLiveness,
+        probe: impl FnOnce() -> ProcessProbeResult,
+        shell_is_idle: impl FnOnce() -> bool,
+    ) -> Option<Vec<Agent>> {
+        let probe = probe();
+        if let Some(agent) = probe.agent.filter(|_| !probe.foreground_is_pane_shell) {
+            let mut job = AgentJobTracker::default();
+            job.observe(
+                AgentJobStatus::Unknown,
+                Some(agent),
+                Some(agent),
+                probe.agent_pid,
+                |pid| processes.start_token(pid),
+            );
+            self.agents.retain(|(tracked, _)| *tracked != agent);
+            self.agents.push((agent, job));
+            return None;
+        }
+        shell_is_idle().then(|| {
+            self.agents.retain(|(_, job)| {
+                let status = job.status(true, shell_pid, Some(shell_pid), |shell, pid, token| {
+                    processes.live_process_group(shell, pid, token)
+                });
+                status == AgentJobStatus::Background
+            });
+            self.agents.iter().map(|(agent, _)| *agent).collect()
+        })
+    }
+}
+
+/// Process detection does not follow a self-reported agent, so the pane's shell
 /// returning to an idle prompt is the only sign that the agent exited.
 async fn report_self_reported_agent_shell_return(
     active: &AtomicBool,
     pid: u32,
     now: std::time::Instant,
-    last_check: &mut Option<std::time::Instant>,
+    watch: &mut SelfReportedAgentWatch,
     state_events: &mpsc::Sender<AppEvent>,
     pane_id: PaneId,
 ) {
     if pid == 0 || !active.load(Ordering::Acquire) {
-        *last_check = None;
+        *watch = SelfReportedAgentWatch::default();
         return;
     }
-    if last_check.is_some_and(|last| now.duration_since(last) < SELF_REPORTED_AGENT_SHELL_RECHECK) {
-        return;
-    }
-    *last_check = Some(now);
-    if tokio::task::spawn_blocking(move || crate::detect::pane_shell_is_idle(pid))
-        .await
-        .unwrap_or(false)
+    if watch
+        .last_check
+        .is_some_and(|last| now.duration_since(last) < SELF_REPORTED_AGENT_SHELL_RECHECK)
     {
+        return;
+    }
+    watch.last_check = Some(now);
+    let mut checked = std::mem::take(watch);
+    let Ok((checked, idle_shell)) = tokio::task::spawn_blocking(move || {
+        let idle_shell = checked.idle_shell(
+            pid,
+            &PlatformAgentProcesses,
+            || probe_foreground_process(pid, crate::detect::foreground_process_group_id(pid)),
+            || crate::detect::pane_shell_is_idle(pid),
+        );
+        (checked, idle_shell)
+    })
+    .await
+    else {
+        return;
+    };
+    *watch = checked;
+    if let Some(background_agents) = idle_shell {
         let _ = state_events
             .send(AppEvent::ReportedAgentShellReturned {
                 pane_id,
                 observed_at: now,
+                background_agents,
             })
             .await;
     }
@@ -1029,7 +1089,7 @@ fn spawn_basic_detection_task(
         let mut agent_startup_grace_until = None;
         let mut pending_idle = PendingIdleConfirmation::default();
         let mut last_codex_prompt_ready = false;
-        let mut last_self_reported_shell_check = None;
+        let mut self_reported_agent_watch = SelfReportedAgentWatch::default();
         let mut agent_job = AgentJobTracker::default();
 
         loop {
@@ -1094,7 +1154,7 @@ fn spawn_basic_detection_task(
                 &self_reported_agent_active,
                 pid,
                 now,
-                &mut last_self_reported_shell_check,
+                &mut self_reported_agent_watch,
                 &state_events,
                 pane_id,
             )
@@ -3138,7 +3198,7 @@ impl PaneRuntime {
                 let mut agent_startup_grace_until = None;
                 let mut pending_idle = PendingIdleConfirmation::default();
                 let mut last_codex_prompt_ready = false;
-                let mut last_self_reported_shell_check = None;
+                let mut self_reported_agent_watch = SelfReportedAgentWatch::default();
                 let mut agent_job = AgentJobTracker::default();
 
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3212,7 +3272,7 @@ impl PaneRuntime {
                         &self_reported_agent_active_for_task,
                         pid,
                         now,
-                        &mut last_self_reported_shell_check,
+                        &mut self_reported_agent_watch,
                         &state_events,
                         pane_id,
                     )
@@ -6189,6 +6249,43 @@ mod tests {
         pane.processes.exit(held_agent::AGENT_PID);
         pane.processes.exit(held_agent::WRAPPER_JOB);
         pane.assert_exit_reported_then_cleared();
+    }
+
+    #[test]
+    fn self_reported_agents_are_only_gone_once_their_processes_are() {
+        use held_agent::{FakeProcesses, AGENT_PID, SHELL, WRAPPER_JOB};
+        const OTHER_PID: u32 = 41;
+        let processes = FakeProcesses::default();
+        processes.spawn(AGENT_PID, 7_000, WRAPPER_JOB);
+        processes.spawn(OTHER_PID, 8_000, 40);
+        let mut watch = SelfReportedAgentWatch::default();
+        let mut check = |agent: Option<(Agent, u32)>, group: u32| {
+            watch.idle_shell(
+                SHELL,
+                &processes,
+                || ProcessProbeResult {
+                    process_group_id: Some(group),
+                    foreground_is_pane_shell: group == SHELL,
+                    agent: agent.map(|(agent, _)| agent),
+                    agent_pid: agent.map(|(_, pid)| pid),
+                    process_name: None,
+                },
+                || group == SHELL,
+            )
+        };
+
+        assert_eq!(check(Some((Agent::Pi, AGENT_PID)), WRAPPER_JOB), None);
+        // ctrl-z, then a plain command in front of the stopped agent.
+        assert_eq!(check(None, SHELL), Some(vec![Agent::Pi]));
+        assert_eq!(check(None, 30), None);
+        assert_eq!(check(None, SHELL), Some(vec![Agent::Pi]));
+        // Another agent runs in front of the stopped one and exits.
+        assert_eq!(check(Some((Agent::Omp, OTHER_PID)), 40), None);
+        processes.exit(OTHER_PID);
+        assert_eq!(check(None, SHELL), Some(vec![Agent::Pi]));
+
+        processes.exit(AGENT_PID);
+        assert_eq!(check(None, SHELL), Some(Vec::new()));
     }
 
     #[test]

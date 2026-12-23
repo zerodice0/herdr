@@ -1555,9 +1555,10 @@ impl AppState {
             AppEvent::ReportedAgentShellReturned {
                 pane_id,
                 observed_at,
+                background_agents,
             } => self
                 .update_terminal_state_with_completion_policy(pane_id, true, |terminal| {
-                    terminal.clear_self_reported_agent(observed_at)
+                    terminal.clear_self_reported_agent(observed_at, &background_agents)
                 })
                 .into_iter()
                 .collect(),
@@ -3803,6 +3804,7 @@ mod tests {
         state.handle_app_event(AppEvent::ReportedAgentShellReturned {
             pane_id,
             observed_at: std::time::Instant::now(),
+            background_agents: Vec::new(),
         });
 
         let terminal = &state.terminals[&terminal_id];
@@ -3821,6 +3823,7 @@ mod tests {
         state.handle_app_event(AppEvent::ReportedAgentShellReturned {
             pane_id,
             observed_at: shell_seen_idle_at,
+            background_agents: Vec::new(),
         });
 
         let terminal = &state.terminals[&terminal_id];
@@ -3851,6 +3854,7 @@ mod tests {
         state.handle_app_event(AppEvent::ReportedAgentShellReturned {
             pane_id,
             observed_at: std::time::Instant::now(),
+            background_agents: Vec::new(),
         });
 
         assert_eq!(

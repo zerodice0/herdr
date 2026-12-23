@@ -2125,7 +2125,7 @@ mod tests {
                 .pause_handoff_reader(std::time::Duration::from_secs(2))
                 .unwrap();
             let mut state = runtime.handoff_runtime_state(pane_id.raw());
-            state.agent_state = terminals.values().next().unwrap().handoff_agent_state();
+            state.agent_state = terminals.values().next().unwrap().handoff_agent_state(None);
             let state = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
             let mut imports = HashMap::from([(
                 pane_id.raw(),
