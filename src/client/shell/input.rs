@@ -196,7 +196,7 @@ impl ClientShellState {
         if !(self.mode == ClientShellMode::Navigate && self.workspace_preview_action_blocked())
             && self.insert_copy_search_text(text)
         {
-            outcome.repaint = true;
+            outcome.repaint_decorations();
             return true;
         }
         self.word_selection_gesture = None;
@@ -223,11 +223,32 @@ impl ClientShellState {
     pub(crate) fn handle_raw_events(&mut self, events: Vec<RawInputEvent>) -> ClientShellInput {
         let mut outcome = ClientShellInput::default();
         let mut host_palette_changed = false;
+        let overlay_kind = self
+            .retained_overlay
+            .as_ref()
+            .and_then(|_| self.overlay_patch_kind());
+        let mut overlay_only = overlay_kind.is_some();
         if !events.is_empty() && self.endpoint_error.take().is_some() {
             self.endpoint_error_deadline = None;
             outcome.repaint = true;
         }
+        let mut full_repaint = false;
+        let mut decoration_repaint = false;
         for event in events {
+            // A batch can close a modal and reopen the same kind. Once any event
+            // leaves the modal (or affects the host), require full composition.
+            overlay_only = overlay_only
+                && self.overlay.as_ref().map(ClientShellOverlay::kind) == overlay_kind
+                && matches!(
+                    event,
+                    RawInputEvent::Key(_)
+                        | RawInputEvent::Text(_)
+                        | RawInputEvent::Paste(_)
+                        | RawInputEvent::Mouse(_)
+                );
+            full_repaint |= outcome.repaint && !outcome.decoration_only;
+            decoration_repaint |= std::mem::take(&mut outcome.decoration_only);
+            outcome.repaint = false;
             let event = match event {
                 RawInputEvent::Key(key) => match self.host_text_commit(&key) {
                     Some(text) => RawInputEvent::Text(crate::input::TextCommit::new(text)),
@@ -363,10 +384,23 @@ impl ClientShellState {
             }
             self.reconcile_input_source();
         }
+        full_repaint |= outcome.repaint && !outcome.decoration_only;
+        decoration_repaint |= outcome.decoration_only;
         if host_palette_changed {
-            outcome.repaint |= self.refresh_host_palette();
+            full_repaint |= self.refresh_host_palette();
         }
-        outcome.repaint |= self.resume_mobile_switcher_if_ready();
+        let resumed_mobile = self.resume_mobile_switcher_if_ready();
+        full_repaint |= resumed_mobile;
+        outcome.repaint = full_repaint || decoration_repaint;
+        outcome.decoration_only = decoration_repaint && !full_repaint;
+        outcome.overlay_only = outcome.repaint
+            && !outcome.decoration_only
+            && overlay_only
+            && !resumed_mobile
+            && !outcome.resize
+            && outcome.requests.is_empty()
+            && outcome.actions.is_empty()
+            && self.overlay_patch_kind() == overlay_kind;
         outcome
     }
 

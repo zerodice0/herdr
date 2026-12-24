@@ -194,12 +194,20 @@ pub(crate) fn peek_stream(
 ) -> std::io::Result<usize> {
     use std::os::fd::{AsFd as _, AsRawFd as _};
     let crate::ipc::LocalStream::UdSocket(stream) = stream;
+    recv_peek(stream.as_fd().as_raw_fd(), data, libc::MSG_DONTWAIT)
+}
+
+pub(crate) fn peek_unix_stream(fd: std::os::fd::RawFd, data: &mut [u8]) -> std::io::Result<usize> {
+    recv_peek(fd, data, 0)
+}
+
+fn recv_peek(fd: std::os::fd::RawFd, data: &mut [u8], flags: i32) -> std::io::Result<usize> {
     let result = unsafe {
         libc::recv(
-            stream.as_fd().as_raw_fd(),
+            fd,
             data.as_mut_ptr().cast(),
             data.len(),
-            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            libc::MSG_PEEK | flags,
         )
     };
     if result < 0 {

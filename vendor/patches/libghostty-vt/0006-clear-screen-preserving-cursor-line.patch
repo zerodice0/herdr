@@ -1,8 +1,8 @@
 diff --git a/vendor/libghostty-vt/include/ghostty/vt/terminal.h b/vendor/libghostty-vt/include/ghostty/vt/terminal.h
-index ad5eec54..81f9ebd0 100644
+index ad92c95..12b8017 100644
 --- a/vendor/libghostty-vt/include/ghostty/vt/terminal.h
 +++ b/vendor/libghostty-vt/include/ghostty/vt/terminal.h
-@@ -2007,6 +2007,14 @@ GHOSTTY_API void ghostty_terminal_free(GhosttyTerminal terminal);
+@@ -2048,6 +2048,14 @@ GHOSTTY_API void ghostty_terminal_free(GhosttyTerminal terminal);
   */
  GHOSTTY_API void ghostty_terminal_reset(GhosttyTerminal terminal);
  
@@ -18,34 +18,34 @@ index ad5eec54..81f9ebd0 100644
   * Resize the terminal to the given dimensions.
   *
 diff --git a/vendor/libghostty-vt/src/lib_vt.zig b/vendor/libghostty-vt/src/lib_vt.zig
-index 48536568..05bc0baa 100644
+index b9d844a..3bdac2d 100644
 --- a/vendor/libghostty-vt/src/lib_vt.zig
 +++ b/vendor/libghostty-vt/src/lib_vt.zig
-@@ -317,6 +317,7 @@ comptime {
+@@ -318,6 +318,7 @@ comptime {
          @export(&c.terminal_new, .{ .name = "ghostty_terminal_new" });
          @export(&c.terminal_free, .{ .name = "ghostty_terminal_free" });
          @export(&c.terminal_reset, .{ .name = "ghostty_terminal_reset" });
 +        @export(&c.terminal_clear_screen, .{ .name = "ghostty_terminal_clear_screen" });
          @export(&c.terminal_resize, .{ .name = "ghostty_terminal_resize" });
+         @export(&c.terminal_resize_preserves_bottom_text, .{ .name = "ghostty_terminal_resize_preserves_bottom_text" });
          @export(&c.terminal_set, .{ .name = "ghostty_terminal_set" });
-         @export(&c.terminal_vt_write, .{ .name = "ghostty_terminal_vt_write" });
 diff --git a/vendor/libghostty-vt/src/terminal/c/main.zig b/vendor/libghostty-vt/src/terminal/c/main.zig
-index 0ba1224a..5ac299ab 100644
+index a449673..87bfde2 100644
 --- a/vendor/libghostty-vt/src/terminal/c/main.zig
 +++ b/vendor/libghostty-vt/src/terminal/c/main.zig
-@@ -183,6 +183,7 @@ pub const sys_set = sys.set;
+@@ -184,6 +184,7 @@ pub const sys_set = sys.set;
  pub const terminal_new = terminal.new;
  pub const terminal_free = terminal.free;
  pub const terminal_reset = terminal.reset;
 +pub const terminal_clear_screen = terminal.clearScreen;
  pub const terminal_resize = terminal.resize;
+ pub const terminal_resize_preserves_bottom_text = terminal.resize_preserves_bottom_text;
  pub const terminal_set = terminal.set;
- pub const terminal_vt_write = terminal.vt_write;
 diff --git a/vendor/libghostty-vt/src/terminal/c/terminal.zig b/vendor/libghostty-vt/src/terminal/c/terminal.zig
-index 73097573..91bbe310 100644
+index 12839f6..5e131bd 100644
 --- a/vendor/libghostty-vt/src/terminal/c/terminal.zig
 +++ b/vendor/libghostty-vt/src/terminal/c/terminal.zig
-@@ -1504,6 +1504,40 @@ pub fn reset(terminal_: Terminal) callconv(lib.calling_conv) void {
+@@ -1579,6 +1579,40 @@ pub fn reset(terminal_: Terminal) callconv(lib.calling_conv) void {
      t.fullReset();
  }
  

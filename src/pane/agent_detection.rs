@@ -2,6 +2,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::detect::{Agent, AgentDetection, AgentState};
 
+use super::detection_schedule::DetectionActivity;
+
 pub(super) const AGENT_PENDING_IDLE_RECHECK: std::time::Duration =
     std::time::Duration::from_millis(100);
 const AGENT_PENDING_IDLE_CONFIRMATIONS: u8 = 3;
@@ -109,7 +111,7 @@ pub(super) fn should_skip_idle_screen_scan(input: IdleScreenScanSkipInput) -> bo
 #[derive(Default)]
 pub(super) struct DetectionTextCache {
     pub(super) text: String,
-    revision: Option<u64>,
+    revision: Option<(u64, bool)>,
 }
 
 impl DetectionTextCache {
@@ -126,16 +128,17 @@ impl DetectionTextCache {
         read: impl FnOnce() -> (String, bool),
     ) -> bool {
         let before = content_seq.load(Ordering::Acquire);
-        // A cached revision confirms a reusable read, even if the text was empty.
-        // Identified agents retain their existing screen-read behavior.
-        if agent.is_none() && self.revision == Some(before) {
+        // The unidentified Unix read uses a different range and row layout.
+        let exact_rows = agent.is_some() || cfg!(windows);
+        if self.revision == Some((before, exact_rows)) {
             return false;
         }
         let (text, reusable) = read();
         let after = content_seq.load(Ordering::Acquire);
         // Writers announce themselves before touching the terminal. A read that
         // overlaps a writer must not bless either revision for future reuse.
-        self.revision = (reusable && before == after && before.is_multiple_of(2)).then_some(before);
+        self.revision = (reusable && before == after && before.is_multiple_of(2))
+            .then_some((before, exact_rows));
         let changed = text != self.text;
         self.text = text;
         changed
@@ -373,14 +376,17 @@ pub(super) fn codex_prompt_ready(content: &str) -> bool {
         && !recent.contains("Resumingsession")
 }
 
-pub(super) fn observe_detection_content_change(bytes: &[u8], detection_content_seq: &AtomicU64) {
+pub(super) fn observe_detection_content_change(
+    bytes: &[u8],
+    detection_content_seq: &DetectionActivity,
+) {
     if !bytes.is_empty() {
-        detection_content_seq.fetch_add(1, Ordering::Relaxed);
+        mark_detection_content_changed(detection_content_seq);
     }
 }
 
-pub(super) fn mark_detection_content_changed(detection_content_seq: &AtomicU64) {
-    detection_content_seq.fetch_add(1, Ordering::Relaxed);
+pub(super) fn mark_detection_content_changed(detection_content_seq: &DetectionActivity) {
+    detection_content_seq.content_changed();
 }
 
 #[cfg(test)]
@@ -388,7 +394,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unidentified_text_cache_preserves_text_changes_and_forced_reads() {
+    fn detection_text_cache_keeps_exact_rows_separate_from_acquisition_text() {
         let sequence = AtomicU64::new(0);
         let mut cache = DetectionTextCache::default();
         assert!(cache.refresh(None, &sequence, || ("one".into(), true)));
@@ -402,14 +408,16 @@ mod tests {
         );
         sequence.store(4, Ordering::Release);
         assert!(cache.refresh(None, &sequence, || ("two".into(), true)));
-        for _ in 0..2 {
-            let mut read = false;
+        if cfg!(windows) {
             assert!(!cache.refresh(Some(Agent::Codex), &sequence, || {
-                read = true;
-                ("two".into(), true)
+                panic!("Windows already used the exact row layout")
             }));
-            assert!(read, "identified agents must keep their existing reads");
+        } else {
+            assert!(cache.refresh(Some(Agent::Codex), &sequence, || ("two\n".into(), true)));
         }
+        assert!(!cache.refresh(Some(Agent::Codex), &sequence, || {
+            panic!("unchanged exact rows were formatted again")
+        }));
         cache.clear();
         assert!(cache.refresh(None, &sequence, || ("two".into(), true)));
         sequence.store(6, Ordering::Release);
@@ -694,7 +702,7 @@ mod tests {
 
     #[test]
     fn detection_content_change_tracks_raw_nonempty_reads_for_scan_scheduling() {
-        let seq = AtomicU64::new(0);
+        let seq = DetectionActivity::default();
 
         observe_detection_content_change(b"", &seq);
         assert_eq!(seq.load(Ordering::Relaxed), 0);
@@ -708,7 +716,7 @@ mod tests {
 
     #[test]
     fn local_terminal_mutations_can_invalidate_idle_scan_skip() {
-        let seq = AtomicU64::new(0);
+        let seq = DetectionActivity::default();
 
         mark_detection_content_changed(&seq);
 

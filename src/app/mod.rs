@@ -159,13 +159,10 @@ pub struct App {
     /// Parsed `ui.window_title` plus the hostname resolved when it was applied.
     window_title_template: Option<(crate::config::WindowTitleTemplate, String)>,
     pub(crate) persist_pane_history: bool,
-    /// Last render-loop attempt, including a throttled hidden-only PTY skip.
     pub(crate) last_render_at: Option<Instant>,
     /// A new popup whose program has not drawn yet. Its first output skips the
     /// render interval that the empty popup frame just started.
     pub(crate) popup_awaiting_first_output: Option<crate::layout::PaneId>,
-    /// Last attempt that could update a connected presentation surface.
-    pub(crate) last_presentation_at: Option<Instant>,
     pub render_notify: Arc<Notify>,
     pub(crate) render_dirty: Arc<crate::render_signal::RenderSignal>,
     pub(crate) full_redraw_pending: bool,
@@ -420,6 +417,10 @@ impl App {
         let mut restored_terminals = std::collections::HashMap::new();
         let mut restored_terminal_runtimes = crate::terminal::TerminalRuntimeRegistry::new();
         let snapshot = policy.restore_session.then(crate::persist::load).flatten();
+        #[cfg(unix)]
+        let from_handoff = policy == AppPolicy::HANDOFF_REPLACEMENT;
+        #[cfg(not(unix))]
+        let from_handoff = false;
         let mut plugin_installation_leases = crate::plugin_installations::Leases::new();
         let mut plugin_installation_cleanup_allowed = true;
         if policy.persist_plugin_registry {
@@ -434,7 +435,7 @@ impl App {
             plugin_installation_cleanup_allowed = crate::plugin_installations::retain_startup(
                 &mut plugin_installation_leases,
                 &restored_cwds,
-                false,
+                from_handoff,
             );
         }
         let session_writer = Arc::new(std::sync::Mutex::new(crate::persist::SessionWriter::new(
@@ -501,7 +502,11 @@ impl App {
         };
 
         #[cfg(not(test))]
-        let agent_manifest_summaries = crate::detect::manifest::reload_manifests();
+        let agent_manifest_summaries = if from_handoff {
+            crate::detect::manifest::manifest_summaries()
+        } else {
+            crate::detect::manifest::reload_manifests()
+        };
         // Nextest runs each unit test in a fresh process. Manifest-sensitive tests reload
         // explicitly; unrelated App tests should not recompile every bundled regex.
         #[cfg(test)]
@@ -544,6 +549,7 @@ impl App {
             config_diagnostic,
             toast: None,
             pending_agent_notifications: std::collections::HashMap::new(),
+            pane_status_revision: event_hub.pane_status_revision_handle(),
             outer_terminal_focus: None,
             prefix_keys,
             headless_size: config.headless_size(),
@@ -695,7 +701,6 @@ impl App {
             persist_pane_history: config.experimental.pane_history,
             last_render_at: None,
             popup_awaiting_first_output: None,
-            last_presentation_at: None,
             api_rx,
             event_hub,
             last_focus,
@@ -733,13 +738,6 @@ impl App {
             api_rx,
             event_hub,
         )?;
-        if !crate::plugin_installations::retain_startup(
-            &mut app.plugin_installation_leases,
-            &[],
-            true,
-        ) {
-            app.plugin_installation_cleanup_allowed = false;
-        }
         let (workspaces, terminals, runtimes) = crate::persist::restore_handoff(
             snapshot,
             config.advanced.scrollback_limit_bytes,
@@ -773,7 +771,6 @@ impl App {
                 .get(idx)
                 .and_then(|ws| ws.focused_pane_id().map(|pane_id| (idx, pane_id)))
         });
-        app.refresh_restored_workspace_git_metadata();
         Ok(app)
     }
 

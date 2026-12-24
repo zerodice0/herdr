@@ -80,7 +80,9 @@ impl EndpointAgentPresentation {
         for agent in &mut snapshot.agents {
             match agent.agent_status {
                 AgentStatus::Working => {
-                    self.working.insert(agent.pane_id.clone());
+                    if !self.working.contains(&agent.pane_id) {
+                        self.working.insert(agent.pane_id.clone());
+                    }
                     self.completed.remove(&agent.pane_id);
                 }
                 AgentStatus::Blocked => {
@@ -99,8 +101,10 @@ impl EndpointAgentPresentation {
                         },
                     );
                     if completed {
-                        self.completed
-                            .insert(agent.pane_id.clone(), agent.state_change_seq);
+                        if self.completed.get(&agent.pane_id) != Some(&agent.state_change_seq) {
+                            self.completed
+                                .insert(agent.pane_id.clone(), agent.state_change_seq);
+                        }
                     } else {
                         self.completed.remove(&agent.pane_id);
                     }
@@ -130,18 +134,25 @@ impl EndpointAgentPresentation {
         }
 
         let mut changed = false;
-        for pane in &surface.panes {
-            let Some(agent) = snapshot
-                .agents
-                .iter()
-                .find(|agent| agent.pane_id == pane.pane_id)
-            else {
-                continue;
-            };
-            let acknowledged = self.acknowledged.entry(agent.pane_id.clone()).or_default();
-            if *acknowledged < agent.state_change_seq {
-                *acknowledged = agent.state_change_seq;
-                changed = true;
+        let visible: HashSet<_> = surface
+            .panes
+            .iter()
+            .map(|pane| pane.pane_id.as_str())
+            .collect();
+        for agent in snapshot
+            .agents
+            .iter()
+            .filter(|agent| visible.contains(agent.pane_id.as_str()))
+        {
+            if let Some(acknowledged) = self.acknowledged.get_mut(&agent.pane_id) {
+                if *acknowledged < agent.state_change_seq {
+                    *acknowledged = agent.state_change_seq;
+                    changed = true;
+                }
+            } else {
+                self.acknowledged
+                    .insert(agent.pane_id.clone(), agent.state_change_seq);
+                changed |= agent.state_change_seq != 0;
             }
         }
         if changed {
@@ -176,26 +187,27 @@ impl EndpointAgentPresentation {
 }
 
 fn project_aggregate_status(snapshot: &mut ClientShellSnapshot) {
+    let mut tabs = HashMap::<&str, AgentStatus>::new();
+    let mut workspaces = HashMap::<&str, AgentStatus>::new();
+    for agent in &snapshot.agents {
+        for (id, statuses) in [
+            (agent.tab_id.as_str(), &mut tabs),
+            (agent.workspace_id.as_str(), &mut workspaces),
+        ] {
+            let status = statuses.entry(id).or_insert(agent.agent_status);
+            if super::status_priority(agent.agent_status) > super::status_priority(*status) {
+                *status = agent.agent_status;
+            }
+        }
+    }
     for tab in &mut snapshot.tabs {
-        if let Some(status) = snapshot
-            .agents
-            .iter()
-            .filter(|agent| agent.tab_id == tab.tab_id)
-            .map(|agent| agent.agent_status)
-            .max_by_key(|status| super::status_priority(*status))
-        {
-            tab.agent_status = status;
+        if let Some(status) = tabs.get(tab.tab_id.as_str()) {
+            tab.agent_status = *status;
         }
     }
     for workspace in &mut snapshot.workspaces {
-        if let Some(status) = snapshot
-            .agents
-            .iter()
-            .filter(|agent| agent.workspace_id == workspace.workspace_id)
-            .map(|agent| agent.agent_status)
-            .max_by_key(|status| super::status_priority(*status))
-        {
-            workspace.agent_status = status;
+        if let Some(status) = workspaces.get(workspace.workspace_id.as_str()) {
+            workspace.agent_status = *status;
         }
     }
 }

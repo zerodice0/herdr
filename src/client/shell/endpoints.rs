@@ -1,4 +1,7 @@
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_NAVIGATOR_SNAPSHOT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug)]
 pub(crate) struct ClientEndpointAgentViewProjection {
@@ -13,7 +16,9 @@ pub(crate) struct ClientShellEndpoint {
     pub(crate) endpoint_id: ClientEndpointId,
     pub(crate) label: String,
     pub(crate) status: ClientEndpointStatus,
+    /// Use `update_snapshot` for writes so the navigator sees the new projection.
     pub(crate) snapshot: Option<Box<ClientShellSnapshot>>,
+    navigator_snapshot_epoch: u64,
     /// Connection generation that produced `snapshot`. `None` is reserved for local tests.
     pub(crate) snapshot_generation: Option<u64>,
     pub(crate) agent_recency: HashMap<String, u64>,
@@ -22,6 +27,38 @@ pub(crate) struct ClientShellEndpoint {
     pending_agent_view_projection: Option<ClientEndpointAgentViewProjection>,
     pub(crate) agent_view_projection_supported: bool,
     pub(crate) methods: Option<HashSet<String>>,
+}
+
+impl ClientShellEndpoint {
+    pub(super) fn navigator_snapshot_epoch(&self) -> Option<u64> {
+        self.snapshot
+            .as_ref()
+            .map(|_| self.navigator_snapshot_epoch)
+    }
+
+    fn update_snapshot(
+        &mut self,
+        update: impl FnOnce(
+            &mut Option<Box<ClientShellSnapshot>>,
+            &mut super::endpoint_agent_state::EndpointAgentPresentation,
+        ) -> bool,
+    ) -> bool {
+        let changed = update(&mut self.snapshot, &mut self.agent_presentation);
+        if changed {
+            // Surface acknowledgement can change the projected status without
+            // a new wire revision. Never reuse an epoch after catalog removal.
+            self.navigator_snapshot_epoch =
+                NEXT_NAVIGATOR_SNAPSHOT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        }
+        changed
+    }
+
+    fn replace_snapshot(&mut self, snapshot: Option<Box<ClientShellSnapshot>>) {
+        self.update_snapshot(|current, _| {
+            *current = snapshot;
+            true
+        });
+    }
 }
 
 pub(super) struct MachineHit {
@@ -74,6 +111,8 @@ impl ClientShellState {
                     |endpoint| endpoint.status,
                 ),
                 snapshot: previous.and_then(|endpoint| endpoint.snapshot.clone()),
+                navigator_snapshot_epoch: previous
+                    .map_or(0, |endpoint| endpoint.navigator_snapshot_epoch),
                 snapshot_generation: previous.and_then(|endpoint| endpoint.snapshot_generation),
                 agent_recency: previous
                     .map(|endpoint| endpoint.agent_recency.clone())
@@ -125,7 +164,7 @@ impl ClientShellState {
             .find(|endpoint| &endpoint.endpoint_id == endpoint_id)
         {
             endpoint.status = ClientEndpointStatus::Disabled;
-            endpoint.snapshot = None;
+            endpoint.replace_snapshot(None);
             endpoint.snapshot_generation = None;
             endpoint.methods = None;
             endpoint.agent_recency.clear();
@@ -588,40 +627,59 @@ impl ClientShellState {
                 .acknowledge_surface(&mut snapshot, surface, self.outer_focused);
         }
         let previous = self.endpoints[index].snapshot.as_deref();
-        let mut next_recency = self
-            .endpoints
-            .iter()
-            .flat_map(|endpoint| endpoint.agent_recency.values())
-            .copied()
-            .max()
-            .unwrap_or_default();
-        let mut agents = snapshot.agents.iter().collect::<Vec<_>>();
-        agents.sort_by_key(|agent| agent.state_change_seq);
-        let mut recency = self.endpoints[index].agent_recency.clone();
-        for agent in agents {
-            let changed = previous
-                .and_then(|snapshot| {
-                    snapshot
-                        .agents
-                        .iter()
-                        .find(|previous| previous.pane_id == agent.pane_id)
-                })
-                .is_none_or(|previous| previous.state_change_seq != agent.state_change_seq);
-            if changed {
-                next_recency = next_recency.saturating_add(1);
-                recency.insert(agent.pane_id.clone(), next_recency);
-            }
+        let same_order = previous.is_some_and(|previous| {
+            previous.agents.len() == snapshot.agents.len()
+                && previous
+                    .agents
+                    .iter()
+                    .zip(&snapshot.agents)
+                    .all(|(a, b)| a.pane_id == b.pane_id)
+        });
+        let mut changed = Vec::new();
+        if let Some(previous) = previous.filter(|_| same_order) {
+            changed.extend(snapshot.agents.iter().zip(&previous.agents).filter_map(
+                |(next, old)| (next.state_change_seq != old.state_change_seq).then_some(next),
+            ));
+        } else {
+            let prior_sequences: HashMap<_, _> = previous
+                .into_iter()
+                .flat_map(|old| &old.agents)
+                .map(|agent| (agent.pane_id.as_str(), agent.state_change_seq))
+                .collect();
+            changed.extend(snapshot.agents.iter().filter(|agent| {
+                prior_sequences.get(agent.pane_id.as_str()) != Some(&agent.state_change_seq)
+            }));
         }
-        recency.retain(|pane_id, _| {
-            snapshot
+        let mut next_recency = if changed.is_empty() {
+            0
+        } else {
+            self.endpoints
+                .iter()
+                .flat_map(|endpoint| endpoint.agent_recency.values())
+                .copied()
+                .max()
+                .unwrap_or_default()
+        };
+        let endpoint = &mut self.endpoints[index];
+        if !same_order {
+            let present: HashSet<_> = snapshot
                 .agents
                 .iter()
-                .any(|agent| &agent.pane_id == pane_id)
-        });
-        let endpoint = &mut self.endpoints[index];
-        endpoint.agent_recency = recency;
+                .map(|agent| agent.pane_id.as_str())
+                .collect();
+            endpoint
+                .agent_recency
+                .retain(|pane_id, _| present.contains(pane_id.as_str()));
+        }
+        changed.sort_by_key(|agent| agent.state_change_seq);
+        for agent in changed {
+            next_recency = next_recency.saturating_add(1);
+            endpoint
+                .agent_recency
+                .insert(agent.pane_id.clone(), next_recency);
+        }
         endpoint.snapshot_generation = generation;
-        endpoint.snapshot = Some(snapshot);
+        endpoint.replace_snapshot(Some(snapshot));
         let pending_matches =
             endpoint
                 .pending_agent_view_projection
@@ -661,15 +719,12 @@ impl ClientShellState {
         else {
             return false;
         };
-        let changed = {
-            let endpoint = &mut self.endpoints[index];
-            let Some(snapshot) = endpoint.snapshot.as_deref_mut() else {
-                return false;
-            };
-            endpoint
-                .agent_presentation
-                .acknowledge_surface(snapshot, surface, self.outer_focused)
-        };
+        let outer_focused = self.outer_focused;
+        let changed = self.endpoints[index].update_snapshot(|snapshot, presentation| {
+            snapshot.as_deref_mut().is_some_and(|snapshot| {
+                presentation.acknowledge_surface(snapshot, surface, outer_focused)
+            })
+        });
         if changed {
             self.snapshot = self.endpoints[index].snapshot.clone();
         }
@@ -735,6 +790,7 @@ pub(super) fn local_endpoint() -> ClientShellEndpoint {
         label: "Local".into(),
         status: ClientEndpointStatus::Online,
         snapshot: None,
+        navigator_snapshot_epoch: 0,
         snapshot_generation: None,
         agent_recency: HashMap::new(),
         agent_presentation: Default::default(),

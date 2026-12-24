@@ -162,6 +162,9 @@ impl ClientWriter {
         while let Some(item) = state.take_control() {
             match item {
                 ClientWriteItem::Control(data) => frames.extend(split_control_frames(data)),
+                ClientWriteItem::State(data) => {
+                    frames.extend(split_control_frames(Arc::unwrap_or_clone(data)))
+                }
                 ClientWriteItem::Render(_) => unreachable!(),
             }
         }
@@ -202,6 +205,11 @@ impl ClientWriter {
                     ClientWriteItem::Control(data) => split_control_frames(data)
                         .into_iter()
                         .all(|frame| control.send(frame).is_ok()),
+                    ClientWriteItem::State(data) => {
+                        split_control_frames(Arc::unwrap_or_clone(data))
+                            .into_iter()
+                            .all(|frame| control.send(frame).is_ok())
+                    }
                     ClientWriteItem::Render(data) => render.send(data).is_ok(),
                 };
                 if let Some(retained) = retained {
@@ -267,8 +275,18 @@ impl ClientControlWriter {
         self.queue.send_control(data)
     }
 
+    pub(super) fn control_drain(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        let mut state = self.queue.lock_state();
+        if state.retained_bytes == 0 {
+            return None;
+        }
+        let (send, receive) = tokio::sync::oneshot::channel();
+        state.control_drain = Some(send);
+        Some(receive)
+    }
+
     /// One revision's optional view projection, completion map, and snapshot in wire order.
-    pub(crate) fn send_state(&self, data: Vec<u8>) -> Result<(), SendError<Vec<u8>>> {
+    pub(crate) fn send_state(&self, data: Arc<Vec<u8>>) -> Result<(), SendError<Arc<Vec<u8>>>> {
         self.queue.send_state(data)
     }
 }
@@ -308,11 +326,12 @@ struct ClientWriterQueue {
 #[derive(Debug, Default)]
 struct ClientWriterQueueState {
     control: VecDeque<Vec<u8>>,
-    pending_state: Option<Vec<u8>>,
+    pending_state: Option<Arc<Vec<u8>>>,
     controls_before_state: usize,
     ordered: VecDeque<Vec<u8>>,
     render: Option<Vec<u8>>,
     retained_bytes: usize,
+    control_drain: Option<tokio::sync::oneshot::Sender<()>>,
     senders: usize,
     writer_alive: bool,
 }
@@ -321,7 +340,7 @@ impl ClientWriterQueueState {
     fn take_control(&mut self) -> Option<ClientWriteItem> {
         if self.controls_before_state == 0 {
             if let Some(frames) = self.pending_state.take() {
-                return Some(ClientWriteItem::Control(frames));
+                return Some(ClientWriteItem::State(frames));
             }
         }
         let data = self.control.pop_front()?;
@@ -333,6 +352,7 @@ impl ClientWriterQueueState {
 #[derive(Debug, PartialEq, Eq)]
 enum ClientWriteItem {
     Control(Vec<u8>),
+    State(Arc<Vec<u8>>),
     Render(Vec<u8>),
 }
 
@@ -345,6 +365,7 @@ impl ClientWriteItem {
     fn retained_control_bytes(&self) -> Option<usize> {
         match self {
             Self::Control(data) => Some(frame_retained_bytes(data)),
+            Self::State(data) => Some(frame_retained_bytes(data)),
             Self::Render(_) => None,
         }
     }
@@ -408,12 +429,15 @@ impl ClientWriterQueue {
         Ok(())
     }
 
-    fn send_state(&self, data: Vec<u8>) -> Result<(), SendError<Vec<u8>>> {
+    fn send_state(&self, data: Arc<Vec<u8>>) -> Result<(), SendError<Arc<Vec<u8>>>> {
         let mut state = self.lock_state();
         if !state.writer_alive {
             return Err(SendError(data));
         }
-        let replaced = state.pending_state.as_ref().map_or(0, frame_retained_bytes);
+        let replaced = state
+            .pending_state
+            .as_deref()
+            .map_or(0, frame_retained_bytes);
         if !self.reserve(&mut state, frame_retained_bytes(&data), replaced) {
             drop(state);
             self.disconnect_overflow();
@@ -493,6 +517,12 @@ impl ClientWriterQueue {
     fn release(&self, bytes: usize) {
         let mut state = self.lock_state();
         state.retained_bytes = state.retained_bytes.saturating_sub(bytes);
+        // A claimed control frame is still charged until the write and flush finish.
+        if state.retained_bytes == 0 {
+            if let Some(drain) = state.control_drain.take() {
+                let _ = drain.send(());
+            }
+        }
     }
 
     fn disconnect_overflow(&self) {
@@ -518,6 +548,7 @@ impl ClientWriterQueue {
         state.render = None;
         state.ordered.clear();
         state.retained_bytes = 0;
+        state.control_drain = None;
         self.ready.notify_all();
     }
 
@@ -1103,6 +1134,7 @@ fn client_writer_loop(
         let retained = item.retained_control_bytes();
         let written = match item {
             ClientWriteItem::Control(data) => write_framed_bytes(&mut stream, &data),
+            ClientWriteItem::State(data) => write_framed_bytes(&mut stream, &data),
             ClientWriteItem::Render(data) => {
                 let _ =
                     server_event_tx.blocking_send(ServerEvent::ClientWriterDrained { client_id });
@@ -1687,9 +1719,33 @@ mod tests {
     }
 
     #[test]
+    fn control_drain_waits_for_in_flight_flush_or_writer_close() {
+        let (writer, queue) = test_queue_writer();
+        assert!(writer.control.control_drain().is_none());
+
+        writer.control.send(b"shutdown".to_vec()).unwrap();
+        let item = queue.recv().unwrap();
+        let mut drain = writer.control.control_drain().unwrap();
+        assert_eq!(
+            drain.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        queue.release(item.retained_control_bytes().unwrap());
+        assert_eq!(drain.try_recv(), Ok(()));
+
+        writer.control.send(b"shutdown".to_vec()).unwrap();
+        let mut drain = writer.control.control_drain().unwrap();
+        queue.close_writer();
+        assert_eq!(
+            drain.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        );
+    }
+
+    #[test]
     fn pending_state_replacement_keeps_matching_revision_and_control_order() {
         let (writer, queue) = test_queue_writer();
-        let state = |revision| vec![b'v', revision, b'c', revision, b's', revision];
+        let state = |revision| Arc::new(vec![b'v', revision, b'c', revision, b's', revision]);
         writer.control.send(b"first".to_vec()).unwrap();
         writer.control.send_state(state(1)).unwrap();
         writer.control.send(b"notification".to_vec()).unwrap();
@@ -1705,7 +1761,7 @@ mod tests {
             queue.recv(),
             Some(ClientWriteItem::Control(b"notification".to_vec()))
         );
-        assert_eq!(queue.recv(), Some(ClientWriteItem::Control(state(2))));
+        assert_eq!(queue.recv(), Some(ClientWriteItem::State(state(2))));
         assert_eq!(
             queue.recv(),
             Some(ClientWriteItem::Control(b"clipboard".to_vec()))
@@ -1717,15 +1773,15 @@ mod tests {
     fn state_coalescing_releases_replaced_bytes_and_preserves_claimed_revision() {
         let queue = ClientWriterQueue::with_limit(0, 32 * 1024, None);
         let control = ClientControlWriter::queue(queue.clone());
-        let state = |revision| vec![revision; 8 * 1024];
+        let state = |revision| Arc::new(vec![revision; 8 * 1024]);
         control.send_state(state(1)).unwrap();
         let claimed = queue.recv().unwrap();
         for revision in 2..=250 {
             control.send_state(state(revision)).unwrap();
         }
-        assert_eq!(claimed, ClientWriteItem::Control(state(1)));
+        assert_eq!(claimed, ClientWriteItem::State(state(1)));
         queue.release(claimed.retained_control_bytes().unwrap());
-        assert_eq!(queue.recv(), Some(ClientWriteItem::Control(state(250))));
+        assert_eq!(queue.recv(), Some(ClientWriteItem::State(state(250))));
         drop(control);
         assert_eq!(queue.recv(), None);
     }

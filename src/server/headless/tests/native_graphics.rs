@@ -884,7 +884,7 @@ async fn quiet_native_producer_geometry_retirement_schedules_full_inline_recover
             server.app.render_dirty.is_pending(),
             "geometry retirement must independently wake the quiet server; retained={retained}"
         );
-        assert!(server.app.render_dirty.has_immediate_work());
+        assert!(server.has_pending_presentation_work(false));
         assert_eq!(server.clients[&1].deferred_render(), DeferredRender::Full);
         let retired = drain_native_render_messages(&writer);
         assert!(retired.iter().any(|message| matches!(message,

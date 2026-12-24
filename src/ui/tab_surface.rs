@@ -138,20 +138,15 @@ pub(crate) fn resize_tab_surface_with_worker(
     );
 }
 
+// The protocol cursor is taken separately via tab_surface_cursor.
 pub(crate) fn render_tab_surface(
     app: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
     surface: TabSurfaceView<'_>,
     frame: &mut Frame,
+    reuse_cells: impl Fn(crate::layout::PaneId) -> bool,
 ) {
-    render_panes(
-        app,
-        terminal_runtimes,
-        frame,
-        surface.target,
-        surface.pane_infos,
-        surface.split_borders,
-    );
+    render_panes(app, terminal_runtimes, frame, surface, reuse_cells);
 }
 
 pub(crate) fn tab_surface_hyperlinks(
@@ -286,7 +281,13 @@ mod tests {
             Terminal::new(TestBackend::new(full_area.width, full_area.height)).unwrap();
         terminal
             .draw(|frame| {
-                render_tab_surface(&app, &TerminalRuntimeRegistry::new(), surface_view, frame)
+                render_tab_surface(
+                    &app,
+                    &TerminalRuntimeRegistry::new(),
+                    surface_view,
+                    frame,
+                    |_| false,
+                )
             })
             .unwrap();
 

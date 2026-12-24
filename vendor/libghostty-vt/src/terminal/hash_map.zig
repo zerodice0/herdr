@@ -928,7 +928,7 @@ fn HashMapUnmanaged(
             if (new_count > available) return error.OutOfMemory;
         }
 
-        fn maxLoadForCapacity(cap: Size) Size {
+        pub fn maxLoadForCapacity(cap: Size) Size {
             if (cap == 0) return 0;
             return @intCast(@divFloor(
                 @as(u64, cap) * max_load_percentage,

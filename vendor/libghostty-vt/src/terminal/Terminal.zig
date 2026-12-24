@@ -7293,6 +7293,85 @@ test "Terminal: print over cell with same hyperlink" {
     try testing.expect(t.isDirty(.{ .screen = .{ .x = 0, .y = 0 } }));
 }
 
+test "Terminal: consecutive linked pages carry capacity and plain output drops it" {
+    var t = try init(testing.io, testing.allocator, .{
+        .cols = 800,
+        .rows = 3,
+        .max_scrollback_bytes = null,
+    });
+    defer t.deinit(testing.allocator);
+
+    var stream = t.vtStream();
+    defer stream.deinit();
+    const pages = &t.screens.active.pages.pages;
+    const ordinary = pages.last.?.capacity();
+    var linked_rows: usize = 0;
+    const uri_prefix = "file:///workspace/project/source/file-";
+
+    for (0..3) |i| {
+        const cap = pages.last.?.capacity();
+        const serial = pages.last.?.serial;
+        for (0..cap.rows) |_| {
+            var buf: [256]u8 = undefined;
+            const input = try std.fmt.bufPrint(
+                &buf,
+                "\x1b]8;;" ++ uri_prefix ++ "{d}-0.rs\x07abcdefgh\x1b]8;;\x07 " ++
+                    "\x1b]8;id=shared;" ++ uri_prefix ++ "{d}-1.rs\x1b\\ijklmnop\x1b]8;;\x1b\\\r\n",
+                .{ linked_rows, linked_rows },
+            );
+            stream.nextSlice(input);
+            linked_rows += 1;
+        }
+        if (i != 0) {
+            // Replacing a page assigns a new serial. Continuing the same
+            // workload should not have caused even one growth clone.
+            try testing.expectEqual(serial, pages.last.?.prev.?.serial);
+        }
+        const previous = pages.last.?.prev.?.capacity();
+        const next = pages.last.?.capacity();
+        try testing.expect(next.hyperlink_bytes > ordinary.hyperlink_bytes);
+        try testing.expect(next.string_bytes > ordinary.string_bytes);
+
+        const pooled_bytes = pagepkg.Page.layout(pagepkg.std_capacity).total_size;
+        const previous_bytes = @max(pooled_bytes, pagepkg.Page.layout(previous).total_size);
+        const next_bytes = @max(pooled_bytes, pagepkg.Page.layout(next).total_size);
+        try testing.expect(@as(u64, next.rows) * previous_bytes >= @as(u64, previous.rows) * next_bytes);
+    }
+
+    for (0..pages.last.?.capacity().rows) |_| stream.nextSlice("ordinary\r\n");
+    try testing.expectEqual(ordinary, pages.last.?.capacity());
+
+    var y: usize = 0;
+    var node_ = pages.first;
+    while (node_) |node| : (node_ = node.next) {
+        const page = node.page();
+        try page.verifyIntegrity(testing.allocator);
+        for (0..page.size.rows) |py| {
+            for (page.getCells(page.getRow(py)), 0..) |*cell, x| {
+                if (y >= linked_rows or x >= 17 or x == 8) {
+                    try testing.expect(!cell.hyperlink);
+                    continue;
+                }
+                const second = x > 8;
+                const id = page.lookupHyperlink(cell) orelse return error.TestExpectedEqual;
+                const link = page.hyperlink_set.get(page.memory, id);
+                var buf: [64]u8 = undefined;
+                const uri = try std.fmt.bufPrint(&buf, uri_prefix ++ "{d}-{d}.rs", .{ y, @intFromBool(second) });
+                try testing.expectEqualStrings(uri, link.uri.slice(page.memory));
+                switch (link.id) {
+                    .explicit => |value| {
+                        try testing.expect(second);
+                        try testing.expectEqualStrings("shared", value.slice(page.memory));
+                    },
+                    .implicit => try testing.expect(!second),
+                }
+            }
+            y += 1;
+        }
+    }
+    try testing.expect(y > linked_rows);
+}
+
 test "Terminal: print and end hyperlink" {
     var t = try init(testing.io, testing.allocator, .{ .cols = 80, .rows = 80 });
     defer t.deinit(testing.allocator);
@@ -16503,4 +16582,236 @@ test "Terminal: eraseDisplay complete ignores stale prompt on recycled row" {
     t.eraseDisplay(.complete, false);
 
     try testing.expectEqual(t.screens.active.pages.rows, t.screens.active.pages.total_rows);
+}
+
+test "Terminal: compressed history stays compressed through width drag" {
+    const alloc = testing.allocator;
+    const cols = 192;
+    const rows = 9;
+    var t = try init(testing.io, alloc, .{
+        .cols = cols,
+        .rows = rows,
+        .max_scrollback_bytes = null,
+    });
+    defer t.deinit(alloc);
+
+    const pages = &t.screens.active.pages;
+    {
+        var stream = t.vtStream();
+        defer stream.deinit();
+        const page_rows = pages.pages.first.?.capacity().rows;
+        for (0..@as(usize, page_rows) * 3) |i| {
+            stream.nextSlice(if (i % 2 == 0) "short\r\n" else "\r\n");
+        }
+    }
+    // Exercise accounting with an exact-size mapping adjacent to pooled pages.
+    var oldest = pages.pages.first.?;
+    const pooled_bytes = Page.layout(pagepkg.std_capacity).total_size;
+    while (oldest.page().memory.len <= pooled_bytes) {
+        oldest = try pages.increaseCapacity(oldest, .string_bytes);
+    }
+    const first = (try pages.compact(oldest)) orelse return error.TestExpectedEqual;
+    const pin = try pages.trackPin(.{ .node = first, .x = cols - 1, .y = 1 });
+    defer pages.untrackPin(pin);
+    try testing.expectEqual(.complete, t.compress(.full));
+    try testing.expectEqual(.compressed, first.storage());
+
+    const activity = t.compressionActivity();
+    const total = pages.total_rows;
+    var serial = first.serial;
+    var clamped_col: size.CellCountInt = cols - 1;
+    for ([_]size.CellCountInt{ cols - 6, cols - 4, cols }) |width| {
+        try t.resize(alloc, .{ .cols = width, .rows = rows });
+        try testing.expectEqual(first, pages.pages.first.?);
+        try testing.expectEqual(.compressed, first.storage());
+        try testing.expect(!pages.nodeIsValid(first, serial));
+        serial = first.serial;
+
+        clamped_col = @min(clamped_col, width - 1);
+        try testing.expectEqual(first, pin.node);
+        try testing.expectEqual(clamped_col, pin.x);
+        try testing.expectEqual(@as(size.CellCountInt, 1), pin.y);
+        try testing.expectEqual(total, pages.total_rows);
+        const memory = pages.memoryStats();
+        try testing.expectEqual(
+            pages.page_size,
+            memory.resident_backing_bytes + memory.decommitted_raw_bytes,
+        );
+    }
+
+    const after_resize = t.compressionActivity();
+    try testing.expect(activity != after_resize);
+    try testing.expectEqual(.complete, pages.compress(.drain));
+    try testing.expectEqual(after_resize, t.compressionActivity());
+    try testing.expectEqual(.compressed, first.storage());
+    const page = first.page();
+    try testing.expectEqual('s', page.getCells(page.getRow(0))[0].codepoint());
+
+    pages.setMaxBytes(0);
+    try testing.expect(pin.garbage);
+    try testing.expect(pages.page_size <= pages.limits.max(.bytes));
+}
+
+fn writeResizeHistory(t: *Terminal, count: usize, short_prefix: usize) void {
+    var stream = t.vtStream();
+    defer stream.deinit();
+    const long: [185]u8 = @splat('x');
+    for (0..count) |i| {
+        if (i >= short_prefix and i % 17 == 0) {
+            stream.nextSlice(&long);
+            stream.nextSlice("\r\n");
+        } else if (i % 64 != 1) {
+            stream.nextSlice("plain\r\n");
+        } else {
+            // Debug integrity checks scan the page for every managed cell.
+            stream.nextSlice("\x1b[31mred\x1b[0m e\u{301} \x1b]8;;https://example.com/\x1b\\link\x1b]8;;\x1b\\\r\n");
+        }
+    }
+}
+
+fn expectSameReflowRows(a: *PageList, b: *PageList) !void {
+    try testing.expectEqual(a.total_rows, b.total_rows);
+    try testing.expectEqual(a.scrollbar(), b.scrollbar());
+
+    var a_it = a.rowIterator(.right_down, .{ .screen = .{} }, null);
+    var b_it = b.rowIterator(.right_down, .{ .screen = .{} }, null);
+    while (a_it.next()) |a_pin| {
+        const b_pin = b_it.next() orelse return error.TestExpectedEqual;
+        const a_page = a_pin.node.page();
+        const b_page = b_pin.node.page();
+        const a_row = a_pin.rowAndCell().row;
+        const b_row = b_pin.rowAndCell().row;
+        try testing.expectEqual(a_row.wrap, b_row.wrap);
+        try testing.expectEqual(a_row.wrap_continuation, b_row.wrap_continuation);
+        try testing.expectEqual(a_row.semantic_prompt, b_row.semantic_prompt);
+        try testing.expectEqual(a_row.kitty_virtual_placeholder, b_row.kitty_virtual_placeholder);
+        for (a_page.getCells(a_row), b_page.getCells(b_row)) |*a_cell, *b_cell| {
+            var a_raw = a_cell.*;
+            var b_raw = b_cell.*;
+            a_raw.style_id = 0;
+            b_raw.style_id = 0;
+            try testing.expectEqual(a_raw.cval(), b_raw.cval());
+            try testing.expectEqual(a_cell.hasStyling(), b_cell.hasStyling());
+            if (a_cell.hasStyling()) {
+                const a_style = a_page.styles.get(a_page.memory, a_cell.style_id);
+                const b_style = b_page.styles.get(b_page.memory, b_cell.style_id);
+                try testing.expect(a_style.eql(b_style.*));
+            }
+            if (a_cell.hasGrapheme()) try testing.expectEqualSlices(
+                u21,
+                a_page.lookupGrapheme(a_cell).?,
+                b_page.lookupGrapheme(b_cell).?,
+            );
+            if (a_cell.hyperlink) {
+                const a_link = a_page.hyperlink_set.get(a_page.memory, a_page.lookupHyperlink(a_cell).?);
+                const b_link = b_page.hyperlink_set.get(b_page.memory, b_page.lookupHyperlink(b_cell).?);
+                try testing.expectEqualStrings(a_link.uri.slice(a_page.memory), b_link.uri.slice(b_page.memory));
+            }
+        }
+    }
+    try testing.expect(b_it.next() == null);
+}
+
+test "Terminal: page reuse matches row-wise reflow across width and height changes" {
+    const alloc = testing.allocator;
+    const opts: Options = .{ .cols = 192, .rows = 9, .max_scrollback_bytes = null };
+    var a = try init(testing.io, alloc, opts);
+    defer a.deinit(alloc);
+    var b = try init(testing.io, alloc, opts);
+    defer b.deinit(alloc);
+
+    const a_pages = &a.screens.active.pages;
+    const b_pages = &b.screens.active.pages;
+    const page_rows = a_pages.pages.first.?.capacity().rows;
+    writeResizeHistory(&a, @as(usize, page_rows) * 2, page_rows);
+    writeResizeHistory(&b, @as(usize, page_rows) * 2, page_rows);
+    {
+        var a_stream = a.vtStream();
+        defer a_stream.deinit();
+        var b_stream = b.vtStream();
+        defer b_stream.deinit();
+
+        var prng = std.Random.DefaultPrng.init(0x7265666C6F77);
+        const random = prng.random();
+        for (0..@as(usize, page_rows) * 2) |y| {
+            var buf: [308]u8 = undefined;
+            const input: []const u8 = switch (random.uintLessThan(u8, 9)) {
+                0 => "\r\n",
+                1 => "\x1b[31mstyle\x1b[0m\r\n",
+                2 => "plain\r\n",
+                3 => "\x1b]133;A\x07\r\n",
+                4 => "e\u{301} 漢字\r\n",
+                5 => if (y / page_rows == 1) "\x1b[192G漢\r\n" else "short\r\n",
+                6 => if (build_options.kitty_graphics and y / page_rows == 0) "\u{10EEEE}\r\n" else "plain\r\n",
+                else => generated: {
+                    const max: usize = if (y / page_rows == 1) 300 else 95;
+                    const len = random.uintLessThan(usize, max);
+                    for (buf[0..len]) |*c| c.* = random.intRangeAtMost(u8, 'a', 'z');
+                    @memcpy(buf[len..][0..2], "\r\n");
+                    break :generated buf[0 .. len + 2];
+                },
+            };
+            a_stream.nextSlice(input);
+            b_stream.nextSlice(input);
+        }
+    }
+
+    for ([_]*Terminal{ &a, &b }) |t| {
+        _ = try t.switchScreen(.alternate);
+        t.setCursorPos(2, 191);
+        try t.printString("漢");
+        _ = try t.switchScreen(.primary);
+    }
+
+    // A history viewport crosses at least one page boundary. Test both blank
+    // space and occupied cells in the cold, visible, and active parts.
+    const scroll_to: point.Point = .{ .screen = .{ .y = @as(u32, page_rows) * 2 - 3 } };
+    a_pages.scroll(.{ .pin = a_pages.pin(scroll_to).? });
+    b_pages.scroll(.{ .pin = b_pages.pin(scroll_to).? });
+    const positions = [_]point.Point{
+        .{ .screen = .{ .x = 190, .y = 2 } },
+        .{ .screen = .{ .x = 140, .y = page_rows + 3 } },
+        scroll_to,
+        .{ .active = .{ .x = 7, .y = 4 } },
+    };
+    var pins: [positions.len][2]*PageList.Pin = undefined;
+    for (positions, &pins) |pt, *pair| pair.* = .{
+        try a_pages.trackPin(a_pages.pin(pt).?),
+        try b_pages.trackPin(b_pages.pin(pt).?),
+    };
+
+    // Writing managed cells can replace a page to grow its capacity.
+    const first = a_pages.pages.first.?;
+    defer PageList.test_reuse_pages = true;
+    for ([_]Resize{
+        .{ .cols = 187, .rows = 9 },
+        .{ .cols = 192, .rows = 12 },
+        .{ .cols = 118, .rows = 7 },
+        .{ .cols = 124, .rows = 10 },
+        .{ .cols = 201, .rows = 8 },
+    }, 0..) |resize_opts, step| {
+        try testing.expectEqual(.complete, a.compress(.full));
+        PageList.test_reuse_pages = true;
+        try a.resize(alloc, resize_opts);
+        if (step == 0) {
+            try testing.expectEqual(first, a_pages.pages.first.?);
+            try testing.expectEqual(.compressed, first.storage());
+        }
+        PageList.test_reuse_pages = false;
+        try b.resize(alloc, resize_opts);
+
+        try expectSameReflowRows(a_pages, b_pages);
+        try expectSameReflowRows(
+            &a.screens.get(.alternate).?.pages,
+            &b.screens.get(.alternate).?.pages,
+        );
+        try testing.expectEqual(a.screens.active.cursor.x, b.screens.active.cursor.x);
+        try testing.expectEqual(a.screens.active.cursor.y, b.screens.active.cursor.y);
+        for (pins) |pair| {
+            try testing.expectEqual(
+                a_pages.pointFromPin(.screen, pair[0].*),
+                b_pages.pointFromPin(.screen, pair[1].*),
+            );
+        }
+    }
 }

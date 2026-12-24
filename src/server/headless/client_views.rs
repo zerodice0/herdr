@@ -589,13 +589,13 @@ impl HeadlessServer {
                     cell_size,
                 );
             }
-            crate::ui::resize_background_tab_panes(
+            self.background_tab_layouts.resize(
                 &self.app.state,
                 &self.app.terminal_runtimes,
                 visible,
                 area,
                 cell_size,
-                Some(&self.background_pane_resizer),
+                &self.background_pane_resizer,
             );
         } else if (!client.is_active_shell_client()
             || self.shell_target_for_client(client_id) != Some(target))
@@ -775,6 +775,71 @@ impl HeadlessServer {
         self.apply_shell_tab_geometry(client_id, start_pending_agent_resumes)
     }
 
+    /// Only a committed surface can establish the layout a scroll is retaining.
+    fn shell_viewport_geometry_is_current(&self, client_id: u64) -> bool {
+        if self.app.full_redraw_pending || self.app.state.popup_pane.is_some() {
+            return false;
+        }
+        let Some(client) = self.clients.get(&client_id) else {
+            return false;
+        };
+        let Some(surface) = client.render_state.last_pane_surface() else {
+            return false;
+        };
+        if client.render_state.requires_recompute()
+            || surface.projection_revision != client.shell_projection_revision
+            || (surface.frame.width, surface.frame.height) != client.terminal_size
+        {
+            return false;
+        }
+        let Some(target) = self.shell_target_for_client(client_id) else {
+            return false;
+        };
+        let tab = &self.app.state.workspaces[target.workspace_index].tabs[target.tab_index];
+        let pane_count = if tab.zoomed { 1 } else { tab.panes.len() };
+        if surface.panes.len() != pane_count {
+            return false;
+        }
+        let cell_size = if client.cell_size.is_known() {
+            client.cell_size
+        } else {
+            crate::kitty_graphics::HostCellSize::default()
+        };
+        surface.panes.iter().all(|pane| {
+            let Some((workspace_index, pane_id)) = self.app.parse_pane_id(&pane.pane_id) else {
+                return false;
+            };
+            let focused = tab.layout.focused() == pane_id;
+            if workspace_index != target.workspace_index
+                || !tab.panes.contains_key(&pane_id)
+                || (tab.zoomed && !focused)
+                || pane.focused != focused
+                || u32::from(pane.inner_rect.width).checked_mul(cell_size.width_px)
+                    != Some(pane.pixel_width)
+                || u32::from(pane.inner_rect.height).checked_mul(cell_size.height_px)
+                    != Some(pane.pixel_height)
+            {
+                return false;
+            }
+            self.app
+                .state
+                .runtime_for_pane_in_workspace(
+                    &self.app.terminal_runtimes,
+                    workspace_index,
+                    pane_id,
+                )
+                .is_some_and(|runtime| {
+                    runtime.alternate_screen_active() == pane.alternate_screen_active
+                        && runtime.geometry_is_applied(
+                            pane.inner_rect.height,
+                            pane.inner_rect.width,
+                            cell_size.width_px,
+                            cell_size.height_px,
+                        )
+                })
+        })
+    }
+
     pub(super) fn shell_geometry_controller_for_terminal(
         &self,
         terminal_id: &str,
@@ -935,12 +1000,13 @@ impl HeadlessServer {
     ) -> bool {
         let focus_before = self.shell_focus_target(client_id);
         let focused_tabs_before = self.focused_shell_tabs();
+        let viewport_only = matches!(&msg.request.method, api::schema::Method::PaneScroll(_));
         let method_claims_geometry = Self::shell_endpoint_claims_geometry(&msg.request.method);
         let reconcile = Self::shell_locations_may_need_reconcile(&msg.request.method);
         let all_focus_before = reconcile.then(|| self.shell_focus_targets());
         let navigation_changed =
             self.apply_shell_navigation_request(client_id, &msg.request.method);
-        self.set_default_shell_target_from_client(client_id);
+        let default_target_changed = self.set_default_shell_target_from_client(client_id);
         let popup_before = self.app.state.popup_pane.is_some();
         let popup_owner = self.shell_tab_id_for_client(client_id);
         let changed = self.handle_api_request_with_shutdown_check_inner(msg, false, true);
@@ -965,18 +1031,26 @@ impl HeadlessServer {
             );
         }
         if focus_before != focus_after {
-            if let Some(target) = focus_after {
+            if let Some(target) = focus_after.as_ref() {
                 self.app
                     .emit_focus_api_events(target.workspace_index, target.pane_id);
             }
         }
+        let viewport_untouched = viewport_only
+            && !changed
+            && !navigation_changed
+            && !default_target_changed
+            && focus_before == focus_after;
         let geometry_changed = method_claims_geometry
             && if reconcile {
                 self.reapply_controlled_shell_tab_geometry(false)
+            } else if self.claim_shell_tab_geometry(client_id, false) {
+                true
+            } else if viewport_untouched && self.shell_viewport_geometry_is_current(client_id) {
+                false
             } else {
-                self.claim_shell_tab_geometry(client_id, false)
-                    || self.resize_shell_tab_if_controller(client_id, false)
+                self.resize_shell_tab_if_controller(client_id, false)
             };
-        changed | navigation_changed | geometry_changed
+        changed | navigation_changed | geometry_changed | (viewport_only && default_target_changed)
     }
 }

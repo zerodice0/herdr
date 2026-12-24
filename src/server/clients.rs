@@ -177,9 +177,10 @@ pub(crate) struct ClientConnection {
     pub(crate) staged_clipboard_files: Vec<PathBuf>,
     /// Connection-local workspace and tab projection for a client-owned shell.
     pub(crate) shell_location: Option<ClientShellLocation>,
-    /// Last coherent shell replacement sent to this client.
-    pub(crate) shell_snapshot: Option<crate::protocol::ClientShellSnapshot>,
-    pub(crate) shell_agent_completions: Option<crate::protocol::endpoint::EndpointAgentCompletions>,
+    /// Canonical JSON of the last coherent shell replacement (revision is connection-local).
+    pub(crate) shell_snapshot: Option<super::client_shell::SnapshotBytes>,
+    pub(crate) shell_agent_completions:
+        Option<std::sync::Arc<crate::protocol::endpoint::EndpointAgentCompletions>>,
     /// View policy paired with the last coherent shell replacement.
     pub(crate) shell_agent_view: Option<crate::api::schema::AgentViewSetParams>,
     /// Monotonic shell replacement revision for this connection.

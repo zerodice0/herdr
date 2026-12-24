@@ -475,6 +475,10 @@ impl ClientShellState {
         outcome.actions
     }
 
+    pub(crate) fn retire_superseded_endpoint_request(&mut self, request_id: &str) {
+        self.pending_requests.remove(request_id);
+    }
+
     pub(crate) fn cancel_endpoint_request(&mut self, request_id: &str) -> bool {
         let Some(pending) = self.pending_requests.get(request_id) else {
             return false;
@@ -494,6 +498,29 @@ impl ClientShellState {
             "cancellation must not start another action"
         );
         repaint
+    }
+
+    pub(crate) fn is_copy_decoration_result(
+        &self,
+        request_id: &str,
+        result: &Result<crate::api::schema::ResponseResult, ClientShellEndpointError>,
+    ) -> bool {
+        use crate::api::schema::ResponseResult;
+        let kind = self
+            .pending_requests
+            .get(request_id)
+            .map(|pending| &pending.kind);
+        self.mode == ClientShellMode::Copy
+            && matches!(
+                (kind, result),
+                (
+                    Some(PendingEndpointKind::CopyMotion { .. }),
+                    Ok(ResponseResult::PaneCopyMotion { .. })
+                ) | (
+                    Some(PendingEndpointKind::CopySearch { .. }),
+                    Ok(ResponseResult::PaneCopySearch { .. })
+                )
+            )
     }
 
     pub(crate) fn handle_endpoint_result(

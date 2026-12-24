@@ -1,6 +1,25 @@
 use super::*;
 
 impl ClientShellState {
+    pub(super) fn clamp_overlay_scroll(&mut self) {
+        match self.overlay.as_mut() {
+            Some(ClientShellOverlay::Help(help)) => {
+                help.scroll = help.scroll.min(self.hits.help_max_scroll);
+            }
+            Some(ClientShellOverlay::ProductAnnouncement(announcement)) => {
+                announcement.scroll = announcement.scroll.min(
+                    u16::try_from(self.hits.product_announcement_max_scroll).unwrap_or(u16::MAX),
+                );
+            }
+            Some(ClientShellOverlay::ReleaseNotes(notes)) => {
+                notes.scroll = notes
+                    .scroll
+                    .min(u16::try_from(self.hits.release_notes_max_scroll).unwrap_or(u16::MAX));
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn dismiss_product_announcement(&mut self, outcome: &mut ClientShellInput) {
         let announcement = match self.overlay.take() {
             Some(ClientShellOverlay::ProductAnnouncement(announcement)) => announcement,
@@ -196,99 +215,117 @@ impl ClientShellState {
         self.select_settings_section(ClientSettingsSection::Integrations, outcome);
     }
 
+    pub(super) fn refresh_navigator_model(&mut self) {
+        if let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() {
+            navigator.model.refresh(
+                &self.endpoints,
+                &self.active_endpoint_id,
+                &navigator.query,
+                navigator.filter,
+            );
+        }
+    }
+
     pub(super) fn open_navigator_overlay(&mut self) {
-        let mut navigator = ClientNavigatorOverlay {
+        self.overlay = Some(ClientShellOverlay::Navigator(ClientNavigatorOverlay {
             query: TextEditor::default(),
             search_focused: false,
             selected: None,
             scroll: 0,
             filter: None,
-        };
-        let rows =
-            render::client_navigator_rows(&self.endpoints, &self.active_endpoint_id, &navigator);
-        navigator.selected = rows
-            .iter()
-            .find(|row| row.current)
-            .map(|row| row.target.clone());
-        self.overlay = Some(ClientShellOverlay::Navigator(navigator));
+            model: Default::default(),
+        }));
+        self.refresh_navigator_model();
+        if let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() {
+            navigator.selected = navigator
+                .model
+                .iter()
+                .find(|row| row.current)
+                .map(|row| row.target.clone());
+        }
     }
 
     pub(super) fn move_navigator_selection(&mut self, delta: isize) {
+        self.refresh_navigator_model();
         let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() else {
             return;
         };
-        let rows =
-            render::client_navigator_rows(&self.endpoints, &self.active_endpoint_id, navigator);
+        let rows = &navigator.model;
         if rows.is_empty() {
             navigator.selected = None;
             return;
         }
-        let selected =
-            super::aggregate_navigation::navigator_selected_index(&rows, navigator).unwrap_or(0);
+        let selected = rows
+            .selected_index(navigator.selected.as_deref())
+            .unwrap_or(0);
         let next =
             (selected as isize + delta).clamp(0, rows.len().saturating_sub(1) as isize) as usize;
-        navigator.selected = Some(rows[next].target.clone());
+        navigator.selected = rows.get(next).map(|row| row.target.clone());
     }
 
     pub(super) fn scroll_navigator_to(&mut self, scroll: usize, viewport_rows: usize) {
+        self.refresh_navigator_model();
         let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() else {
             return;
         };
-        let rows =
-            render::client_navigator_rows(&self.endpoints, &self.active_endpoint_id, navigator);
+        let rows = &navigator.model;
         let viewport_rows = viewport_rows.max(1);
         navigator.scroll = scroll.min(rows.len().saturating_sub(viewport_rows));
-        let selected =
-            super::aggregate_navigation::navigator_selected_index(&rows, navigator).unwrap_or(0);
+        let selected = rows
+            .selected_index(navigator.selected.as_deref())
+            .unwrap_or(0);
         // Keep the selection in the dragged viewport so rendering does not snap back to it.
         let selected = selected.clamp(navigator.scroll, navigator.scroll + viewport_rows - 1);
         navigator.selected = rows.get(selected).map(|row| row.target.clone());
     }
 
     fn move_navigator_workspace(&mut self, forward: bool) {
+        self.refresh_navigator_model();
         let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() else {
             return;
         };
-        let rows =
-            render::client_navigator_rows(&self.endpoints, &self.active_endpoint_id, navigator);
-        let Some(selected) =
-            super::aggregate_navigation::navigator_selected_index(&rows, navigator)
-        else {
+        let rows = &navigator.model;
+        let Some(selected) = rows.selected_index(navigator.selected.as_deref()) else {
             return;
         };
-        let section = rows[..=selected]
+        let section = rows
             .iter()
-            .rposition(|row| !matches!(row.target, ClientNavigatorTarget::Pane { .. }))
+            .take(selected + 1)
+            .rposition(|row| !matches!(row.target.as_ref(), ClientNavigatorTarget::Pane { .. }))
             .unwrap_or(selected);
-        let mut destinations = rows.windows(2).enumerate().filter(|(index, pair)| {
-            matches!(pair[0].target, ClientNavigatorTarget::Workspace { .. })
-                && matches!(pair[1].target, ClientNavigatorTarget::Pane { .. })
-                && if forward {
-                    *index > section
-                } else {
-                    *index < section
-                }
-        });
+        let mut destinations =
+            rows.iter()
+                .zip(rows.iter().skip(1))
+                .enumerate()
+                .filter(|(index, (header, pane))| {
+                    matches!(
+                        header.target.as_ref(),
+                        ClientNavigatorTarget::Workspace { .. }
+                    ) && matches!(pane.target.as_ref(), ClientNavigatorTarget::Pane { .. })
+                        && if forward {
+                            *index > section
+                        } else {
+                            *index < section
+                        }
+                });
         let destination = if forward {
             destinations.next()
         } else {
             destinations.next_back()
         };
-        if let Some((_, pair)) = destination {
-            navigator.selected = Some(pair[1].target.clone());
+        if let Some((_, (_, pane))) = destination {
+            navigator.selected = Some(pane.target.clone());
         }
     }
 
     pub(super) fn accept_navigator_selection(&mut self, outcome: &mut ClientShellInput) {
+        self.refresh_navigator_model();
         let target = self.overlay.as_ref().and_then(|overlay| match overlay {
-            ClientShellOverlay::Navigator(navigator) => {
-                let rows = render::client_navigator_rows(
-                    &self.endpoints,
-                    &self.active_endpoint_id,
-                    navigator,
-                );
-                super::aggregate_navigation::selected_navigator_target(&rows, navigator)
-            }
+            ClientShellOverlay::Navigator(navigator) => navigator
+                .model
+                .selected_index(navigator.selected.as_deref())
+                .and_then(|index| navigator.model.get(index))
+                .map(|row| row.target.as_ref().clone()),
             _ => None,
         });
         let Some(target) = target else {
@@ -708,18 +745,13 @@ impl ClientShellState {
                 return;
             }
             if matches!(code, KeyCode::End | KeyCode::Char('G')) && modifiers.is_empty() {
-                let last = self.overlay.as_ref().and_then(|overlay| match overlay {
-                    ClientShellOverlay::Navigator(navigator) => render::client_navigator_rows(
-                        &self.endpoints,
-                        &self.active_endpoint_id,
-                        navigator,
-                    )
-                    .last()
-                    .map(|row| row.target.clone()),
-                    _ => None,
-                });
+                self.refresh_navigator_model();
                 if let Some(ClientShellOverlay::Navigator(navigator)) = self.overlay.as_mut() {
-                    navigator.selected = last;
+                    navigator.selected = navigator
+                        .model
+                        .iter()
+                        .next_back()
+                        .map(|row| row.target.clone());
                 }
                 outcome.repaint = true;
                 return;

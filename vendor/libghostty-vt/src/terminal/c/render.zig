@@ -640,6 +640,23 @@ pub fn row_cells_select(cells_: RowCells, x: size.CellCountInt) callconv(lib.cal
     return .success;
 }
 
+pub fn row_cells_styles_at(
+    cells_: RowCells,
+    count: usize,
+    columns_: ?[*]const u16,
+    out_: ?[*]style_c.Style,
+) callconv(lib.calling_conv) Result {
+    const cells = cells_ orelse return .invalid_value;
+    if (count == 0) return .success;
+    const columns = columns_ orelse return .invalid_value;
+    const out = out_ orelse return .invalid_value;
+    for (columns[0..count], out[0..count]) |x, *style| {
+        if (x >= cells.raws.len) return .invalid_value;
+        _ = rowCellsGetTypedInner(cells, x, .style, style);
+    }
+    return .success;
+}
+
 pub fn row_cells_free(cells_: RowCells) callconv(lib.calling_conv) void {
     const cells = cells_ orelse return;
     const alloc = cells.alloc;

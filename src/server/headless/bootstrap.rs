@@ -136,15 +136,27 @@ fn take_startup_cwd() -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> {
+    // Warm the detection cache while config loads and the source builds its manifest.
+    // App startup will fill it synchronously if the worker could not start.
+    #[cfg(not(test))]
+    let _ = crate::thread_spawn::spawn_named("herdr-handoff-manifests", || {
+        crate::detect::manifest::manifest_summaries();
+    });
+
     let loaded_config = config::Config::load();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(io::Error::other)?;
     let mut received = crate::server::handoff::receive(socket_path, token)?;
-    crate::server::handoff::log_import_result(received.manifest.panes.len());
+    let pane_count = received.manifest.panes.len();
+    crate::server::handoff::log_import_result(pane_count);
 
     let (api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
     let event_hub = api::EventHub::default();
     let server_stop = crate::server::shutdown::ServerStop::default();
 
-    let mut imports = HashMap::new();
+    let mut imports = HashMap::with_capacity(pane_count);
     for (pane, fd) in received.manifest.panes.into_iter().zip(received.fds) {
         let pane_id = pane.pane_id;
         imports.insert(
@@ -155,11 +167,6 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             },
         );
     }
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(io::Error::other)?;
 
     let result = rt.block_on(async {
         let app = app::App::new_from_handoff(
@@ -207,6 +214,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         }
         info!("handoff import server started");
         print_ready_message(&api::socket_path(), &client_socket_path());
+        server.app.refresh_restored_workspace_git_metadata();
         server.app.run_plugin_startup_hooks();
         server.run().await
     });

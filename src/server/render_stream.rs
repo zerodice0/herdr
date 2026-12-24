@@ -1,21 +1,29 @@
 //! Virtual rendering helpers for headless client frame streaming.
 
+use std::sync::Arc;
+
 use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
 use ratatui::layout::{Position, Rect, Size};
 
+#[cfg(test)]
 use crate::app::state::AppState;
 use crate::protocol::render_ansi::{BlitEncoder, EncodedBlit};
+use crate::protocol::surface_scroll::{self, SurfaceScroll};
 use crate::protocol::{
     CursorState, FrameData, PaneSurfaceFrame, PaneSurfacePatch, RenderEncoding, ServerMessage,
     SurfaceGraphicsAssetKey, SurfaceGraphicsScene, TerminalFrame,
 };
+#[cfg(test)]
 use crate::terminal::TerminalRuntimeRegistry;
+
+use super::client_shell::{RenderedSurfaceText, ShiftedPaneStamp, SurfaceCellCache};
 
 /// Per-client render baseline for the negotiated render encoding.
 pub(crate) enum ClientRenderState {
     /// Semantic clients compare full frame data and skip identical frames.
     Semantic {
-        last_surface: Option<Box<PaneSurfaceFrame>>,
+        last_surface: Option<Arc<PaneSurfaceFrame>>,
+        surface_cells: Option<Arc<SurfaceCellCache>>,
         surface_revision: u64,
         surface_reuse: bool,
         surface_delta: bool,
@@ -35,6 +43,7 @@ impl ClientRenderState {
         match render_encoding {
             RenderEncoding::SemanticFrame => Self::Semantic {
                 last_surface: None,
+                surface_cells: None,
                 surface_revision: 0,
                 surface_reuse: false,
                 surface_delta: false,
@@ -92,7 +101,14 @@ impl ClientRenderState {
 
     pub(crate) fn reset_baseline(&mut self) {
         match self {
-            Self::Semantic { last_surface, .. } => *last_surface = None,
+            Self::Semantic {
+                last_surface,
+                surface_cells,
+                ..
+            } => {
+                *last_surface = None;
+                *surface_cells = None;
+            }
             Self::TerminalAnsi {
                 blit_encoder,
                 repaint_pending,
@@ -106,7 +122,14 @@ impl ClientRenderState {
 
     pub(crate) fn request_repaint(&mut self) {
         match self {
-            Self::Semantic { last_surface, .. } => *last_surface = None,
+            Self::Semantic {
+                last_surface,
+                surface_cells,
+                ..
+            } => {
+                *last_surface = None;
+                *surface_cells = None;
+            }
             Self::TerminalAnsi {
                 repaint_pending, ..
             } => *repaint_pending = true,
@@ -160,6 +183,246 @@ impl ClientRenderState {
         }
     }
 
+    pub(super) fn surface_cell_baseline(
+        &self,
+    ) -> Option<(&Arc<PaneSurfaceFrame>, &SurfaceCellCache)> {
+        match self {
+            Self::Semantic {
+                last_surface,
+                surface_cells,
+                ..
+            } => last_surface.as_ref().zip(surface_cells.as_deref()),
+            Self::TerminalAnsi { .. } => None,
+        }
+    }
+
+    pub(super) fn set_surface_cell_cache(&mut self, cache: Arc<SurfaceCellCache>) {
+        if let Self::Semantic { surface_cells, .. } = self {
+            *surface_cells = Some(cache);
+        }
+    }
+
+    // The caller proves that the retained surface still describes the same
+    // target, geometry, contents, and cursor. Only its projection changes.
+    pub(super) fn prepare_metadata_projection(
+        &self,
+        boot_id: &str,
+        projection_revision: u64,
+    ) -> Option<PreparedRender> {
+        let Self::Semantic {
+            last_surface: Some(last),
+            surface_revision,
+            surface_delta,
+            surface_reuse,
+            recompute_pending: false,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if Arc::strong_count(last) != 1
+            || last.boot_id != boot_id
+            || last.projection_revision == projection_revision
+            || last.popup.is_some()
+            || !last.graphics.assets.is_empty()
+            || !last.graphics.placements.is_empty()
+            || !last.graphics.retained_assets.is_empty()
+        {
+            return None;
+        }
+        let mut surface = PaneSurfaceFrame {
+            boot_id: boot_id.to_owned(),
+            projection_revision,
+            surface_revision: surface_revision.saturating_add(1),
+            frame: grid_metadata(&last.frame, last.frame.cursor.clone()),
+            panes: last.panes.clone(),
+            splits: last.splits.clone(),
+            popup: None,
+            graphics: SurfaceGraphicsScene::default(),
+        };
+        let message = if *surface_delta {
+            crate::protocol::surface_delta::message_reusing_grid(last, &mut surface, false)
+                .map_err(|error| tracing::warn!(%error, "failed to encode metadata surface delta"))
+                .ok()
+                .flatten()
+        } else {
+            None
+        }
+        .or_else(|| {
+            if !*surface_reuse {
+                return None;
+            }
+            crate::protocol::surface_reuse::message(last.surface_revision, &mut surface)
+                .map_err(|error| tracing::warn!(%error, "failed to encode metadata surface reuse"))
+                .ok()
+                .flatten()
+        })?;
+        Some(PreparedRender::SemanticGridReuse {
+            message,
+            surface: Box::new(surface),
+            popup_cells_reused: false,
+            preserve_cell_cache: true,
+            queued_graphics_assets: Vec::new(),
+        })
+    }
+
+    pub(super) fn prepare_rendered_pane_surface(
+        &mut self,
+        boot_id: &str,
+        projection_revision: u64,
+        text: &mut RenderedSurfaceText,
+        mut graphics: SurfaceGraphicsScene,
+        has_file_upload: bool,
+        last_recipient: bool,
+    ) -> Option<PreparedRender> {
+        let Self::Semantic {
+            last_surface,
+            surface_cells,
+            surface_revision,
+            surface_delta,
+            surface_reuse,
+            recompute_pending,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if let Some(last) = last_surface
+            .as_deref()
+            .filter(|last| last.boot_id == boot_id)
+        {
+            let grid = text.frame_grid();
+            let same_cells = text.tab_cells_match(last, surface_cells.as_deref());
+            let same_frame = same_cells
+                && last.frame.cursor == text.frame_header().cursor
+                && last.frame.hyperlinks == grid.hyperlinks
+                && last.frame.graphics == grid.graphics;
+            let same_popup = match (
+                last.popup.as_deref(),
+                text.popup_header(),
+                text.popup_grid(),
+            ) {
+                (None, None, None) => true,
+                (Some(old), Some(next), Some(grid)) => {
+                    (std::ptr::eq(&old.frame, grid) || old.frame == *grid)
+                        && old.terminal_id == next.terminal_id
+                        && old.title == next.title
+                        && old.width == next.width
+                        && old.height == next.height
+                        && old.mouse_reporting == next.mouse_reporting
+                        && old.sgr_pixel_mouse == next.sgr_pixel_mouse
+                        && old.pixel_width == next.pixel_width
+                        && old.pixel_height == next.pixel_height
+                }
+                _ => false,
+            };
+            if !has_file_upload
+                && !*recompute_pending
+                && last.projection_revision == projection_revision
+                && graphics.assets.is_empty()
+                && same_frame
+                && same_popup
+                && last.panes == text.panes
+                && last.splits == text.splits
+                && last.graphics.placements == graphics.placements
+                && last.graphics.retained_assets == graphics.retained_assets
+            {
+                return None;
+            }
+
+            if same_cells
+                && (*surface_delta
+                    || (*surface_reuse
+                        && same_frame
+                        && text.popup_header().is_none()
+                        && graphics.assets.is_empty()))
+            {
+                let popup_cells_reused = same_popup && text.popup_header().is_some();
+                let popup = if popup_cells_reused {
+                    text.popup_header()
+                        .zip(text.popup_grid())
+                        .map(|(popup, grid)| {
+                            let mut popup = popup.clone();
+                            popup.frame = grid_metadata(grid, grid.cursor.clone());
+                            Box::new(popup)
+                        })
+                } else {
+                    text.materialize_popup()
+                };
+                let mut surface = PaneSurfaceFrame {
+                    boot_id: boot_id.to_owned(),
+                    projection_revision,
+                    surface_revision: surface_revision.saturating_add(1),
+                    frame: grid_metadata(grid, text.frame_header().cursor.clone()),
+                    panes: text.panes.clone(),
+                    splits: text.splits.clone(),
+                    popup,
+                    graphics,
+                };
+                let mut message = (*surface_delta)
+                    .then(|| crate::protocol::surface_delta::message_reusing_grid(last, &mut surface, popup_cells_reused))
+                    .and_then(|result| result.map_err(|error| tracing::warn!(%error, "failed to encode retained grid delta")).ok().flatten());
+                if message.is_none()
+                    && *surface_reuse
+                    && same_frame
+                    && surface.popup.is_none()
+                    && surface.graphics.assets.is_empty()
+                {
+                    message = crate::protocol::surface_reuse::message(
+                        last.surface_revision,
+                        &mut surface,
+                    )
+                    .map_err(|error| tracing::warn!(%error, "failed to encode surface reuse"))
+                    .ok()
+                    .flatten();
+                }
+                if let Some(message) = message {
+                    let queued_graphics_assets = std::mem::take(&mut surface.graphics.assets)
+                        .into_iter()
+                        .map(|asset| asset.key)
+                        .collect();
+                    return Some(PreparedRender::SemanticGridReuse {
+                        message,
+                        surface: Box::new(surface),
+                        popup_cells_reused,
+                        preserve_cell_cache: false,
+                        queued_graphics_assets,
+                    });
+                }
+                graphics = surface.graphics;
+            }
+        }
+        let (frame, panes, splits, popup) = if last_recipient {
+            (
+                text.take_frame(),
+                std::mem::take(&mut text.panes),
+                std::mem::take(&mut text.splits),
+                text.take_popup(),
+            )
+        } else {
+            (
+                text.materialize_frame(),
+                text.panes.clone(),
+                text.splits.clone(),
+                text.materialize_popup(),
+            )
+        };
+        // Identical surfaces and metadata-only reuse have already been considered.
+        self.prepare_changed_pane_surface(
+            PaneSurfaceFrame {
+                boot_id: boot_id.to_owned(),
+                projection_revision,
+                surface_revision: 0,
+                frame,
+                panes,
+                splits,
+                popup,
+                graphics,
+            },
+            false,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn prepare_pane_surface(
         &mut self,
@@ -170,14 +433,11 @@ impl ClientRenderState {
 
     pub(crate) fn prepare_pane_surface_with_file(
         &mut self,
-        mut surface: PaneSurfaceFrame,
+        surface: PaneSurfaceFrame,
         has_file_upload: bool,
     ) -> Option<PreparedRender> {
         let Self::Semantic {
             last_surface,
-            surface_revision,
-            surface_reuse,
-            surface_delta,
             recompute_pending,
             ..
         } = self
@@ -199,11 +459,31 @@ impl ClientRenderState {
         {
             return None;
         }
+        self.prepare_changed_pane_surface(surface, true)
+    }
+
+    fn prepare_changed_pane_surface(
+        &self,
+        mut surface: PaneSurfaceFrame,
+        try_surface_reuse: bool,
+    ) -> Option<PreparedRender> {
+        let Self::Semantic {
+            last_surface,
+            surface_revision,
+            surface_delta,
+            surface_reuse,
+            ..
+        } = self
+        else {
+            return None;
+        };
         surface.surface_revision = surface_revision.saturating_add(1);
-        let assets = std::mem::take(&mut surface.graphics.assets);
-        let queued_graphics_assets = assets.iter().map(|asset| asset.key.clone()).collect();
-        let committed_surface = surface.clone();
-        surface.graphics.assets = assets;
+        let queued_graphics_assets = surface
+            .graphics
+            .assets
+            .iter()
+            .map(|asset| asset.key.clone())
+            .collect();
         let mut message = ServerMessage::PaneSurface(surface);
         let delta = (*surface_delta)
             .then_some(last_surface.as_deref())
@@ -215,7 +495,7 @@ impl ClientRenderState {
                     .flatten()
             });
         let reused = if let ServerMessage::PaneSurface(surface) = &mut message {
-            (delta.is_none() && *surface_reuse)
+            (delta.is_none() && try_surface_reuse && *surface_reuse)
                 .then_some(last_surface.as_deref())
                 .flatten()
                 .filter(|last| {
@@ -234,9 +514,19 @@ impl ClientRenderState {
         } else {
             None
         };
+        let (message, committed_surface) = if let Some(compact) = delta.or(reused) {
+            let ServerMessage::PaneSurface(mut surface) = message else {
+                unreachable!("prepared pane surface")
+            };
+            surface.graphics.assets = Vec::new();
+            (compact, Some(Box::new(surface)))
+        } else {
+            // On a full update the message already owns the next baseline.
+            (message, None)
+        };
         Some(PreparedRender::Semantic {
-            message: delta.or(reused).unwrap_or(message),
-            committed_surface: Box::new(committed_surface),
+            message,
+            committed_surface,
             queued_graphics_assets,
         })
     }
@@ -322,9 +612,11 @@ impl ClientRenderState {
         self.prepare_pane_surface_with_file(surface, has_file_upload)
     }
 
-    pub(crate) fn prepare_pane_surface_patch(
+    pub(super) fn prepare_pane_surface_patch(
         &self,
         mut patch: PaneSurfacePatch,
+        scrolls: Vec<SurfaceScroll>,
+        shifted: Vec<ShiftedPaneStamp>,
     ) -> Option<PreparedRender> {
         let Self::Semantic {
             last_surface,
@@ -345,19 +637,53 @@ impl ClientRenderState {
         {
             return None;
         }
-        let next_revision = surface_revision.saturating_add(1);
-        patch.surface_revision = next_revision;
+        patch.surface_revision = surface_revision.saturating_add(1);
+        if !scrolls.is_empty() {
+            if !surface_scroll::known_scrolls_fit(&last.frame, &scrolls) {
+                return None;
+            }
+            if *surface_scroll {
+                let inner = ServerMessage::PaneSurfacePatch(patch);
+                if let Some(message) = surface_scroll::known_message(&scrolls, &inner) {
+                    let ServerMessage::PaneSurfacePatch(patch) = inner else {
+                        unreachable!("known scroll carries a pane patch");
+                    };
+                    return Some(PreparedRender::SemanticPatch {
+                        message,
+                        encoded: Some(Box::new(patch)),
+                        scrolls,
+                        shifted,
+                    });
+                }
+                let ServerMessage::PaneSurfacePatch(inner) = inner else {
+                    unreachable!("known scroll carries a pane patch");
+                };
+                patch = inner;
+            }
+            surface_scroll::expand_known(&last.frame, &scrolls, &mut patch);
+            return Some(PreparedRender::SemanticPatch {
+                message: ServerMessage::PaneSurfacePatch(patch),
+                encoded: None,
+                scrolls: Vec::new(),
+                shifted,
+            });
+        }
+
         let scrolled = (*surface_scroll)
-            .then(|| crate::protocol::surface_scroll::message(last, &patch))
+            .then(|| surface_scroll::message(last, &patch))
             .flatten();
         Some(match scrolled {
             Some(message) => PreparedRender::SemanticPatch {
                 message,
                 encoded: Some(Box::new(patch)),
+                scrolls,
+                shifted,
             },
             None => PreparedRender::SemanticPatch {
                 message: ServerMessage::PaneSurfacePatch(patch),
                 encoded: None,
+                scrolls,
+                shifted,
             },
         })
     }
@@ -367,40 +693,98 @@ impl ClientRenderState {
             (
                 Self::Semantic {
                     last_surface,
+                    surface_cells,
                     surface_revision,
                     recompute_pending,
                     ..
                 },
                 PreparedRender::Semantic {
-                    committed_surface, ..
+                    message,
+                    committed_surface,
+                    ..
                 },
             ) => {
-                *surface_revision = committed_surface.surface_revision;
-                *last_surface = Some(committed_surface);
+                let surface = if let Some(surface) = committed_surface {
+                    Arc::from(surface)
+                } else {
+                    let ServerMessage::PaneSurface(mut surface) = message else {
+                        unreachable!("full semantic message owns its baseline");
+                    };
+                    surface.graphics.assets = Vec::new();
+                    Arc::new(surface)
+                };
+                *surface_revision = surface.surface_revision;
+                *last_surface = Some(surface);
+                *surface_cells = None;
                 *recompute_pending = false;
             }
             (
                 Self::Semantic {
                     last_surface,
+                    surface_cells,
+                    surface_revision,
+                    recompute_pending,
+                    ..
+                },
+                PreparedRender::SemanticGridReuse {
+                    mut surface,
+                    popup_cells_reused,
+                    preserve_cell_cache,
+                    ..
+                },
+            ) => {
+                let last = Arc::make_mut(last_surface.as_mut().expect("prepared retained grid"));
+                surface.frame.cells = std::mem::take(&mut last.frame.cells);
+                if popup_cells_reused {
+                    let old = last.popup.as_mut().expect("retained popup grid");
+                    let new = surface.popup.as_mut().expect("prepared popup grid");
+                    new.frame.cells = std::mem::take(&mut old.frame.cells);
+                }
+                *surface_revision = surface.surface_revision;
+                *last = *surface;
+                if !preserve_cell_cache {
+                    *surface_cells = None;
+                }
+                *recompute_pending = false;
+            }
+            (
+                Self::Semantic {
+                    last_surface,
+                    surface_cells,
                     surface_revision,
                     ..
                 },
-                PreparedRender::SemanticPatch { message, encoded },
+                PreparedRender::SemanticPatch {
+                    message,
+                    encoded,
+                    scrolls,
+                    shifted,
+                },
             ) => {
                 let patch = match (encoded, message) {
                     (Some(patch), _) => *patch,
                     (None, ServerMessage::PaneSurfacePatch(patch)) => patch,
                     (None, _) => unreachable!("a plain semantic patch carries its pane patch"),
                 };
-                let surface = last_surface
-                    .as_deref_mut()
-                    .expect("prepared patch baseline");
+                let surface =
+                    Arc::make_mut(last_surface.as_mut().expect("prepared patch baseline"));
+                for scroll in &scrolls {
+                    surface_scroll::apply_scroll(
+                        &mut surface.frame.cells,
+                        surface.frame.width,
+                        scroll,
+                    );
+                }
                 apply_pane_surface_patch(surface, &patch);
+                if let Some(cache) = surface_cells {
+                    Arc::make_mut(cache).invalidate_patch(&patch, &shifted, surface.frame.width);
+                }
                 *surface_revision = patch.surface_revision;
             }
             (
                 Self::Semantic {
                     last_surface,
+                    surface_cells,
                     surface_revision,
                     ..
                 },
@@ -408,10 +792,12 @@ impl ClientRenderState {
                     patch, graphics, ..
                 },
             ) => {
-                let surface = last_surface
-                    .as_deref_mut()
-                    .expect("prepared update baseline");
+                let surface =
+                    Arc::make_mut(last_surface.as_mut().expect("prepared update baseline"));
                 apply_pane_surface_patch(surface, &patch);
+                if let Some(cache) = surface_cells {
+                    Arc::make_mut(cache).invalidate_patch(&patch, &[], surface.frame.width);
+                }
                 surface.graphics = graphics;
                 *surface_revision = patch.surface_revision;
             }
@@ -433,6 +819,17 @@ impl ClientRenderState {
             }
             _ => {}
         }
+    }
+}
+
+fn grid_metadata(grid: &FrameData, cursor: Option<CursorState>) -> FrameData {
+    FrameData {
+        cells: Vec::new(),
+        width: grid.width,
+        height: grid.height,
+        cursor,
+        hyperlinks: grid.hyperlinks.clone(),
+        graphics: grid.graphics.clone(),
     }
 }
 
@@ -474,13 +871,22 @@ fn insert_graphics_before_sync_end(encoded: &mut Vec<u8>, graphics: &[u8]) {
 pub(crate) enum PreparedRender {
     Semantic {
         message: ServerMessage,
-        committed_surface: Box<PaneSurfaceFrame>,
+        committed_surface: Option<Box<PaneSurfaceFrame>>,
+        queued_graphics_assets: Vec<SurfaceGraphicsAssetKey>,
+    },
+    SemanticGridReuse {
+        message: ServerMessage,
+        surface: Box<PaneSurfaceFrame>,
+        popup_cells_reused: bool,
+        preserve_cell_cache: bool,
         queued_graphics_assets: Vec<SurfaceGraphicsAssetKey>,
     },
     SemanticPatch {
         message: ServerMessage,
         /// The pane patch a compact `message` encodes; `None` when `message` is that patch.
         encoded: Option<Box<PaneSurfacePatch>>,
+        scrolls: Vec<SurfaceScroll>,
+        shifted: Vec<ShiftedPaneStamp>,
     },
     /// Retained rows plus an image scene, encoded as one delta.
     SemanticUpdate {
@@ -501,6 +907,7 @@ impl PreparedRender {
     pub(crate) fn message(&self) -> &ServerMessage {
         match self {
             Self::Semantic { message, .. }
+            | Self::SemanticGridReuse { message, .. }
             | Self::SemanticPatch { message, .. }
             | Self::SemanticUpdate { message, .. }
             | Self::TerminalAnsi { message, .. } => message,
@@ -515,10 +922,22 @@ impl PreparedRender {
     ) -> Option<(&SurfaceGraphicsScene, &[SurfaceGraphicsAssetKey])> {
         match self {
             Self::Semantic {
+                message,
                 committed_surface,
                 queued_graphics_assets,
+            } => {
+                let surface = match (committed_surface.as_deref(), message) {
+                    (Some(surface), _) => surface,
+                    (None, ServerMessage::PaneSurface(surface)) => surface,
+                    (None, _) => return None,
+                };
+                Some((&surface.graphics, queued_graphics_assets))
+            }
+            Self::SemanticGridReuse {
+                surface,
+                queued_graphics_assets,
                 ..
-            } => Some((&committed_surface.graphics, queued_graphics_assets)),
+            } => Some((&surface.graphics, queued_graphics_assets)),
             Self::SemanticUpdate {
                 graphics,
                 queued_graphics_assets,
@@ -529,7 +948,7 @@ impl PreparedRender {
     }
 
     pub(crate) fn has_queued_surface_assets(&self) -> bool {
-        matches!(self, Self::Semantic { queued_graphics_assets, .. } if !queued_graphics_assets.is_empty())
+        matches!(self, Self::Semantic { queued_graphics_assets, .. } | Self::SemanticGridReuse { queued_graphics_assets, .. } if !queued_graphics_assets.is_empty())
     }
 
     /// Removes the largest inline payload from a full semantic surface while
@@ -648,6 +1067,7 @@ impl Backend for CursorTrackingBackend {
     }
 }
 
+#[cfg(test)]
 pub(crate) type RenderedTabSurface = (
     ratatui::buffer::Buffer,
     Option<CursorState>,
@@ -656,6 +1076,7 @@ pub(crate) type RenderedTabSurface = (
 );
 
 /// Renders only the active tab's pane surface at an origin-relative client viewport.
+#[cfg(test)]
 pub(crate) fn render_tab_surface_virtual(
     app_state: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
@@ -670,16 +1091,19 @@ pub(crate) fn render_tab_surface_virtual(
     let cursor = crate::ui::tab_surface_cursor(app_state, terminal_runtimes, surface);
     let hyperlinks = crate::ui::tab_surface_hyperlinks(app_state, terminal_runtimes, surface);
 
-    let buffer = draw_to_buffer(area, |frame| {
-        crate::ui::render_tab_surface(app_state, terminal_runtimes, surface, frame);
+    let mut buffer = draw_to_buffer(area, |frame| {
+        crate::ui::render_tab_surface(app_state, terminal_runtimes, surface, frame, |_| false);
     });
+    drop_unpresented_cells(&mut buffer);
 
     (buffer, cursor, hyperlinks, layout)
 }
 
-/// Draws one frame and returns what a blank terminal would hold after presenting it,
-/// without diffing it against and copying it into a second screen.
-fn draw_to_buffer(area: Rect, render: impl FnOnce(&mut ratatui::Frame)) -> ratatui::buffer::Buffer {
+/// Draws into a fresh virtual buffer without diffing it into a second screen.
+pub(super) fn draw_to_buffer(
+    area: Rect,
+    render: impl FnOnce(&mut ratatui::Frame),
+) -> ratatui::buffer::Buffer {
     let mut terminal = ratatui::Terminal::with_options(
         TestBackend::new(0, 0),
         ratatui::TerminalOptions {
@@ -688,21 +1112,17 @@ fn draw_to_buffer(area: Rect, render: impl FnOnce(&mut ratatui::Frame)) -> ratat
     )
     .expect("a fixed viewport should never fail");
     render(&mut terminal.get_frame());
-    let mut buffer = std::mem::take(terminal.current_buffer_mut());
-    drop_unpresented_cells(&mut buffer);
-    buffer
+    std::mem::take(terminal.current_buffer_mut())
 }
 
 /// Blanks the cells `Buffer::diff` never presents: skipped cells and the one behind a wide
 /// grapheme, unless an emoji presentation selector makes ratatui draw that cell explicitly.
-fn drop_unpresented_cells(buffer: &mut ratatui::buffer::Buffer) {
-    use unicode_width::UnicodeWidthStr;
-
+pub(super) fn drop_unpresented_cells(buffer: &mut ratatui::buffer::Buffer) {
     let mut covered = false;
     let mut presents_covered = false;
     for cell in &mut buffer.content {
         let symbol = cell.symbol();
-        let wide = symbol.len() > 1 && symbol.width() > 1;
+        let wide = is_wide_symbol(symbol);
         let presented = !cell.skip && !covered;
         let next_presents_covered = presented && wide && symbol.contains('\u{fe0f}');
         if cell.skip || (covered && !presents_covered) {
@@ -711,6 +1131,12 @@ fn drop_unpresented_cells(buffer: &mut ratatui::buffer::Buffer) {
         covered = wide;
         presents_covered = next_presents_covered;
     }
+}
+
+pub(super) fn is_wide_symbol(symbol: &str) -> bool {
+    use unicode_width::UnicodeWidthStr;
+
+    symbol.len() > 1 && symbol.width() > 1
 }
 
 /// Renders one server-owned terminal directly for `terminal attach` clients.
@@ -862,19 +1288,23 @@ mod tests {
             let mut changed_cell = surface.frame.cells[0].clone();
             changed_cell.symbol = "x".into();
             let patch = state
-                .prepare_pane_surface_patch(PaneSurfacePatch {
-                    boot_id: surface.boot_id.clone(),
-                    projection_revision: surface.projection_revision,
-                    base_surface_revision: 2,
-                    surface_revision: 0,
-                    rows: vec![crate::protocol::PaneSurfacePatchRow {
-                        x: 0,
-                        y: 0,
-                        cells: vec![changed_cell.clone()],
-                    }],
-                    panes: Vec::new(),
-                    cursor: None,
-                })
+                .prepare_pane_surface_patch(
+                    PaneSurfacePatch {
+                        boot_id: surface.boot_id.clone(),
+                        projection_revision: surface.projection_revision,
+                        base_surface_revision: 2,
+                        surface_revision: 0,
+                        rows: vec![crate::protocol::PaneSurfacePatchRow {
+                            x: 0,
+                            y: 0,
+                            cells: vec![changed_cell.clone()],
+                        }],
+                        panes: Vec::new(),
+                        cursor: None,
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                )
                 .unwrap();
             decoder.decode(patch.message().clone()).unwrap();
             state.commit_sent_frame(patch);
@@ -1083,7 +1513,9 @@ mod tests {
             };
             let mut terminal = ratatui::Terminal::new(TestBackend::new(7, 5)).unwrap();
             terminal.draw(fill).unwrap();
-            assert_eq!(&draw_to_buffer(area, fill), terminal.backend().buffer());
+            let mut direct = draw_to_buffer(area, fill);
+            drop_unpresented_cells(&mut direct);
+            assert_eq!(&direct, terminal.backend().buffer());
         }
     }
 }

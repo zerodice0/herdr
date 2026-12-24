@@ -64,7 +64,7 @@ fn is_ignored_string_intro(byte: u8) -> bool {
 
 impl DefaultColorOscTracker {
     pub(super) fn observe_if(&mut self, interest: OutputInterest, bytes: &[u8]) -> bool {
-        let concerned = interest.strings || self.state != DefaultColorOscTrackerState::Ground;
+        let concerned = interest.color_osc || self.state != DefaultColorOscTrackerState::Ground;
         self.observe(interest.relevant(concerned, bytes))
     }
 
@@ -176,7 +176,7 @@ pub(super) struct DefaultColorEventTracker {
 impl DefaultColorEventTracker {
     pub(super) fn observe_if(&mut self, interest: OutputInterest, bytes: &[u8]) {
         // No event can end in the tail, so its shifted offsets are never reported.
-        let concerned = interest.strings || self.state != DefaultColorOscTrackerState::Ground;
+        let concerned = interest.color_osc || self.state != DefaultColorOscTrackerState::Ground;
         self.observe(interest.relevant(concerned, bytes));
     }
 
@@ -526,7 +526,7 @@ pub(super) struct ProgramStatusQuery {
 
 impl AgentOscStateTracker {
     pub(super) fn observe_if(&mut self, interest: OutputInterest, bytes: &[u8]) -> bool {
-        let concerned = interest.strings || self.collector.state != OscStreamState::Ground;
+        let concerned = interest.agent_osc || self.collector.state != OscStreamState::Ground;
         self.observe(interest.relevant(concerned, bytes))
     }
 
@@ -680,7 +680,12 @@ impl OscDebugTracker {
         }
     }
 
-    pub(super) fn observe(&mut self, bytes: &[u8]) {
+    pub(super) fn observe_if(&mut self, interest: OutputInterest, bytes: &[u8]) {
+        let concerned = interest.agent_osc || self.collector.state != OscStreamState::Ground;
+        self.observe(interest.relevant(concerned, bytes));
+    }
+
+    fn observe(&mut self, bytes: &[u8]) {
         if !self.enabled {
             return;
         }

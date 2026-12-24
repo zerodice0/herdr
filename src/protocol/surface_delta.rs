@@ -75,20 +75,21 @@ fn changed_rows<'a>(
         .zip(next.chunks(usize::from(width)))
         .enumerate()
     {
-        let mut x = 0;
-        while x < new_row.len() {
-            if old_row[x] == new_row[x] {
-                x += 1;
-                continue;
-            }
-            let start = x;
-            while x < new_row.len() && old_row[x] != new_row[x] {
-                x += 1;
+        let mut changed = old_row
+            .iter()
+            .zip(new_row)
+            .enumerate()
+            .filter_map(|(x, (old, new))| (old != new).then_some(x))
+            .peekable();
+        while let Some(start) = changed.next() {
+            let mut end = start + 1;
+            while changed.next_if_eq(&end).is_some() {
+                end += 1;
             }
             let span = CellSpan {
                 x: start as u16,
                 y: y as u16,
-                cells: &new_row[start..x],
+                cells: &new_row[start..end],
             };
             size += encoded_size(&span)?;
             // This lower bound excludes metadata, so aborting cannot discard a smaller delta.
@@ -124,9 +125,9 @@ fn frame_limit(surface: &PaneSurfaceFrame) -> usize {
     }
 }
 
-/// A cell always encodes its symbol length, one symbol byte, two colors, modifier, skip,
-/// and link option, so this never exceeds a complete surface's cell bytes.
-const MIN_CELL_BYTES: usize = 7;
+/// A cell always encodes a symbol length, two colors, modifier, skip, and link
+/// option. A wide character's trailing cell can have an empty symbol.
+const MIN_CELL_BYTES: usize = 6;
 
 /// Encodes an update whose changed rows are already known, so neither grid is copied or
 /// compared. `surface` carries everything except its cells. Returns `None` when a complete
@@ -173,6 +174,100 @@ pub(crate) fn message_from_rows(
     Ok((encoded_size(&message)? <= limit).then_some(message))
 }
 
+/// The caller has proved the main grid equal. Keep the same delta representation,
+/// but size it against a lower bound instead of serializing/comparing that grid.
+pub(crate) fn message_reusing_grid(
+    last: &PaneSurfaceFrame,
+    surface: &mut PaneSurfaceFrame,
+    reuse_popup_cells: bool,
+) -> Result<Option<ServerMessage>, String> {
+    let count = |frame: &super::FrameData| usize::from(frame.width) * usize::from(frame.height);
+    if last.boot_id != surface.boot_id
+        || (last.frame.width, last.frame.height) != (surface.frame.width, surface.frame.height)
+        || last.frame.cells.len() != count(&surface.frame)
+        || !surface.frame.cells.is_empty()
+        || !decode::metadata_without_cells_fits(surface)
+    {
+        return Ok(None);
+    }
+    let popup_count = surface
+        .popup
+        .as_ref()
+        .map_or(0, |popup| count(&popup.frame));
+    let previous_popup = surface.popup.as_ref().and_then(|next| {
+        last.popup.as_ref().filter(|old| {
+            old.terminal_id == next.terminal_id
+                && old.frame.width == next.frame.width
+                && old.frame.height == next.frame.height
+                && old.frame.cells.len() == popup_count
+        })
+    });
+    if (reuse_popup_cells
+        && (previous_popup.is_none()
+            || surface
+                .popup
+                .as_ref()
+                .is_some_and(|popup| !popup.frame.cells.is_empty())))
+        || (!reuse_popup_cells
+            && surface
+                .popup
+                .as_ref()
+                .is_some_and(|popup| popup.frame.cells.len() != popup_count))
+    {
+        return Ok(None);
+    }
+    let assets: usize = surface
+        .graphics
+        .assets
+        .iter()
+        .map(|asset| asset.data.len())
+        .sum();
+    let limit = frame_limit(surface).min(
+        assets
+            .saturating_add((last.frame.cells.len() + popup_count) * MIN_CELL_BYTES)
+            .saturating_sub(1),
+    );
+    let popup_grid = surface
+        .popup
+        .as_mut()
+        .map(|popup| std::mem::take(&mut popup.frame.cells));
+    let result = (|| {
+        let popup_cells = match (&popup_grid, previous_popup) {
+            (Some(_), Some(_)) if reuse_popup_cells => Some(GridUpdateRef::Patch(Vec::new())),
+            (Some(grid), Some(old)) => {
+                let Some(rows) = changed_rows(&old.frame.cells, grid, old.frame.width, limit)?
+                else {
+                    return Ok(None);
+                };
+                Some(GridUpdateRef::Patch(rows))
+            }
+            (Some(grid), None) => Some(GridUpdateRef::Replace(grid)),
+            (None, _) => None,
+        };
+        let delta = SurfaceDelta {
+            base_projection_revision: last.projection_revision,
+            base_surface_revision: last.surface_revision,
+            surface: &*surface,
+            rows: &[] as &[PaneSurfacePatchRow],
+            popup_cells,
+        };
+        if base64::encoded_len(encoded_size(&delta)?, false).is_none_or(|size| size > limit) {
+            return Ok(None);
+        }
+        let bytes = bincode::serde::encode_to_vec(&delta, bincode::config::standard())
+            .map_err(|error| error.to_string())?;
+        let message = ServerMessage::EndpointControl {
+            kind: MESSAGE_KIND.into(),
+            data: STANDARD_NO_PAD.encode(bytes),
+        };
+        Ok((encoded_size(&message)? <= limit).then_some(message))
+    })();
+    if let (Some(popup), Some(grid)) = (surface.popup.as_mut(), popup_grid) {
+        popup.frame.cells = grid;
+    }
+    result
+}
+
 pub(crate) fn message(
     last: &PaneSurfaceFrame,
     full: &mut ServerMessage,
@@ -189,7 +284,14 @@ pub(crate) fn message(
     {
         return Ok(None);
     }
-    let full_size = encoded_size(full)?;
+    // If the delta is smaller than even the cheapest possible whole grid, we
+    // need not walk every cell again just to size a message we won't send.
+    let min_full_size = (expected_cells
+        + surface
+            .popup
+            .as_ref()
+            .map_or(0, |popup| popup.frame.cells.len()))
+        * MIN_CELL_BYTES;
     let ServerMessage::PaneSurface(surface) = full else {
         return Ok(None);
     };
@@ -199,9 +301,9 @@ pub(crate) fn message(
         .popup
         .as_mut()
         .map(|popup| std::mem::take(&mut popup.frame.cells));
+    let mut full_body_size = None;
     let encoded = (|| {
-        let Some(rows) = changed_rows(&last.frame.cells, &cells, surface.frame.width, full_size)?
-        else {
+        let Some(rows) = changed_rows(&last.frame.cells, &cells, surface.frame.width, max)? else {
             return Ok(None);
         };
         let popup_cells = if let (Some(popup), Some(grid)) = (&surface.popup, &popup_grid) {
@@ -211,8 +313,7 @@ pub(crate) fn message(
                     && previous.frame.height == popup.frame.height
                     && previous.frame.cells.len() == grid.len()
             }) {
-                let Some(rows) =
-                    changed_rows(&previous.frame.cells, grid, popup.frame.width, full_size)?
+                let Some(rows) = changed_rows(&previous.frame.cells, grid, popup.frame.width, max)?
                 else {
                     return Ok(None);
                 };
@@ -232,8 +333,22 @@ pub(crate) fn message(
         };
         let size = encoded_size(&delta)?;
         let encoded_len = base64::encoded_len(size, false).ok_or("surface delta size overflow")?;
-        if encoded_len > max || encoded_len >= full_size {
+        if encoded_len > max {
             return Ok(None);
+        }
+        if encoded_len >= min_full_size {
+            // A stripped frame already includes each empty grid's one-byte
+            // length field. The full message adds a varint enum tag of at most
+            // five bytes to this body. Reject clearly larger deltas before
+            // allocating their binary and base64 buffers.
+            let mut body_size = encoded_size(surface)? + encoded_size(&cells)? - 1;
+            if let Some(grid) = &popup_grid {
+                body_size += encoded_size(grid)? - 1;
+            }
+            if encoded_len >= body_size + 5 {
+                return Ok(None);
+            }
+            full_body_size = Some(body_size);
         }
         bincode::serde::encode_to_vec(&delta, bincode::config::standard())
             .map(Some)
@@ -251,7 +366,13 @@ pub(crate) fn message(
         data: STANDARD_NO_PAD.encode(bytes),
     };
     let size = encoded_size(&message)?;
-    Ok((size <= max && size < full_size).then_some(message))
+    if size > max {
+        return Ok(None);
+    }
+    let fits = size < min_full_size
+        || full_body_size.is_some_and(|body| size <= body)
+        || (full_body_size.is_none_or(|body| size < body + 5) && size < encoded_size(full)?);
+    Ok(fits.then_some(message))
 }
 
 #[cfg(test)]
@@ -317,6 +438,45 @@ mod tests {
             panic!("full fallback");
         };
         assert_eq!(next, expected, "encoding must not consume the target grid");
+    }
+
+    #[test]
+    fn unchanged_main_grid_encodes_the_same_delta_with_a_popup_change() {
+        let mut last = surface();
+        last.popup = Some(Box::new(ClientShellPopupSurface {
+            terminal_id: "popup".into(),
+            title: "popup".into(),
+            width: None,
+            height: None,
+            frame: FrameData::from_ratatui_buffer(&Buffer::with_lines(["wide 界", "prompt"]), None),
+            mouse_reporting: false,
+            sgr_pixel_mouse: false,
+            pixel_width: 0,
+            pixel_height: 0,
+        }));
+        let mut next = last.clone();
+        next.surface_revision += 1;
+        next.projection_revision += 1;
+        for reuse_popup in [true, false] {
+            if !reuse_popup {
+                next.popup.as_mut().unwrap().frame.cells[0].symbol = "P".into();
+            }
+            let regular = reconstruct(&last, &next);
+            let mut header = next.clone();
+            header.frame.cells.clear();
+            if reuse_popup {
+                header.popup.as_mut().unwrap().frame.cells.clear();
+            }
+            let fast = message_reusing_grid(&last, &mut header, reuse_popup)
+                .unwrap()
+                .expect("known equal grid chooses compact delta");
+            let encode = |message: &ServerMessage| {
+                let mut bytes = Vec::new();
+                crate::protocol::write_message(&mut bytes, message).unwrap();
+                bytes
+            };
+            assert_eq!(encode(&fast), encode(&regular));
+        }
     }
 
     #[test]

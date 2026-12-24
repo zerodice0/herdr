@@ -120,7 +120,7 @@ pub(super) struct ShellHitMap {
     pub(super) overlay_cancel: Rect,
     pub(super) navigator_popup: Rect,
     pub(super) navigator_search: Rect,
-    pub(super) navigator_rows: Vec<(Rect, ClientNavigatorTarget)>,
+    pub(super) navigator_rows: Vec<(Rect, std::sync::Arc<ClientNavigatorTarget>)>,
     pub(super) navigator_scrollbar: Rect,
     pub(super) navigator_scroll_metrics: Option<crate::pane::ScrollMetrics>,
     pub(super) worktree_search: Rect,
@@ -138,6 +138,46 @@ pub(super) struct ShellHitMap {
     pub(super) release_notes_scrollbar: Rect,
     pub(super) release_notes_scroll_metrics: Option<crate::pane::ScrollMetrics>,
     pub(super) release_notes_max_scroll: usize,
+}
+
+impl ShellHitMap {
+    pub(super) fn install_overlay(
+        &mut self,
+        kind: ClientShellOverlayKind,
+        rendered: render::OverlayRender,
+    ) -> Option<crate::protocol::CursorState> {
+        match kind {
+            ClientShellOverlayKind::ContextMenu => self.context_menu_rows = rendered.menu_rows,
+            ClientShellOverlayKind::GlobalMenu => self.global_menu_rows = rendered.menu_rows,
+            _ => {
+                self.overlay_primary = rendered.primary;
+                self.overlay_clear = rendered.clear;
+                self.overlay_cancel = rendered.cancel;
+                self.navigator_popup = rendered.navigator_popup;
+                self.navigator_search = rendered.navigator_search;
+                self.navigator_rows = rendered.navigator_rows;
+                self.navigator_scrollbar = rendered.navigator_scrollbar;
+                self.navigator_scroll_metrics = rendered.navigator_scroll_metrics;
+                self.worktree_search = rendered.worktree_search;
+                self.worktree_rows = rendered.worktree_rows;
+                self.help_popup = rendered.help_popup;
+                self.help_scrollbar = rendered.help_scrollbar;
+                self.help_scroll_metrics = rendered.help_scroll_metrics;
+                self.help_max_scroll = rendered.help_max_scroll;
+                self.settings_popup = rendered.settings_popup;
+                self.settings_tabs = rendered.settings_tabs;
+                self.settings_choices = rendered.settings_choices;
+                self.product_announcement_scrollbar = rendered.product_announcement_scrollbar;
+                self.product_announcement_scroll_metrics =
+                    rendered.product_announcement_scroll_metrics;
+                self.product_announcement_max_scroll = rendered.product_announcement_max_scroll;
+                self.release_notes_scrollbar = rendered.release_notes_scrollbar;
+                self.release_notes_scroll_metrics = rendered.release_notes_scroll_metrics;
+                self.release_notes_max_scroll = rendered.release_notes_max_scroll;
+            }
+        }
+        rendered.cursor
+    }
 }
 
 #[derive(Clone)]
@@ -260,11 +300,26 @@ pub(crate) enum ClientShellAction {
 pub(crate) struct ClientShellInput {
     pub detach: bool,
     pub repaint: bool,
+    pub(crate) decoration_only: bool,
+    pub(crate) overlay_only: bool,
     pub resize: bool,
     pub query_host_appearance: bool,
     pub query_host_theme: bool,
     pub requests: Vec<ClientMessage>,
     pub actions: Vec<ClientShellAction>,
+}
+
+impl ClientShellInput {
+    pub(crate) fn needs_full_compose(&self) -> bool {
+        self.repaint && !self.decoration_only && !self.overlay_only
+    }
+
+    pub(super) fn repaint_decorations(&mut self) {
+        if !self.repaint {
+            self.decoration_only = true;
+            self.repaint = true;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -332,7 +387,7 @@ pub(super) enum ClientNavigatorFilter {
     Done,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum ClientNavigatorTarget {
     Machine {
         endpoint_id: ClientEndpointId,
@@ -347,26 +402,38 @@ pub(super) enum ClientNavigatorTarget {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ClientNavigatorDetail {
+    Empty,
+    Workspace(String),
+    Pane {
+        workspace: std::sync::Arc<str>,
+        tab: std::sync::Arc<str>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ClientNavigatorRow {
     pub(super) depth: u8,
     pub(super) label: String,
     pub(super) meta: String,
-    pub(super) detail: String,
+    pub(super) detail: ClientNavigatorDetail,
     pub(super) agent: Option<String>,
     pub(super) status: Option<crate::api::schema::AgentStatus>,
+    pub(super) machine_status: Option<ClientEndpointStatus>,
     pub(super) stale: bool,
     pub(super) current: bool,
-    pub(super) target: ClientNavigatorTarget,
+    pub(super) target: std::sync::Arc<ClientNavigatorTarget>,
 }
 
 #[derive(Debug)]
 pub(super) struct ClientNavigatorOverlay {
     pub(super) query: TextEditor,
     pub(super) search_focused: bool,
-    pub(super) selected: Option<ClientNavigatorTarget>,
+    pub(super) selected: Option<std::sync::Arc<ClientNavigatorTarget>>,
     pub(super) scroll: usize,
     pub(super) filter: Option<ClientNavigatorFilter>,
+    pub(super) model: Box<aggregate_navigation::NavigatorModel>,
 }
 
 #[derive(Debug)]
@@ -456,25 +523,30 @@ impl ClientWorktreeOpenEntry {
         }
     }
 
-    pub(super) fn matches_query(&self, query: &str) -> bool {
-        let query = query.trim().to_lowercase();
-        query.is_empty()
-            || format!(
-                "{} {} {} {}",
-                self.label,
-                self.branch.as_deref().unwrap_or_default(),
-                self.path,
-                self.status_label()
-            )
-            .to_lowercase()
-            .contains(&query)
+    fn search_text(&self) -> String {
+        let mut text = format!(
+            "{} {} {} {}",
+            self.label,
+            self.branch.as_deref().unwrap_or_default(),
+            self.path,
+            self.status_label(),
+        );
+        if text.is_ascii() {
+            text.make_ascii_lowercase();
+            text
+        } else {
+            text.to_lowercase()
+        }
     }
 }
 
 #[derive(Debug)]
 pub(super) struct ClientWorktreeOpenOverlay {
     pub(super) source_workspace_id: String,
-    pub(super) entries: Vec<ClientWorktreeOpenEntry>,
+    entries: Vec<ClientWorktreeOpenEntry>,
+    search_text: Vec<String>,
+    filtered_query: String,
+    filtered: Vec<usize>,
     pub(super) selected: usize,
     pub(super) query: TextEditor,
     pub(super) search_focused: bool,
@@ -483,19 +555,71 @@ pub(super) struct ClientWorktreeOpenOverlay {
 }
 
 impl ClientWorktreeOpenOverlay {
-    pub(super) fn filtered_indices(&self) -> Vec<usize> {
-        self.entries
+    pub(super) fn new(source_workspace_id: String, entries: Vec<ClientWorktreeOpenEntry>) -> Self {
+        let search_text = entries
+            .iter()
+            .map(ClientWorktreeOpenEntry::search_text)
+            .collect();
+        let filtered = (0..entries.len()).collect();
+        Self {
+            source_workspace_id,
+            entries,
+            search_text,
+            filtered_query: String::new(),
+            filtered,
+            selected: 0,
+            query: TextEditor::default(),
+            search_focused: false,
+            error: None,
+            opening: false,
+        }
+    }
+
+    pub(super) fn entries(&self) -> &[ClientWorktreeOpenEntry] {
+        &self.entries
+    }
+
+    fn matching_indices<'a>(
+        search_text: &'a [String],
+        query: &str,
+    ) -> impl Iterator<Item = usize> + 'a {
+        let query = query.to_lowercase();
+        search_text
             .iter()
             .enumerate()
-            .filter_map(|(index, entry)| entry.matches_query(&self.query).then_some(index))
-            .collect()
+            .filter_map(move |(index, text)| text.contains(&query).then_some(index))
+    }
+
+    pub(super) fn worktree_query_changed(&mut self) {
+        let query = self.query.trim();
+        if self.filtered_query != query {
+            self.filtered_query.clear();
+            self.filtered_query.push_str(query);
+            self.filtered.clear();
+            self.filtered
+                .extend(Self::matching_indices(&self.search_text, query));
+        }
+        if let Some(&first) = self.filtered.first() {
+            self.selected = first;
+        }
+    }
+
+    pub(super) fn filtered_indices(&self) -> std::borrow::Cow<'_, [usize]> {
+        if self.filtered_query == self.query.trim() {
+            std::borrow::Cow::Borrowed(&self.filtered)
+        } else {
+            std::borrow::Cow::Owned(
+                Self::matching_indices(&self.search_text, self.query.trim()).collect(),
+            )
+        }
     }
 
     pub(super) fn selected_entry_index(&self) -> Option<usize> {
         let filtered = self.filtered_indices();
         filtered
-            .contains(&self.selected)
-            .then_some(self.selected)
+            .binary_search(&self.selected)
+            .ok()
+            .map(|_| self.selected)
             .or_else(|| filtered.first().copied())
     }
 }
@@ -897,6 +1021,10 @@ pub(crate) struct ClientShellState {
     pub(super) last_tab_bar_width: Option<u16>,
     pub(super) last_composed_size: Option<(u16, u16)>,
     pub(super) last_composed_at: Option<std::time::Instant>,
+    pub(super) retained_composition: Option<super::decoration::RetainedComposition>,
+    pub(super) pending_metadata_patch: Option<super::composition::MetadataPatch>,
+    pub(super) retained_overlay: Option<super::composition::RetainedOverlay>,
+    pub(super) composition_buffer: Option<Buffer>,
     pub(super) selection_repaint_deadline: Option<std::time::Instant>,
     pub(super) hits: ShellHitMap,
     pub(super) endpoints: Vec<ClientShellEndpoint>,
@@ -930,6 +1058,7 @@ pub(crate) struct ClientShellState {
     pub(super) word_selection_generation: u64,
     pub(super) copy_mode: Option<ClientCopyModeState>,
     pub(super) copy_session_generation: u64,
+    pub(super) copy_decoration_search_revision: u64,
     pub(super) copy_operation_in_flight: bool,
     pub(super) copy_operation_queue: VecDeque<ClientCopyOperation>,
     pub(super) copy_input_queue: VecDeque<crate::input::TerminalKey>,
@@ -1072,6 +1201,10 @@ impl ClientShellState {
             last_tab_bar_width: None,
             last_composed_size: None,
             last_composed_at: None,
+            retained_composition: None,
+            pending_metadata_patch: None,
+            retained_overlay: None,
+            composition_buffer: None,
             selection_repaint_deadline: None,
             hits: ShellHitMap::default(),
             endpoints: vec![local_endpoint()],
@@ -1099,6 +1232,7 @@ impl ClientShellState {
             word_selection_generation: 0,
             copy_mode: None,
             copy_session_generation: 0,
+            copy_decoration_search_revision: 0,
             copy_operation_in_flight: false,
             copy_operation_queue: VecDeque::new(),
             copy_input_queue: VecDeque::new(),
@@ -1241,6 +1375,7 @@ impl ClientShellState {
     }
 
     pub(super) fn reset_endpoint_projection(&mut self) {
+        self.pending_metadata_patch = None;
         self.hits = ShellHitMap::default();
         self.pane_surface = None;
         self.pending_pane_surface = None;
@@ -1324,6 +1459,13 @@ impl ClientShellState {
         {
             return;
         }
+        self.pending_metadata_patch = if endpoint_boot_changed || generation_changed {
+            None
+        } else {
+            self.plan_metadata_patch(&snapshot)
+        };
+        // A replacement can contain new presentation metadata at the same revision.
+        self.retained_overlay = None;
         // Screen revisions restart per connection. Keep the displayed surface for selection
         // content comparisons, but retire speculative frames from the old connection.
         if generation_changed {
@@ -1380,7 +1522,11 @@ impl ClientShellState {
                 .as_ref()
                 .is_none_or(|surface| surface.projection_revision != snapshot.revision)
         {
-            self.hits = ShellHitMap::default();
+            if let Some(patch) = self.pending_metadata_patch.as_mut() {
+                patch.hits = Some(std::mem::take(&mut self.hits));
+            } else {
+                self.hits = ShellHitMap::default();
+            }
         }
         if boot_changed {
             // A reboot must not turn Enter on a stale preview into focus on a reused ID.
@@ -1525,14 +1671,23 @@ impl ClientShellState {
                 .and_then(|id| self.navigation_target(&self.active_endpoint_id, id));
             self.reveal_mobile_workspace = self.mobile_layout_active();
         }
-        let pane_exists =
-            |pane_id: &String| snapshot.panes.iter().any(|pane| &pane.pane_id == pane_id);
-        self.pane_scroll_in_flight
-            .retain(|pane_id, _| pane_exists(pane_id));
-        self.pane_scroll_queued
-            .retain(|pane_id, _| pane_exists(pane_id));
-        self.pane_scroll_targets
-            .retain(|pane_id, _| pane_exists(pane_id));
+        if self.pending_metadata_patch.is_none()
+            && !(self.pane_scroll_in_flight.is_empty()
+                && self.pane_scroll_queued.is_empty()
+                && self.pane_scroll_targets.is_empty())
+        {
+            let panes: HashSet<_> = snapshot
+                .panes
+                .iter()
+                .map(|pane| pane.pane_id.as_str())
+                .collect();
+            self.pane_scroll_in_flight
+                .retain(|pane_id, _| panes.contains(pane_id.as_str()));
+            self.pane_scroll_queued
+                .retain(|pane_id, _| panes.contains(pane_id.as_str()));
+            self.pane_scroll_targets
+                .retain(|pane_id, _| panes.contains(pane_id.as_str()));
+        }
 
         if !self.config.startup_onboarding {
             match snapshot.product_announcement.as_ref() {
@@ -1660,12 +1815,19 @@ impl ClientShellState {
         {
             return;
         }
+        self.retained_overlay = None;
         // A retained future surface is not presentable yet. Clear hit targets immediately; the
         // exact-pair compose guard prevents it from replacing the visible frame.
         if surface.projection_revision != snapshot.revision {
             self.hits = ShellHitMap::default();
         }
-        self.acknowledge_active_surface_agents(&surface);
+        if self.acknowledge_active_surface_agents(&surface) {
+            if let Some(patch) = self.pending_metadata_patch.as_mut() {
+                // Sidebar rows were planned before acknowledgement. The tab bar
+                // uses labels and server status segments, not projected agent state.
+                patch.invalidate_sidebar_rows();
+            }
+        }
         let previous_popup = self.popup_terminal_id.clone();
         let next_popup = surface
             .popup

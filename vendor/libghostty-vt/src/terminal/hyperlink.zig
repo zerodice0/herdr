@@ -9,8 +9,6 @@ const Cell = pagepkg.Cell;
 const Page = pagepkg.Page;
 const RefCountedSet = @import("ref_counted_set.zig").RefCountedSet;
 const Wyhash = std.hash.Wyhash;
-const autoHash = std.hash.autoHash;
-const autoHashStrat = std.hash.autoHashStrat;
 
 /// The unique identifier for a hyperlink. This is at most the number of cells
 /// that can fit in a single terminal page, since each cell can only contain
@@ -141,22 +139,11 @@ pub const PageEntry = struct {
     }
 
     pub fn hash(self: *const PageEntry, base: anytype) u64 {
-        var hasher = Wyhash.init(0);
-        autoHash(&hasher, std.meta.activeTag(self.id));
-        switch (self.id) {
-            .implicit => |v| autoHash(&hasher, v),
-            .explicit => |slice| autoHashStrat(
-                &hasher,
-                slice.slice(base),
-                .Deep,
-            ),
-        }
-        autoHashStrat(
-            &hasher,
-            self.uri.slice(base),
-            .Deep,
-        );
-        return hasher.final();
+        const seed: u64 = switch (self.id) {
+            .implicit => |v| @as(u64, v) + 1,
+            .explicit => |slice| Wyhash.hash(0, slice.slice(base)),
+        };
+        return Wyhash.hash(seed, self.uri.slice(base));
     }
 
     pub fn eql(

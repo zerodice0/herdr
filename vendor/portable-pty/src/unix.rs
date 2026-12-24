@@ -273,6 +273,27 @@ impl PtyFd {
                         }
                     }
 
+                    #[cfg(target_os = "linux")]
+                    {
+                        // Do not close Rust's exec-error pipe before exec. Mark inherited
+                        // descriptors in one syscall rather than walking /dev/fd in each child.
+                        let result = libc::syscall(
+                            libc::SYS_close_range,
+                            3u32,
+                            libc::c_uint::MAX,
+                            libc::CLOSE_RANGE_CLOEXEC,
+                        );
+                        if result == -1 {
+                            let err = io::Error::last_os_error();
+                            match err.raw_os_error() {
+                                Some(libc::ENOSYS | libc::EINVAL | libc::EPERM) => {
+                                    close_random_fds();
+                                }
+                                _ => return Err(err),
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
                     close_random_fds();
 
                     if let Some(mask) = configured_umask {

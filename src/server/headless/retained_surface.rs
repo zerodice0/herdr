@@ -1,8 +1,16 @@
 use super::*;
+use crate::protocol::surface_scroll::{self, SurfaceScroll};
+use crate::server::client_shell::ShiftedPaneStamp;
+use crate::server::render_stream::is_wide_symbol;
 
 fn rect_fits_frame(rect: protocol::SurfaceRect, frame: &FrameData) -> bool {
-    rect.x.saturating_add(rect.width) <= frame.width
-        && rect.y.saturating_add(rect.height) <= frame.height
+    rect.x
+        .checked_add(rect.width)
+        .is_some_and(|right| right <= frame.width)
+        && rect
+            .y
+            .checked_add(rect.height)
+            .is_some_and(|bottom| bottom <= frame.height)
 }
 
 type PatchRows = [(u16, Vec<protocol::CellData>)];
@@ -13,7 +21,7 @@ fn retarget_hyperlinks<'a>(
     frame: &FrameData,
     patch: &'a crate::pane::TerminalDirtyPatch,
 ) -> Option<std::borrow::Cow<'a, PatchRows>> {
-    if patch.hyperlinks.is_empty() {
+    if frame.hyperlinks.starts_with(&patch.hyperlinks) {
         return Some(patch.rows.as_slice().into());
     }
     let targets = patch
@@ -31,24 +39,114 @@ fn retarget_hyperlinks<'a>(
     Some(rows.into())
 }
 
-fn patch_row_changed(frame: &FrameData, row: &protocol::PaneSurfacePatchRow) -> Option<bool> {
-    if row.y >= frame.height
-        || row.x.saturating_add(u16::try_from(row.cells.len()).ok()?) > frame.width
-    {
-        return None;
+fn surface_row(frame: &FrameData, x: u16, y: u16, width: u16) -> Option<&[protocol::CellData]> {
+    let start = usize::from(y) * usize::from(frame.width) + usize::from(x);
+    frame.cells.get(start..start + usize::from(width))
+}
+
+// Mirror drop_unpresented_cells. Ratatui may present an emoji variant's spacer,
+// but otherwise resets the covered cell (including its style). A wide final
+// cell can change the neighboring pane, scrollbar, or next physical row.
+fn normalize_viewport_row(cells: &mut [protocol::CellData]) -> Option<()> {
+    let mut covered = false;
+    let mut presents_covered = false;
+    for cell in cells {
+        let wide = is_wide_symbol(cell.symbol.as_str());
+        let presented = !cell.skip && !covered;
+        let next_presents_covered = presented && wide && cell.symbol.as_str().contains('\u{fe0f}');
+        if cell.skip || (covered && !presents_covered) {
+            let link = cell.hyperlink.filter(|_| cell.symbol.as_str() == " ");
+            *cell = protocol::CellData::from_ratatui_cell(&ratatui::buffer::Cell::EMPTY);
+            cell.hyperlink = link;
+        }
+        covered = wide;
+        presents_covered = next_presents_covered;
     }
-    let start = usize::from(row.y) * usize::from(frame.width) + usize::from(row.x);
-    let end = start + row.cells.len();
-    if end > frame.cells.len() {
-        return None;
+    (!covered).then_some(())
+}
+
+fn exposed_rows(
+    scroll: SurfaceScroll,
+    dirty_rows: &PatchRows,
+    output: &mut Vec<protocol::PaneSurfacePatchRow>,
+) -> Option<()> {
+    let area = scroll.rect;
+    let distance = scroll.shift.unsigned_abs();
+    let start = if scroll.shift > 0 {
+        area.height.checked_sub(distance)?
+    } else {
+        0
+    };
+    for y in start..start + distance {
+        let index = dirty_rows.binary_search_by_key(&y, |(row, _)| *row).ok()?;
+        let mut cells = dirty_rows[index].1.get(..usize::from(area.width))?.to_vec();
+        normalize_viewport_row(&mut cells)?;
+        output.push(protocol::PaneSurfacePatchRow {
+            x: area.x,
+            y: area.y.checked_add(y)?,
+            cells,
+        });
     }
-    Some(frame.cells[start..end] != row.cells)
+    Some(())
+}
+
+/// Patches cannot change the shared hyperlink table. Confirm that a moved
+/// viewport still discovers the same targets in the same order as a full render.
+fn keeps_hyperlink_table(
+    frame: &FrameData,
+    rows: &mut [protocol::PaneSurfacePatchRow],
+    scrolls: &[SurfaceScroll],
+) -> Option<()> {
+    if frame.hyperlinks.is_empty() {
+        return Some(());
+    }
+    rows.sort_unstable_by_key(|row| (row.y, row.x));
+    let mut patches = rows.iter().peekable();
+    let mut next_uri = 0usize;
+    for y in 0..frame.height {
+        let current = surface_row(frame, 0, y, frame.width)?;
+        let mut x = 0;
+        while x < frame.width {
+            let cell = if let Some(&row) = patches.peek().filter(|row| row.y == y && row.x == x) {
+                patches.next();
+                x += u16::try_from(row.cells.len()).ok()?;
+                row.cells.as_slice()
+            } else if let Some(scroll) = scrolls.iter().find(|scroll| {
+                let rect = scroll.rect;
+                x >= rect.x && x - rect.x < rect.width && y >= rect.y && y - rect.y < rect.height
+            }) {
+                let source = u16::try_from(i32::from(y) + i32::from(scroll.shift)).ok()?;
+                let end = scroll.rect.x + scroll.rect.width;
+                let cells = surface_row(frame, x, source, end - x)?;
+                x = end;
+                cells
+            } else {
+                let start = usize::from(x);
+                x += 1;
+                &current[start..start + 1]
+            };
+            for uri in cell.iter().filter_map(|cell| cell.hyperlink) {
+                let uri = uri as usize;
+                if uri > next_uri {
+                    return None;
+                }
+                if uri == next_uri {
+                    next_uri += 1;
+                    if next_uri == frame.hyperlinks.len() {
+                        return Some(());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn changed_rows(
     frame: &FrameData,
     area: protocol::SurfaceRect,
-    dirty_rows: &[(u16, Vec<protocol::CellData>)],
+    dirty_rows: &PatchRows,
+    viewport_moved: bool,
 ) -> Option<Vec<protocol::PaneSurfacePatchRow>> {
     if !rect_fits_frame(area, frame) {
         return None;
@@ -63,10 +161,23 @@ fn changed_rows(
             return None;
         }
         let y = area.y + *local_y;
-        let frame_start = usize::from(y) * usize::from(frame.width) + usize::from(area.x);
-        let frame_end = frame_start.checked_add(width)?;
-        let existing = frame.cells.get(frame_start..frame_end)?;
-        let desired = &cells[..width];
+        let existing = surface_row(frame, area.x, y, area.width)?;
+        let mut desired = &cells[..width];
+        let mut normalized;
+        if viewport_moved {
+            let wide = |cell: &protocol::CellData| is_wide_symbol(cell.symbol.as_str());
+            let start = usize::from(y) * usize::from(frame.width) + usize::from(area.x);
+            if existing.last().is_some_and(wide)
+                || start.checked_sub(1).is_some_and(|i| wide(&frame.cells[i]))
+            {
+                return None;
+            }
+            if desired.iter().any(wide) {
+                normalized = desired.to_vec();
+                normalize_viewport_row(&mut normalized)?;
+                desired = &normalized;
+            }
+        }
         let mut offset = 0;
         while offset < width {
             if existing[offset] == desired[offset] {
@@ -93,6 +204,25 @@ fn changed_rows(
     Some(rows)
 }
 
+fn viewport_scroll_rect(
+    mut area: protocol::SurfaceRect,
+    metrics: crate::pane::ScrollMetrics,
+) -> Option<protocol::SurfaceRect> {
+    // Larger observers have a fixed blank tail underneath the terminal grid.
+    area.height = area.height.min(u16::try_from(metrics.viewport_rows).ok()?);
+    Some(area)
+}
+
+fn surface_scroll_metrics(
+    metrics: crate::pane::ScrollMetrics,
+) -> protocol::PaneSurfaceScrollMetrics {
+    protocol::PaneSurfaceScrollMetrics {
+        offset_from_bottom: metrics.offset_from_bottom as u64,
+        max_offset_from_bottom: metrics.max_offset_from_bottom as u64,
+        viewport_rows: metrics.viewport_rows as u64,
+    }
+}
+
 fn retained_scrollbar_patch(
     app: &app::App,
     frame: &FrameData,
@@ -100,26 +230,43 @@ fn retained_scrollbar_patch(
     alternate_screen_active: bool,
     metrics: Option<crate::pane::ScrollMetrics>,
 ) -> Option<Vec<protocol::PaneSurfacePatchRow>> {
-    let next_rect = metrics
-        .filter(|metrics| metrics.max_offset_from_bottom > 0)
-        .filter(|_| app.state.pane_scrollbars && !alternate_screen_active)
-        .and_then(|_| {
-            let rect = protocol::SurfaceRect {
-                x: pane.inner_rect.x.checked_add(pane.inner_rect.width)?,
-                y: pane.inner_rect.y,
-                width: 1,
-                height: pane.inner_rect.height,
-            };
-            (rect_fits_frame(rect, frame)
-                && rect.x >= pane.rect.x
-                && rect.x < pane.rect.x.saturating_add(pane.rect.width))
-            .then_some(rect)
-        });
+    let show_scrollbar = metrics.is_some_and(|metrics| metrics.max_offset_from_bottom > 0)
+        && app.state.pane_scrollbars
+        && !alternate_screen_active;
+    let next_rect = if !show_scrollbar {
+        None
+    } else if let Some(rect) = pane.scrollbar_rect {
+        Some(rect)
+    } else if pane.inner_rect.width < 4 {
+        None
+    } else {
+        let rect = protocol::SurfaceRect {
+            x: pane.inner_rect.x.checked_add(pane.inner_rect.width)?,
+            y: pane.inner_rect.y,
+            width: 1,
+            height: pane.inner_rect.height,
+        };
+        if rect_fits_frame(rect, frame)
+            && rect.x >= pane.rect.x
+            && rect.x < pane.rect.x.saturating_add(pane.rect.width)
+        {
+            // At this width the unoccupied cell could be a border instead of a gutter.
+            if pane.inner_rect.width == 4 {
+                return None;
+            }
+            Some(rect)
+        } else {
+            None
+        }
+    };
     let patch_rect = next_rect.or(pane.scrollbar_rect);
     pane.scrollbar_rect = next_rect;
     let Some(rect) = patch_rect else {
         return Some(Vec::new());
     };
+    if !rect_fits_frame(rect, frame) {
+        return None;
+    }
 
     let track = Rect::new(0, 0, 1, rect.height);
     let mut buffer = ratatui::buffer::Buffer::empty(track);
@@ -132,20 +279,16 @@ fn retained_scrollbar_patch(
             pane.focused,
         );
     }
-    let cells = buffer
-        .content
-        .iter()
-        .map(protocol::CellData::from_ratatui_cell)
-        .collect::<Vec<_>>();
     let mut rows = Vec::new();
-    for (offset, cell) in cells.into_iter().enumerate() {
-        let row = protocol::PaneSurfacePatchRow {
-            x: rect.x,
-            y: rect.y.checked_add(u16::try_from(offset).ok()?)?,
-            cells: vec![cell],
-        };
-        if patch_row_changed(frame, &row)? {
-            rows.push(row);
+    for (y, cell) in (rect.y..).zip(&buffer.content) {
+        let index = usize::from(y) * usize::from(frame.width) + usize::from(rect.x);
+        let cell = protocol::CellData::from_ratatui_cell(cell);
+        if *frame.cells.get(index)? != cell {
+            rows.push(protocol::PaneSurfacePatchRow {
+                x: rect.x,
+                y,
+                cells: vec![cell],
+            });
         }
     }
     Some(rows)
@@ -190,8 +333,10 @@ struct RetainedRecipient<'a> {
 }
 
 struct CollectedPanePatch {
+    source: crate::layout::PaneId,
     pane_id: String,
     patch: crate::pane::TerminalDirtyPatch,
+    viewport_shift: Option<crate::pane::TerminalViewportShift>,
     content_revision: u64,
     scroll_metrics: Option<crate::pane::ScrollMetrics>,
     mouse_reporting: bool,
@@ -203,6 +348,8 @@ struct CollectedPanePatch {
 struct RetainedRecipientUpdate {
     client_id: u64,
     patch: protocol::PaneSurfacePatch,
+    scrolls: Vec<SurfaceScroll>,
+    shifted: Vec<ShiftedPaneStamp>,
     graphics: Option<(
         protocol::SurfaceGraphicsScene,
         crate::kitty_graphics::surface::DeliveryCache,
@@ -314,6 +461,7 @@ impl HeadlessServer {
         let mut collected = Vec::with_capacity(pty_sources.len());
         for source in pty_sources {
             let mut public_pane_id = None;
+            let mut committed_viewport = None;
             let mut width = 0u16;
             let mut height = 0u16;
             for recipient in &recipients {
@@ -325,6 +473,13 @@ impl HeadlessServer {
                     continue;
                 };
                 public_pane_id.get_or_insert_with(|| pane.pane_id.clone());
+                let viewport = (
+                    pane.content_revision,
+                    pane.scroll.map(|metrics| metrics.offset_from_bottom),
+                );
+                if *committed_viewport.get_or_insert(viewport) != viewport {
+                    fallback!("inconsistent_viewport");
+                }
                 width = width.max(pane.inner_rect.width);
                 height = height.max(pane.inner_rect.height);
             }
@@ -341,7 +496,28 @@ impl HeadlessServer {
             ) else {
                 fallback!("runtime_missing");
             };
-            let Some(snapshot) = runtime.collect_dirty_patch_snapshot(width, height) else {
+            let mut heights = Vec::new();
+            let scroll = self
+                .retained_viewport_baseline(
+                    &recipients,
+                    *source,
+                    &public_pane_id,
+                    runtime,
+                    &mut heights,
+                )
+                .map(|(revision, generation, from)| {
+                    (
+                        revision,
+                        crate::pane::TerminalScrollRequest {
+                            generation,
+                            from,
+                            heights: &heights,
+                        },
+                    )
+                });
+            let Some(snapshot) =
+                runtime.collect_dirty_patch_for_scroll(width, height, scroll, committed_viewport)
+            else {
                 fallback!("terminal_snapshot");
             };
             let patch = match snapshot.patch {
@@ -358,8 +534,10 @@ impl HeadlessServer {
                 }
             };
             collected.push(CollectedPanePatch {
+                source: *source,
                 pane_id: public_pane_id,
                 patch,
+                viewport_shift: snapshot.viewport_shift,
                 content_revision: snapshot.content_revision,
                 scroll_metrics: snapshot.scroll_metrics,
                 mouse_reporting: snapshot.mouse_reporting,
@@ -369,6 +547,7 @@ impl HeadlessServer {
             });
         }
 
+        let has_viewport_shift = collected.iter().any(|pane| pane.viewport_shift.is_some());
         let mut updates = Vec::with_capacity(recipients.len());
         for recipient in &recipients {
             let client_id = recipient.client_id;
@@ -378,6 +557,9 @@ impl HeadlessServer {
             let base_surface_revision = surface.surface_revision;
             let mut changed_panes = Vec::with_capacity(collected.len());
             let mut patch_rows = Vec::new();
+            let mut scrolls = Vec::new();
+            let mut shifted = Vec::new();
+            let mut viewport_changed = false;
             let mut metadata_changed = false;
             let mut refresh_graphics = !surface.graphics.placements.is_empty()
                 || !surface.graphics.retained_assets.is_empty();
@@ -400,10 +582,40 @@ impl HeadlessServer {
                 };
                 refresh_graphics |= collected_pane.graphics_may_have_placements;
                 let previous_pane = pane.clone();
-                let Some(rows) = changed_rows(&surface.frame, pane.inner_rect, &dirty_rows) else {
-                    fallback!("invalid_patch");
-                };
-                patch_rows.extend(rows);
+                let scroll = collected_pane.scroll_metrics.map(surface_scroll_metrics);
+                let viewport_moved = pane.scroll.map(|metrics| metrics.offset_from_bottom)
+                    != scroll.map(|metrics| metrics.offset_from_bottom);
+                let scrolled_back = scroll.is_some_and(|metrics| metrics.offset_from_bottom > 0);
+                viewport_changed |= viewport_moved || scrolled_back;
+                if let Some(shift) = collected_pane.viewport_shift {
+                    let Some(metrics) = collected_pane.scroll_metrics else {
+                        fallback!("scroll_metrics");
+                    };
+                    let Some(rect) = viewport_scroll_rect(pane.inner_rect, metrics) else {
+                        fallback!("scroll_geometry");
+                    };
+                    let scroll = SurfaceScroll {
+                        rect,
+                        shift: shift.shift,
+                    };
+                    if exposed_rows(scroll, &dirty_rows, &mut patch_rows).is_none() {
+                        fallback!("scroll_edge");
+                    }
+                    scrolls.push(scroll);
+                    shifted.push(ShiftedPaneStamp {
+                        id: collected_pane.source,
+                        scroll: metrics,
+                        generation: shift.generation,
+                    });
+                } else {
+                    let normalize = viewport_moved || scrolled_back || has_viewport_shift;
+                    let Some(rows) =
+                        changed_rows(&surface.frame, pane.inner_rect, &dirty_rows, normalize)
+                    else {
+                        fallback!("invalid_patch");
+                    };
+                    patch_rows.extend(rows);
+                }
                 let Some(scrollbar_rows) = retained_scrollbar_patch(
                     &self.app,
                     &surface.frame,
@@ -418,17 +630,22 @@ impl HeadlessServer {
                 pane.mouse_reporting = collected_pane.mouse_reporting;
                 pane.sgr_pixel_mouse = collected_pane.sgr_pixel_mouse;
                 pane.alternate_screen_active = collected_pane.alternate_screen_active;
-                pane.scroll = collected_pane.scroll_metrics.map(|metrics| {
-                    protocol::PaneSurfaceScrollMetrics {
-                        offset_from_bottom: metrics.offset_from_bottom as u64,
-                        max_offset_from_bottom: metrics.max_offset_from_bottom as u64,
-                        viewport_rows: metrics.viewport_rows as u64,
-                    }
-                });
+                pane.scroll = scroll;
                 metadata_changed |= *pane != previous_pane;
                 changed_panes.push(pane.clone());
             }
 
+            if !scrolls.is_empty()
+                && (refresh_graphics
+                    || !surface_scroll::known_scrolls_fit(&surface.frame, &scrolls))
+            {
+                fallback!("scroll_geometry");
+            }
+            if viewport_changed
+                && keeps_hyperlink_table(&surface.frame, &mut patch_rows, &scrolls).is_none()
+            {
+                fallback!("scroll_hyperlink_order");
+            }
             let cursor = retained_cursor(&self.app, &panes);
             let cursor_changed = cursor != surface.frame.cursor;
             let patch = protocol::PaneSurfacePatch {
@@ -469,6 +686,8 @@ impl HeadlessServer {
             updates.push(RetainedRecipientUpdate {
                 client_id,
                 patch,
+                scrolls,
+                shifted,
                 graphics,
             });
         }
@@ -482,6 +701,25 @@ impl HeadlessServer {
             fallback!("synchronized_during_patch");
         }
 
+        if has_viewport_shift
+            && collected.iter().any(|pane| {
+                pane.viewport_shift.is_some()
+                    && self
+                        .app
+                        .parse_pane_id(&pane.pane_id)
+                        .and_then(|(workspace, id)| {
+                            self.app.state.runtime_for_pane_in_workspace(
+                                &self.app.terminal_runtimes,
+                                workspace,
+                                id,
+                            )
+                        })
+                        .is_none_or(|runtime| runtime.content_seq() != pane.content_revision)
+            })
+        {
+            fallback!("output_during_scroll");
+        }
+
         let mut sent = 0u64;
         let mut deferred = 0u64;
         let mut disconnected = Vec::new();
@@ -489,6 +727,8 @@ impl HeadlessServer {
             let RetainedRecipientUpdate {
                 client_id,
                 patch,
+                scrolls,
+                shifted,
                 mut graphics,
             } = update;
             if let Some((scene, delivery, sources)) = &mut graphics {
@@ -517,6 +757,7 @@ impl HeadlessServer {
             // The published row patch cannot carry images, and published clients drop theirs
             // when a patch arrives under an overlay. Reuse the retained text/layout
             // in a graphics-capable surface message rather than invoking the full renderer.
+            let known_scroll = !scrolls.is_empty();
             let (prepared, graphics_delivery) = if let Some((scene, delivery, _)) = graphics {
                 (
                     client.render_state.prepare_pane_surface_update(
@@ -527,7 +768,12 @@ impl HeadlessServer {
                     Some(delivery),
                 )
             } else {
-                (client.render_state.prepare_pane_surface_patch(patch), None)
+                (
+                    client
+                        .render_state
+                        .prepare_pane_surface_patch(patch, scrolls, shifted),
+                    None,
+                )
             };
             let Some(prepared) = prepared else {
                 client.defer_full_render();
@@ -550,7 +796,9 @@ impl HeadlessServer {
                         );
                         // A delta may own an encoded graphics payload that cannot be
                         // trimmed in place. Force the bounded full-surface recovery path.
-                        client.render_state.request_repaint();
+                        if !known_scroll {
+                            client.render_state.request_repaint();
+                        }
                         client.defer_full_render();
                         deferred += 1;
                         continue;
@@ -614,6 +862,59 @@ impl HeadlessServer {
         }
         success!("recovery_queued");
     }
+
+    fn retained_viewport_baseline(
+        &self,
+        recipients: &[RetainedRecipient<'_>],
+        source: crate::layout::PaneId,
+        pane_id: &str,
+        runtime: &crate::terminal::TerminalRuntime,
+        heights: &mut Vec<u16>,
+    ) -> Option<(u64, u64, crate::pane::ScrollMetrics)> {
+        let revision = runtime.content_seq();
+        let mut baseline = None;
+        let mut epoch = None;
+        for recipient in recipients {
+            let Some(pane) = recipient
+                .surface
+                .panes
+                .iter()
+                .find(|pane| pane.pane_id == pane_id)
+            else {
+                continue;
+            };
+            // Do not sample extra VT state for ordinary PTY output.
+            if pane.content_revision != revision
+                || !recipient.surface.graphics.placements.is_empty()
+                || !recipient.surface.graphics.retained_assets.is_empty()
+            {
+                return None;
+            }
+            let (synchronized, epoch) =
+                *epoch.get_or_insert_with(|| runtime.synchronized_output_state());
+            if synchronized {
+                return None;
+            }
+            let (_, cells) = self
+                .clients
+                .get(&recipient.client_id)?
+                .render_state
+                .surface_cell_baseline()?;
+            let (generation, from) =
+                cells.viewport_baseline(source, runtime, pane.inner_rect, revision, epoch)?;
+            let marker = (revision, generation, from);
+            if *baseline.get_or_insert(marker) != marker
+                || pane.scroll? != surface_scroll_metrics(from)
+            {
+                return None;
+            }
+            let height = viewport_scroll_rect(pane.inner_rect, from)?.height;
+            if !heights.contains(&height) {
+                heights.push(height);
+            }
+        }
+        baseline
+    }
 }
 
 #[cfg(test)]
@@ -655,6 +956,7 @@ mod tests {
                 height: 1,
             },
             &patch.rows,
+            false,
         )
         .expect("valid patch");
 
@@ -693,6 +995,7 @@ mod tests {
                 height: 1,
             },
             &patch.rows,
+            false,
         )
         .expect("valid patch");
 
@@ -730,6 +1033,7 @@ mod tests {
                 height: 2,
             },
             &patch.rows,
+            false,
         )
         .expect("valid patch");
 

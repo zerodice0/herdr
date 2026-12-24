@@ -1,0 +1,84 @@
+diff --git a/vendor/libghostty-vt/include/ghostty/vt/render.h b/vendor/libghostty-vt/include/ghostty/vt/render.h
+index f6b5e22..903300b 100644
+--- a/vendor/libghostty-vt/include/ghostty/vt/render.h
++++ b/vendor/libghostty-vt/include/ghostty/vt/render.h
+@@ -12,6 +12,7 @@
+ #include <stdint.h>
+ #include <ghostty/vt/allocator.h>
+ #include <ghostty/vt/color.h>
++#include <ghostty/vt/style.h>
+ #include <ghostty/vt/terminal.h>
+ #include <ghostty/vt/types.h>
+ 
+@@ -872,6 +873,19 @@ GHOSTTY_API GhosttyResult ghostty_render_state_row_cells_get_multi(
+     void** values,
+     size_t* out_written);
+ 
++/**
++ * Read styles at the given columns of a populated row, without advancing
++ * the cell iterator. The caller provides room for count GhosttyStyle values.
++ * On failure the output array can be partially written.
++ *
++ * @ingroup render
++ */
++GHOSTTY_API GhosttyResult ghostty_render_state_row_cells_styles_at(
++    GhosttyRenderStateRowCells cells,
++    size_t count,
++    const uint16_t* columns,
++    GhosttyStyle* out);
++
+ /**
+  * Free a row cells instance.
+  *
+diff --git a/vendor/libghostty-vt/src/lib_vt.zig b/vendor/libghostty-vt/src/lib_vt.zig
+index 1130890..3bdac2d 100644
+--- a/vendor/libghostty-vt/src/lib_vt.zig
++++ b/vendor/libghostty-vt/src/lib_vt.zig
+@@ -311,6 +311,7 @@ comptime {
+             @export(&c.render_state_row_cells_select, .{ .name = "ghostty_render_state_row_cells_select" });
+             @export(&c.render_state_row_cells_get, .{ .name = "ghostty_render_state_row_cells_get" });
+             @export(&c.render_state_row_cells_get_multi, .{ .name = "ghostty_render_state_row_cells_get_multi" });
++            @export(&c.render_state_row_cells_styles_at, .{ .name = "ghostty_render_state_row_cells_styles_at" });
+             @export(&c.render_state_row_cells_free, .{ .name = "ghostty_render_state_row_cells_free" });
+             @export(&c.render_state_free, .{ .name = "ghostty_render_state_free" });
+         }
+diff --git a/vendor/libghostty-vt/src/terminal/c/main.zig b/vendor/libghostty-vt/src/terminal/c/main.zig
+index 6af2c6d..87bfde2 100644
+--- a/vendor/libghostty-vt/src/terminal/c/main.zig
++++ b/vendor/libghostty-vt/src/terminal/c/main.zig
+@@ -105,6 +105,7 @@ pub const render_state_row_cells_next = render.row_cells_next;
+ pub const render_state_row_cells_select = render.row_cells_select;
+ pub const render_state_row_cells_get = render.row_cells_get;
+ pub const render_state_row_cells_get_multi = render.row_cells_get_multi;
++pub const render_state_row_cells_styles_at = render.row_cells_styles_at;
+ pub const render_state_row_cells_free = render.row_cells_free;
+ 
+ pub const sgr_new = sgr.new;
+diff --git a/vendor/libghostty-vt/src/terminal/c/render.zig b/vendor/libghostty-vt/src/terminal/c/render.zig
+index c108456..770cb77 100644
+--- a/vendor/libghostty-vt/src/terminal/c/render.zig
++++ b/vendor/libghostty-vt/src/terminal/c/render.zig
+@@ -640,6 +640,23 @@ pub fn row_cells_select(cells_: RowCells, x: size.CellCountInt) callconv(lib.cal
+     return .success;
+ }
+ 
++pub fn row_cells_styles_at(
++    cells_: RowCells,
++    count: usize,
++    columns_: ?[*]const u16,
++    out_: ?[*]style_c.Style,
++) callconv(lib.calling_conv) Result {
++    const cells = cells_ orelse return .invalid_value;
++    if (count == 0) return .success;
++    const columns = columns_ orelse return .invalid_value;
++    const out = out_ orelse return .invalid_value;
++    for (columns[0..count], out[0..count]) |x, *style| {
++        if (x >= cells.raws.len) return .invalid_value;
++        _ = rowCellsGetTypedInner(cells, x, .style, style);
++    }
++    return .success;
++}
++
+ pub fn row_cells_free(cells_: RowCells) callconv(lib.calling_conv) void {
+     const cells = cells_ orelse return;
+     const alloc = cells.alloc;

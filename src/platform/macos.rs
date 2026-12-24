@@ -9,6 +9,44 @@ use std::sync::OnceLock;
 
 pub(super) const REMOTE_BRIDGE_CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
 
+pub(crate) fn try_clone_file(
+    source: &std::fs::File,
+    destination: &Path,
+) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+
+    // APFS copies the source mode. Never create a clone with broader access.
+    if source.metadata()?.permissions().mode() & 0o777 != 0o600 {
+        return Ok(None);
+    }
+    let name = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
+    // SAFETY: the path is NUL-terminated and the source descriptor stays open.
+    if unsafe { libc::fclonefileat(source.as_raw_fd(), libc::AT_FDCWD, name.as_ptr(), 0) } == 0 {
+        return std::fs::File::options()
+            .write(true)
+            .open(destination)
+            .map(Some);
+    }
+    let error = std::io::Error::last_os_error();
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            libc::ENOTSUP
+                | libc::EOPNOTSUPP
+                | libc::ENOSYS
+                | libc::EXDEV
+                | libc::EINVAL
+                | libc::EPERM
+                | libc::EACCES
+        )
+    ) {
+        Ok(None)
+    } else {
+        Err(error)
+    }
+}
+
 use super::{
     read_limited_reader, ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess,
     LimitedRead, Signal,

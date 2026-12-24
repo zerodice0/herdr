@@ -49,6 +49,11 @@ page: TerminalPage,
 /// Exact raw LZ4 block for `page.memory`.
 encoded: []u8,
 
+/// Computed before decommit. A compressed page can change width only if
+/// both the removed and re-exposed columns are zero, so these facts remain
+/// valid until the backing memory is restored and modified.
+reflow_summary: ?TerminalPage.ReflowSummary,
+
 /// Allocator which owns `encoded`.
 ///
 /// The allocator's backing state must outlive this compressed page. Storing
@@ -136,6 +141,7 @@ pub fn init(
     return .{
         .page = source.*,
         .encoded = try alloc.dupe(u8, scratch[0..encoded_len]),
+        .reflow_summary = source.reflowSummary(),
         .alloc = alloc,
     };
 }

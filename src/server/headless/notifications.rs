@@ -297,7 +297,8 @@ impl HeadlessServer {
     /// `self.app.handle_internal_event()` directly for any internal event
     /// in the headless server — use this method instead.
     ///
-    /// Returns true if the event changed visual state (requiring a re-render).
+    /// Returns true if the event requires a full render. A targeted update can
+    /// return false while scheduling presentation work on the render signal.
     pub(super) fn handle_internal_event_with_forwarding(&mut self, mut ev: AppEvent) -> bool {
         if self.host_shutdown_requested() {
             return false;
@@ -321,7 +322,7 @@ impl HeadlessServer {
             let original = std::mem::replace(respond_to, proxy_tx);
             (original, proxy_rx)
         });
-        match &ev {
+        let needs_full_render = match &ev {
             AppEvent::TerminalBell { pane_id, count } => {
                 if !self.send_to_foreground_client(ServerMessage::TerminalBell { count: *count }) {
                     debug!(
@@ -338,19 +339,23 @@ impl HeadlessServer {
                 self.send_to_foreground_client(ServerMessage::Clipboard { data });
                 false
             }
-            AppEvent::StateChanged { pane_id, agent, .. } => {
+            AppEvent::StateChanged {
+                pane_id,
+                agent,
+                process_exited,
+                ..
+            } => {
                 // Capture toast before handling.
                 let toast_before = self.app.state.toast.clone();
                 let pane_id_val = *pane_id;
                 let agent_val = *agent;
+                let process_exited = *process_exited;
 
                 // Notifications follow effective changes, not fallback reports masked by hooks.
                 let prev_state = self.pane_effective_state(pane_id_val);
+                self.sync_foreground_notification_focus();
 
-                // Handle the state change (updates pane state, sets toast on AppState).
-                // Headless mode disables local sound playback separately from the
-                // sound policy so reloads can keep server-side notification policy live.
-                self.sync_foreground_client_state();
+                // Headless mode disables local sound playback independently of policy.
                 let pane_updates = self.app.handle_internal_event_with_pane_updates(ev);
                 let suppress_completion = pane_updates
                     .iter()
@@ -427,16 +432,19 @@ impl HeadlessServer {
                     );
                 }
 
-                true
+                // The foreground process and therefore follow-cwd can change on exit
+                // without publishing an OSC cwd event.
+                process_exited
             }
-            AppEvent::ProgramStatusChanged { .. } => {
-                self.sync_foreground_client_state();
+            AppEvent::ProgramStatusChanged { status, .. } => {
+                let program_exited = status.is_none();
+                self.sync_foreground_notification_focus();
                 let pane_updates = self.app.handle_internal_event_with_pane_updates(ev);
                 for update in &pane_updates {
                     self.forward_semantic_agent_notification(update);
                     self.forward_pane_state_update_notifications_to_clients(update);
                 }
-                !pane_updates.is_empty()
+                program_exited
             }
             AppEvent::HookStateReported {
                 pane_id,
@@ -451,8 +459,8 @@ impl HeadlessServer {
 
                 // Hook reports are already folded into the effective state.
                 let prev_state = self.pane_effective_state(pane_id_val);
+                self.sync_foreground_notification_focus();
 
-                self.sync_foreground_client_state();
                 let pane_updates = self.app.handle_internal_event_with_pane_updates(ev);
                 let suppress_completion = pane_updates
                     .iter()
@@ -530,7 +538,11 @@ impl HeadlessServer {
                     );
                 }
 
-                true
+                false
+            }
+            AppEvent::HookMetadataReported { .. } => {
+                self.app.handle_internal_event(ev);
+                false
             }
             AppEvent::UpdateReady {
                 version,
@@ -705,11 +717,16 @@ impl HeadlessServer {
                 true
             }
             _ => self.app.handle_internal_event_with_render_impact(ev),
+        };
+        if needs_full_render {
+            self.foreground_seen_tab = None;
         }
+        needs_full_render
     }
 
     /// Drains internal events, forwarding clipboard, sound, and toast
     /// notifications to connected clients instead of processing them locally.
+    /// The result requests a full render; metadata-only work stays on the render signal.
     ///
     /// The server has no host terminal or audio subsystem, so we:
     /// - Forward `ClipboardWrite` as `ServerMessage::Clipboard` to the
@@ -724,16 +741,16 @@ impl HeadlessServer {
     }
 
     pub(super) fn drain_all_internal_events_with_forwarding(&mut self) -> bool {
-        let mut changed = false;
+        let mut needs_full_render = false;
         loop {
-            let (had_event, batch_changed) =
+            let (had_event, batch_needs_full_render) =
                 self.drain_internal_events_with_forwarding_up_to(crate::app::APP_EVENT_DRAIN_LIMIT);
-            changed |= batch_changed;
+            needs_full_render |= batch_needs_full_render;
             if !had_event || self.should_quit.load(Ordering::Acquire) {
                 break;
             }
         }
-        changed
+        needs_full_render
     }
 
     pub(super) fn drain_internal_events_with_forwarding_up_to(
@@ -741,7 +758,7 @@ impl HeadlessServer {
         limit: usize,
     ) -> (bool, bool) {
         let mut had_event = false;
-        let mut changed = false;
+        let mut needs_full_render = false;
         for _ in 0..limit {
             if self.host_shutdown_requested() {
                 break;
@@ -750,8 +767,8 @@ impl HeadlessServer {
                 break;
             };
             had_event = true;
-            changed |= self.handle_internal_event_with_forwarding(ev);
+            needs_full_render |= self.handle_internal_event_with_forwarding(ev);
         }
-        (had_event, changed)
+        (had_event, needs_full_render)
     }
 }

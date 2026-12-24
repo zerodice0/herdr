@@ -130,10 +130,10 @@ impl ClientShellState {
                         copy_mode.copy_after_search = false;
                     }
                     self.selection = None;
+                    outcome.repaint_decorations();
                 } else {
                     self.exit_copy_mode(false, outcome);
                 }
-                outcome.repaint = true;
                 return;
             }
             KeyCode::Enter => {
@@ -169,7 +169,7 @@ impl ClientShellState {
             KeyCode::Home => {
                 self.set_copy_cursor_col(0);
                 self.sync_copy_selection();
-                outcome.repaint = true;
+                outcome.repaint_decorations();
                 return;
             }
             KeyCode::End => {
@@ -220,7 +220,7 @@ impl ClientShellState {
             '0' => {
                 self.set_copy_cursor_col(0);
                 self.sync_copy_selection();
-                outcome.repaint = true;
+                outcome.repaint_decorations();
             }
             '$' => self.request_copy_motion(crate::api::schema::PaneCopyMotion::LineEnd, outcome),
             '^' => {
@@ -259,7 +259,7 @@ impl ClientShellState {
             }
             _ => return,
         }
-        outcome.repaint = true;
+        outcome.repaint_decorations();
     }
 
     fn route_copy_search_prompt_key(
@@ -300,7 +300,7 @@ impl ClientShellState {
         if let Some((query, direction)) = submit {
             self.request_copy_search(query, direction, false, outcome);
         }
-        outcome.repaint = true;
+        outcome.repaint_decorations();
         true
     }
 
@@ -435,6 +435,7 @@ impl ClientShellState {
             copy_mode.search_direction = Some(direction);
         }
         copy_mode.search_matches = result.matches;
+        self.copy_decoration_search_revision = self.copy_decoration_search_revision.wrapping_add(1);
         copy_mode.search_total = result.total;
         copy_mode.search_current = current;
         copy_mode.search_current_global = result.current_global;
@@ -538,7 +539,7 @@ impl ClientShellState {
         }
         self.reveal_copy_cursor(outcome, false);
         self.sync_copy_selection();
-        outcome.repaint = true;
+        outcome.repaint_decorations();
     }
 
     fn move_copy_page(&mut self, direction: i8, half_page: bool, outcome: &mut ClientShellInput) {
@@ -572,7 +573,7 @@ impl ClientShellState {
         };
         self.push_pane_scroll_offset(pane_id, next_offset, outcome);
         self.sync_copy_selection();
-        outcome.repaint = true;
+        outcome.repaint_decorations();
     }
 
     fn move_copy_history(&mut self, top: bool, outcome: &mut ClientShellInput) {
@@ -597,7 +598,7 @@ impl ClientShellState {
         };
         self.push_pane_scroll_offset(pane_id, offset_from_bottom, outcome);
         self.sync_copy_selection();
-        outcome.repaint = true;
+        outcome.repaint_decorations();
     }
 
     fn set_copy_cursor_col(&mut self, col: u16) {
@@ -806,7 +807,7 @@ impl ClientShellState {
         copy_mode.cursor = cursor;
         self.reveal_copy_cursor(outcome, false);
         self.sync_copy_selection();
-        outcome.repaint = true;
+        outcome.repaint_decorations();
         true
     }
 

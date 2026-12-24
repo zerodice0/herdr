@@ -229,7 +229,8 @@ impl ChildExitReason {
 
 #[cfg(unix)]
 pub(crate) use unix_common::{
-    classify_child_exit, peek_stream, poll_fd_readable, read_fd, shared_ssh_control_path,
+    classify_child_exit, peek_stream, peek_unix_stream, poll_fd_readable, read_fd,
+    shared_ssh_control_path,
 };
 
 // Tests inject their own probe because the recorded hangup is process-global.
@@ -574,6 +575,36 @@ pub(crate) use unix_common::{
 mod client_state;
 pub(crate) use client_state::{create_private_state_file, replace_file, sync_parent_directory};
 
+// The native clone creates a new private file at a vacant path and returns it
+// open for writing at offset zero. None leaves the destination vacant.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(crate) fn try_clone_file(
+    _source: &std::fs::File,
+    _destination: &std::path::Path,
+) -> std::io::Result<Option<std::fs::File>> {
+    Ok(None)
+}
+
+pub(crate) type CloneFileRange =
+    fn(&std::fs::File, &std::fs::File, u64, std::num::NonZeroU64, u64) -> std::io::Result<bool>;
+
+// Range cloning is independent of whole-file cloning (APFS only offers the latter).
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn file_clone_alignment(_file: &std::fs::File) -> Option<u64> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn try_clone_file_range(
+    _source: &std::fs::File,
+    _destination: &std::fs::File,
+    _source_offset: u64,
+    _length: std::num::NonZeroU64,
+    _destination_offset: u64,
+) -> std::io::Result<bool> {
+    Ok(false)
+}
+
 #[cfg(not(unix))]
 pub(crate) fn begin_cli_output() {}
 
@@ -597,6 +628,19 @@ pub use windows::*;
 
 #[cfg(not(windows))]
 pub(crate) use process_cwd as pane_process_cwd;
+
+#[cfg(all(unix, not(target_os = "linux")))]
+#[derive(Default)]
+pub(crate) struct ForegroundGroupFromPid {
+    _private: (),
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+impl ForegroundGroupFromPid {
+    pub(crate) fn sample(&mut self, pid: u32) -> Option<u32> {
+        foreground_process_group_id(pid)
+    }
+}
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 mod fallback;

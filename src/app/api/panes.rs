@@ -204,6 +204,9 @@ impl App {
         runtime.set_scroll_offset_from_bottom(
             usize::try_from(params.offset_from_bottom).unwrap_or(usize::MAX),
         );
+        if self.render_dirty.request_pty(pane_id) {
+            self.render_notify.notify_one();
+        }
         let Some(pane) = self.pane_info(ws_idx, pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
@@ -308,10 +311,9 @@ impl App {
         let same_terminal = self.copy_search_cache.as_ref().filter(|cache| {
             self.state.workspaces[ws_idx].terminal_id(pane_id) == Some(&cache.terminal_id)
         });
-        let had_cached_terminal = same_terminal.is_some();
-        if same_terminal.is_some_and(|cache| {
-            cache.revision != before || !cache.runtime_identity.ptr_eq(&runtime.content_identity())
-        }) {
+        if same_terminal
+            .is_some_and(|cache| !cache.runtime_identity.ptr_eq(&runtime.content_identity()))
+        {
             self.copy_search_cache = None;
         }
         if params
@@ -398,9 +400,6 @@ impl App {
                 }),
         };
         let after = runtime.content_seq();
-        if had_cached_terminal && after != before {
-            self.copy_search_cache = None;
-        }
         if params.content_revision.is_some() && after != before {
             return encode_error(id, "stale_content", "pane content changed");
         }
@@ -440,7 +439,6 @@ impl App {
         let now = std::time::Instant::now();
         if self.copy_search_cache.as_ref().is_some_and(|cache| {
             cache.terminal_id != *terminal_id
-                || cache.revision != before
                 || now >= cache.expires_at
                 || !cache.runtime_identity.ptr_eq(&runtime.content_identity())
         }) {
@@ -452,30 +450,43 @@ impl App {
         if before != params.content_revision || !before.is_multiple_of(2) {
             return encode_error(id, "stale_content", "pane content changed");
         }
-        if self
-            .copy_search_cache
-            .as_ref()
-            .is_some_and(|cache| runtime.copy_search_geometry() != Some(cache.text.geometry()))
-        {
-            self.copy_search_cache = None;
-        }
-        if self.copy_search_cache.is_none() && !params.query.is_empty() {
-            let snapshot = runtime.screen_text_snapshot();
+        let has_query = !params.query.is_empty();
+        let case_sensitive = params.query.chars().any(char::is_uppercase);
+        if has_query {
+            self.copy_search_cache = match self.copy_search_cache.take() {
+                Some(CopySearchCache {
+                    terminal_id,
+                    runtime_identity,
+                    revision,
+                    expires_at,
+                    mut text,
+                }) => {
+                    if revision != before {
+                        text.retain_query(&params.query, case_sensitive);
+                    }
+                    runtime
+                        .refresh_copy_search(Some(text), revision != before)
+                        .map(|text| CopySearchCache {
+                            terminal_id,
+                            runtime_identity,
+                            revision: before,
+                            expires_at,
+                            text,
+                        })
+                }
+                None => runtime
+                    .refresh_copy_search(None, true)
+                    .map(|text| CopySearchCache {
+                        terminal_id: terminal_id.clone(),
+                        runtime_identity: runtime.content_identity(),
+                        revision: before,
+                        expires_at: now + COPY_SEARCH_CACHE_TTL,
+                        text,
+                    }),
+            };
             if runtime.content_seq() != before {
+                self.copy_search_cache = None;
                 return encode_error(id, "stale_content", "pane content changed");
-            }
-            if let Some((screen, snapshot)) = snapshot {
-                self.copy_search_cache = Some(CopySearchCache {
-                    terminal_id: terminal_id.clone(),
-                    runtime_identity: runtime.content_identity(),
-                    revision: before,
-                    expires_at: now + COPY_SEARCH_CACHE_TTL,
-                    text: crate::pane::RetainedTextSearch::new(
-                        screen,
-                        snapshot.cols,
-                        snapshot.rows,
-                    ),
-                });
             }
         }
         let cursor = crate::pane::TerminalTextPoint {
@@ -498,10 +509,11 @@ impl App {
             PaneCopySearchDirection::Forward => crate::pane::TerminalSearchDirection::Forward,
             PaneCopySearchDirection::Backward => crate::pane::TerminalSearchDirection::Backward,
         };
-        let result = self.copy_search_cache.as_mut().map_or_else(
-            crate::pane::TerminalSearchWindow::default,
-            |cache| {
-                let case_sensitive = params.query.chars().any(char::is_uppercase);
+        let result = self
+            .copy_search_cache
+            .as_mut()
+            .filter(|_| has_query)
+            .map_or_else(crate::pane::TerminalSearchWindow::default, |cache| {
                 cache.text.search_window(
                     params.query,
                     case_sensitive,
@@ -510,14 +522,17 @@ impl App {
                     previous,
                     MAX_RETURNED_MATCHES,
                 )
-            },
-        );
+            });
         let after = runtime.content_seq();
         if after != before || !after.is_multiple_of(2) {
             self.copy_search_cache = None;
             return encode_error(id, "stale_content", "pane content changed");
         }
-        if let Some(cache) = &mut self.copy_search_cache {
+        if let Some(cache) = self
+            .copy_search_cache
+            .as_mut()
+            .filter(|cache| cache.revision == before)
+        {
             cache.expires_at = std::time::Instant::now() + COPY_SEARCH_CACHE_TTL;
         }
         let matches = result
@@ -1574,6 +1589,17 @@ impl App {
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
+        if let crate::api::schema::ReadIntent::ScrollWatch(slot) = &params.intent {
+            if let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) {
+                runtime.arm_output_wait(slot);
+            } else {
+                slot.disarm();
+            }
+            return match self.pane_info(ws_idx, pane_id) {
+                Some(pane) => encode_success(id, ResponseResult::PaneInfo { pane }),
+                None => pane_not_found(id, &params.pane_id),
+            };
+        }
         let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
@@ -1927,8 +1953,9 @@ impl App {
             });
         }
         if token_changed {
-            self.sync_agent_metadata_deadline();
+            self.note_terminal_metadata_deadline(&terminal_id);
             self.emit_pane_updated(ws_idx, pane_id);
+            self.render_dirty.request_pane_metadata(pane_id);
         }
 
         encode_success(id, ResponseResult::Ok {})
@@ -2978,7 +3005,6 @@ mod tests {
         let output_revision = runtime.content_seq();
         let stale = app.handle_pane_copy_search("req".into(), params.clone());
         assert_eq!(metadata_error_code(&stale), "stale_content");
-        assert!(app.copy_search_cache.is_none());
 
         params.content_revision = output_revision;
         assert_eq!(search(&mut app, &params).len(), 2);

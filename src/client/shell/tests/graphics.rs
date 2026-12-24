@@ -137,6 +137,77 @@ fn assert_graphics_cover(state: &mut ClientShellState, covered: Rect, cols: u16,
 }
 
 #[test]
+fn shrinking_settings_patch_unmasks_images_and_restores_dimmed_cells() {
+    use crate::api::schema::{IntegrationInfo, IntegrationState, IntegrationTarget};
+
+    const SIZE: (u16, u16) = (106, 40);
+    let make_state = || {
+        let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+        state.set_snapshot(Box::new(snapshot()));
+        state.open_settings_overlay();
+        if let Some(ClientShellOverlay::Settings(settings)) = state.overlay.as_mut() {
+            settings.section = ClientSettingsSection::Integrations;
+            settings.integrations = IntegrationTarget::ALL
+                .into_iter()
+                .map(|target| IntegrationInfo {
+                    target,
+                    label: "integration".into(),
+                    command: "integration".into(),
+                    available: true,
+                    state: IntegrationState::Current,
+                })
+                .collect();
+        }
+        let layout = state.layout(SIZE.0, SIZE.1);
+        let mut surface = surface();
+        let mut buffer = Buffer::empty(Rect::new(
+            0,
+            0,
+            layout.pane_surface.width,
+            layout.pane_surface.height,
+        ));
+        for y in 0..buffer.area.height {
+            buffer.set_string(0, y, "한글 ".repeat(15), Style::default());
+        }
+        surface.frame = FrameData::from_ratatui_buffer(&buffer, surface.frame.cursor.take());
+        // The integration list covers this row; the shallower toast settings do not.
+        let point = (52, 6);
+        add_main_image(&mut surface, layout, point, 7);
+        state.set_pane_surface(surface);
+        (state, point)
+    };
+
+    let (mut fast, point) = make_state();
+    let (mut full, _) = make_state();
+    let baseline = fast.compose(SIZE.0, SIZE.1).unwrap();
+    let reference = full.compose(SIZE.0, SIZE.1).unwrap();
+    assert_eq!(baseline.frame, reference.frame);
+    assert!(!is_placed(&baseline.graphics.into_inline_bytes(), point));
+    let taller = fast.hits.settings_popup.height;
+    for state in [&mut fast, &mut full] {
+        let outcome = state.handle_raw_events(vec![RawInputEvent::Key(
+            crate::input::TerminalKey::new(KeyCode::Left, KeyModifiers::NONE),
+        )]);
+        assert!(outcome.overlay_only);
+    }
+
+    let patch = fast
+        .overlay_patch(SIZE.0, SIZE.1)
+        .expect("shrinking settings patch");
+    let expected = full.compose(SIZE.0, SIZE.1).unwrap();
+    assert!(fast.hits.settings_popup.height < taller);
+    assert_eq!(fast.hits.settings_popup, full.hits.settings_popup);
+    assert_eq!(fast.hits.settings_choices, full.hits.settings_choices);
+    assert_eq!(
+        apply_composed_surface_patch(&baseline.frame, patch).unwrap(),
+        expected.frame
+    );
+    let graphics = fast.retained_graphics_output().into_inline_bytes();
+    assert!(is_placed(&graphics, point));
+    assert_eq!(graphics, expected.graphics.into_inline_bytes());
+}
+
+#[test]
 fn notifications_and_clipboard_feedback_only_cover_their_drawn_corners() {
     use crate::config::{ToastClipboardPosition as Clipboard, ToastHerdrPosition as Toast};
     for (cols, rows) in [(106, 40), (40, 24)] {
@@ -274,6 +345,7 @@ fn every_dialog_and_menu_occludes_its_panel_not_the_whole_screen() {
             selected: None,
             scroll: 0,
             filter: None,
+            model: Default::default(),
         }),
         ClientShellOverlay::WorktreeCreate(ClientWorktreeCreateOverlay {
             source_workspace_id: "ws_1".into(),
@@ -283,15 +355,7 @@ fn every_dialog_and_menu_occludes_its_panel_not_the_whole_screen() {
             error: None,
             creating: false,
         }),
-        ClientShellOverlay::WorktreeOpen(ClientWorktreeOpenOverlay {
-            source_workspace_id: "ws_1".into(),
-            entries: Vec::new(),
-            selected: 0,
-            query: TextEditor::default(),
-            search_focused: false,
-            error: None,
-            opening: false,
-        }),
+        ClientShellOverlay::WorktreeOpen(ClientWorktreeOpenOverlay::new("ws_1".into(), Vec::new())),
         ClientShellOverlay::WorktreeRemove(ClientWorktreeRemoveOverlay {
             workspace_id: "ws_1".into(),
             path: "path".into(),
@@ -329,28 +393,18 @@ fn every_dialog_and_menu_occludes_its_panel_not_the_whole_screen() {
         let layout = state.layout(106, 40);
         let mut buffer = Buffer::empty(Rect::new(0, 0, 106, 40));
         let snapshot = state.snapshot.as_deref().unwrap();
-        let rendered = match &overlay {
-            ClientShellOverlay::ContextMenu(menu) => {
-                render::render_context_menu(&mut buffer, menu, &state.config.palette)
-            }
-            ClientShellOverlay::GlobalMenu(menu) => render::render_global_menu(
-                &mut buffer,
-                state.hits.global_launcher,
-                menu,
-                snapshot,
-                &state.config.palette,
-            ),
-            _ => render::render_client_overlay(
-                &mut buffer,
-                &overlay,
-                snapshot,
-                &state.endpoints,
-                &state.active_endpoint_id,
-                &state.config.keybinds,
-                &state.config.palette,
-            ),
-        }
-        .unwrap();
+        let view = render::OverlayView {
+            overlay: &overlay,
+            snapshot,
+            endpoints: &state.endpoints,
+            active_endpoint_id: &state.active_endpoint_id,
+            keybinds: &state.config.keybinds,
+            palette: &state.config.palette,
+            launcher: state.hits.global_launcher,
+        };
+        let overlay_layout = view.layout(buffer.area).unwrap();
+        render::dim_overlay_backdrop(&mut buffer, &overlay);
+        let rendered = view.paint(&mut buffer, overlay_layout).unwrap();
         let area = rendered.area;
         assert!(!area.is_empty(), "{overlay:?}");
         let covered = area.intersection(layout.pane_surface);
@@ -550,6 +604,52 @@ fn popup_terminal_keeps_own_graphics_and_hides_only_background_overlap() {
         inside
     ));
     assert!(!String::from_utf8_lossy(&frame.graphics.clone().into_inline_bytes()).contains("a=t"));
+}
+
+#[test]
+fn copy_cursor_patch_moves_image_occlusion_like_full_composition() {
+    let new_state = || {
+        let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+        state.set_snapshot(Box::new(snapshot()));
+        let layout = state.layout(106, 20);
+        let mut surface = surface();
+        surface.panes[0].scroll = Some(crate::protocol::PaneSurfaceScrollMetrics {
+            offset_from_bottom: 0,
+            max_offset_from_bottom: 0,
+            viewport_rows: 2,
+        });
+        for x in 1..=2 {
+            add_main_image(
+                &mut surface,
+                layout,
+                (layout.pane_surface.x + x, layout.pane_surface.y + 1),
+                u32::from(x),
+            );
+        }
+        state.set_pane_surface(surface);
+        state.compose(106, 20).unwrap();
+        assert!(state.enter_copy_mode(&mut ClientShellInput::default()));
+        let screen = state.compose(106, 20).unwrap().frame;
+        (state, screen)
+    };
+    let (mut patched, screen) = new_state();
+    let (mut full, _) = new_state();
+    for state in [&mut patched, &mut full] {
+        let input = state.handle_input_bytes(b"l");
+        assert!(input.repaint && input.decoration_only);
+    }
+    let patch = patched
+        .decoration_patch(106, 20)
+        .expect("incremental copy cursor");
+    let expected = full.compose(106, 20).unwrap();
+    assert_eq!(
+        apply_composed_surface_patch(&screen, patch).unwrap(),
+        expected.frame
+    );
+    assert_eq!(
+        patched.retained_graphics_output().into_inline_bytes(),
+        expected.graphics.into_inline_bytes()
+    );
 }
 
 #[test]

@@ -9,6 +9,65 @@ use std::{
 
 pub(super) const REMOTE_BRIDGE_CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
 
+pub(crate) fn try_clone_file(
+    source: &std::fs::File,
+    destination: &std::path::Path,
+) -> std::io::Result<Option<std::fs::File>> {
+    let file = super::create_private_state_file(destination)?;
+    // SAFETY: both descriptors stay open; FICLONE takes the source fd by value.
+    if unsafe { libc::ioctl(file.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } == 0 {
+        return Ok(Some(file));
+    }
+    let error = std::io::Error::last_os_error();
+    if !clone_not_supported(&error) {
+        return Err(error);
+    }
+    drop(file);
+    std::fs::remove_file(destination)?;
+    Ok(None)
+}
+
+pub(crate) fn file_clone_alignment(file: &std::fs::File) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let alignment = file.metadata().ok()?.blksize();
+    alignment.is_power_of_two().then_some(alignment)
+}
+
+pub(crate) fn try_clone_file_range(
+    source: &std::fs::File,
+    destination: &std::fs::File,
+    source_offset: u64,
+    length: std::num::NonZeroU64,
+    destination_offset: u64,
+) -> std::io::Result<bool> {
+    match ghostty_vt::clone_file_range(
+        source.as_raw_fd(),
+        destination,
+        source_offset,
+        length,
+        destination_offset,
+    ) {
+        Ok(()) => Ok(true),
+        Err(error) if clone_not_supported(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn clone_not_supported(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EOPNOTSUPP
+                | libc::ENOTTY
+                | libc::ENOSYS
+                | libc::EXDEV
+                | libc::EINVAL
+                | libc::EPERM
+                | libc::EACCES
+        )
+    )
+}
+
 use super::{
     ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess, ShutdownProcessId, Signal,
 };
@@ -653,14 +712,69 @@ pub fn foreground_group_leader_job(process_group_id: u32) -> Option<ForegroundJo
     })
 }
 
+#[derive(Default)]
+pub(crate) struct ForegroundGroupFromPid {
+    file: Option<(u32, std::fs::File)>,
+    previous_field: [u8; 11],
+    previous_len: usize,
+    previous_group: Option<u32>,
+}
+
+impl ForegroundGroupFromPid {
+    pub(crate) fn sample(&mut self, pid: u32) -> Option<u32> {
+        use std::os::unix::fs::FileExt;
+
+        if self
+            .file
+            .as_ref()
+            .is_none_or(|(open_pid, _)| *open_pid != pid)
+        {
+            self.file = Some((pid, std::fs::File::open(format!("/proc/{pid}/stat")).ok()?));
+        }
+        let (_, file) = self.file.as_ref()?;
+        let mut buffer = [0; 512];
+        let len = file.read_at(&mut buffer, 0).ok()?;
+        let bytes = buffer.get(..len)?;
+        let field = foreground_group_stat_field(bytes)?;
+        if field != self.previous_field.get(..self.previous_len)? {
+            self.previous_field
+                .get_mut(..field.len())?
+                .copy_from_slice(field);
+            self.previous_len = field.len();
+            self.previous_group = std::str::from_utf8(field)
+                .ok()
+                .and_then(|field| field.parse::<u32>().ok())
+                .filter(|&group| group != 0);
+        }
+        self.previous_group
+    }
+}
+
+fn foreground_group_stat_field(stat: &[u8]) -> Option<&[u8]> {
+    // /proc/<pid>/stat: "pid (comm) state ppid pgrp session tty_nr tpgid ..."
+    // The command can itself contain spaces, parentheses and non-UTF-8 bytes.
+    let rest = stat.get(stat.iter().rposition(|&byte| byte == b')')? + 1..)?;
+    rest.split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty())
+        .nth(5)
+}
+
+#[cfg(test)]
+#[test]
+fn foreground_stat_uses_the_group_after_the_entire_command() {
+    assert_eq!(
+        foreground_group_stat_field(b"42 (hello \xff ) world) S 1 40 40 34816 403 0 88"),
+        Some(b"403".as_slice())
+    );
+    assert_eq!(
+        foreground_group_stat_field(b"42 (no-tty) S 1 40 40 0 -1"),
+        Some(b"-1".as_slice())
+    );
+    assert_eq!(foreground_group_stat_field(b"42 (missing) S 1 40 40"), None);
+}
+
 pub fn foreground_process_group_id(child_pid: u32) -> Option<u32> {
-    // /proc/<pid>/stat format: "pid (comm) state ppid pgrp session tty_nr tpgid ..."
-    // The (comm) field can contain spaces and parens, so we find the last ')' first.
-    let stat = std::fs::read_to_string(format!("/proc/{child_pid}/stat")).ok()?;
-    let rest = stat.get(stat.rfind(')')? + 2..)?;
-    // After (comm): state(0) ppid(1) pgrp(2) session(3) tty_nr(4) tpgid(5)
-    let tpgid: i32 = rest.split_whitespace().nth(5)?.parse().ok()?;
-    (tpgid > 0).then_some(tpgid as u32)
+    ForegroundGroupFromPid::default().sample(child_pid)
 }
 
 pub fn foreground_process_group_id_for_tty_fd(fd: RawFd) -> Option<u32> {

@@ -318,49 +318,27 @@ impl ClientShellState {
         })
     }
 
-    pub(super) fn render_link_hover(
-        &self,
-        frame: &mut FrameData,
-        occlusion: &mut crate::kitty_graphics::surface::Occlusion,
-    ) {
-        let Some(hover) = self
-            .link_hover
+    pub(super) fn link_hover_rects(&self, area: Rect) -> impl Iterator<Item = Rect> + '_ {
+        self.link_hover
             .as_ref()
             .filter(|hover| self.link_hover_target_current(&hover.target))
-        else {
-            return;
-        };
-        let rect = hover.target.inner_rect;
-        for region in &hover.regions {
-            let row = rect.y.saturating_add(region.row);
-            if row >= frame.height {
-                continue;
-            }
-            occlusion.cover(
-                Rect::new(
-                    rect.x.saturating_add(region.start_col),
-                    row,
-                    region
-                        .end_col
-                        .saturating_sub(region.start_col)
-                        .saturating_add(1),
-                    1,
-                )
-                .intersection(Rect::new(0, 0, frame.width, frame.height)),
-            );
-            for col in region.start_col..=region.end_col {
-                let col = rect.x.saturating_add(col);
-                if col >= frame.width {
-                    continue;
-                }
-                if let Some(cell) = frame
-                    .cells
-                    .get_mut(usize::from(row) * usize::from(frame.width) + usize::from(col))
-                {
-                    cell.modifier |= Modifier::UNDERLINED.bits();
-                }
-            }
-        }
+            .into_iter()
+            .flat_map(move |hover| {
+                hover.regions.iter().map(move |region| {
+                    let rect = hover.target.inner_rect;
+                    Rect::new(
+                        rect.x.saturating_add(region.start_col),
+                        rect.y.saturating_add(region.row),
+                        region
+                            .end_col
+                            .saturating_sub(region.start_col)
+                            .saturating_add(1),
+                        1,
+                    )
+                    .intersection(area)
+                })
+            })
+            .filter(|rect| !rect.is_empty())
     }
 }
 

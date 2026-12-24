@@ -1244,14 +1244,11 @@ pub const Resize = struct {
     };
 };
 
-/// Resize
-/// TODO: docs
+/// Resize the page list, optionally reflowing text on column changes.
 pub fn resize(self: *PageList, opts: Resize) Allocator.Error!void {
     defer self.assertIntegrity();
 
-    // Resizing forces all nodes to be decompressed today so we need to
-    // reschedule compression.
-    // TODO(mitchellh): Deferred reflow on non-viewport/non-active pages.
+    // Resizing can restore pages or change the cold-history boundary.
     self.page_compression.reset();
     self.page_compression.markActivity();
 
@@ -1390,54 +1387,34 @@ fn resizeCols(
         if (c.untrack) self.untrackPin(c.tracked_pin);
     };
 
-    // Update our cols. We have to do this early because grow() that we
-    // may call below relies on this to calculate the proper page size, but
-    // after preserved_cursor so that the cursor pin can resolve coordinates in
-    // the old active coordinate space.
+    const active_node = self.getTopLeft(.active).node;
+    const cursor_pin = if (preserved_cursor) |c| c.tracked_pin else null;
+    const cursor_node = if (cursor_pin) |p| p.node else null;
+
+    // Line-limit pruning removes whole pages, so retain the original page
+    // packing when an explicit limit might make that visible.
+    const reuse = (if (builtin.is_test) test_reuse_pages else true) and
+        active_node != self.pages.first.? and
+        self.limits.lines.explicit == std.math.maxInt(usize);
+    const capacity_cols = if (reuse and cols > self.cols and cols - self.cols <= 8)
+        @min(cols +| (8 - cols % 8), cols +| (cols / 8))
+    else
+        cols;
+
+    // Allocate the initial writable row without reading the oldest page.
+    var source = self.pages.first;
+    const first_page = source.?.metadata();
+    const cap = reflowCapacity(first_page, cols, capacity_cols, first_page.size.rows);
+    const first_rewritten_node = try self.createPage(.{ .cap = cap });
+    first_rewritten_node.page().size = .{ .cols = cols, .rows = 1 };
+
+    // We need the new width for grow() and for destination pages, but
+    // preserved_cursor above resolved the cursor in the old grid.
     self.cols = cols;
-
-    // Create the first node that contains our reflow.
-    const first_rewritten_node = node: {
-        const page = self.pages.first.?.page();
-        const cap = page.capacity.adjust(
-            .{ .cols = cols },
-        ) catch |err| err: {
-            comptime assert(@TypeOf(err) == error{OutOfMemory});
-
-            // We verify all maxed out page layouts work.
-            var cap = page.capacity;
-            cap.cols = cols;
-
-            // We're growing columns so we can only get less rows so use
-            // the lesser of our capacity and size so we minimize wasted
-            // rows.
-            cap.rows = @min(page.size.rows, cap.rows);
-            break :err cap;
-        };
-
-        const node = try self.createPage(.{ .cap = cap });
-        node.page().size.rows = 1;
-        break :node node;
+    errdefer while (source) |node| {
+        source = node.next;
+        self.destroyNode(node);
     };
-
-    // We need to grab our rowIterator now before we rewrite our
-    // linked list below.
-    var it = self.rowIterator(
-        .right_down,
-        .{ .screen = .{} },
-        null,
-    );
-    errdefer {
-        // If an error occurs, we're in a pretty disastrous broken state,
-        // but we should still try to clean up our leaked memory. Free
-        // any of the remaining orphaned pages from before. If we reflowed
-        // successfully this will be null.
-        var node_: ?*Node = if (it.chunk) |chunk| chunk.node else null;
-        while (node_) |node| {
-            node_ = node.next;
-            self.destroyNode(node);
-        }
-    }
 
     // Reflowed source pages are stashed for reuse as destination
     // pages (see recycle_node). Whether we succeed or fail, a stashed
@@ -1452,37 +1429,53 @@ fn resizeCols(
     self.pages.first = first_rewritten_node;
     self.pages.last = first_rewritten_node;
 
-    // Reflow all our rows.
     {
         var reflow_cursor: ReflowCursor = .init(first_rewritten_node);
-        while (it.next()) |row| {
-            try reflow_cursor.reflowRow(
+        var reuse_history = reuse;
+        var later_cursor = cursor_node != null;
+        var reuse_waste: u64 = 0;
+        while (source) |node| {
+            const next = node.next;
+            if (node == active_node) reuse_history = false;
+            if (node == cursor_node) later_cursor = false;
+            if (reuse_history and node != cursor_node and try reflow_cursor.reusePage(
                 self,
-                row,
-                if (preserved_cursor) |c| c.tracked_pin else null,
-            );
+                node,
+                later_cursor,
+                capacity_cols,
+                &reuse_waste,
+            )) {
+                source = next;
+                continue;
+            }
 
-            // Once we're done reflowing a page, we're done with it, so
-            // make it available for reuse (or destroy it). Making it
-            // immediately available frees memory and makes it more
-            // likely in memory constrained environments that the next
-            // reflow will work.
-            if (row.y == row.node.rows() - 1) destroy_node: {
-                if (self.recycle_node != null or
-                    row.node.owned != .pool or
-                    row.node.data != .resident)
-                {
-                    self.destroyNode(row.node);
-                    break :destroy_node;
-                }
-
-                self.recycle_node = row.node;
+            // Reflow this page, then make its storage available for subsequent
+            // destination pages without retaining the entire original list.
+            for (0..node.rows()) |y| {
+                try reflow_cursor.reflowRow(
+                    self,
+                    .{ .node = node, .y = @intCast(y) },
+                    cursor_pin,
+                    capacity_cols,
+                );
+            }
+            source = next;
+            if (self.recycle_node == null and node.owned == .pool) {
+                assert(node.data == .resident);
+                self.recycle_node = node;
+            } else {
+                self.destroyNode(node);
             }
         }
 
-        // At the end of the reflow, setup our total row cache
-        // log.warn("total old={} new={}", .{ self.total_rows, reflow_cursor.total_rows });
         self.total_rows = reflow_cursor.total_rows;
+    }
+
+    // Row-wise reflow already put its pins in range. The only adjustment
+    // required for pins in moved pages is an X clamp. Do it in one pass,
+    // without reading any of the pages these pins point into.
+    if (reuse) {
+        for (self.tracked_pins.keys()) |p| p.x = @min(p.x, cols - 1);
     }
 
     // If our total rows is less than our active rows, we need to grow.
@@ -1546,6 +1539,30 @@ fn resizeCols(
     }
 }
 
+/// Tests compare page moves against reflowing every row.
+pub var test_reuse_pages: if (builtin.is_test) bool else void =
+    if (builtin.is_test) true else {};
+
+fn reflowCapacity(
+    src: *const Page,
+    cols: size.CellCountInt,
+    capacity_cols: size.CellCountInt,
+    max_rows_on_failure: size.CellCountInt,
+) Capacity {
+    // Modest column headroom absorbs subsequent drag steps without expanding
+    // the allocation. Don't carry it forward on a shrink.
+    if (capacity_cols > cols and src.capacity.cols < cols) {
+        if (src.capacity.adjust(.{ .cols = capacity_cols })) |cap| return cap else |_| {}
+    }
+
+    return src.capacity.adjust(.{ .cols = cols }) catch cap: {
+        var cap = src.capacity;
+        cap.cols = cols;
+        cap.rows = @min(src.size.rows, max_rows_on_failure);
+        break :cap cap;
+    };
+}
+
 // We use a cursor to track where we are in the src/dst. This is very
 // similar to Screen.Cursor, so see that for docs on individual fields.
 // We don't use a Screen because we don't need all the same data and we
@@ -1554,6 +1571,9 @@ const ReflowCursor = struct {
     x: size.CellCountInt,
     y: size.CellCountInt,
     pending_wrap: bool,
+    /// A moved page is a closed destination: page and row pointers are
+    /// unusable until the next write creates a new resident page.
+    sealed: bool = false,
     node: *List.Node,
     page: *pagepkg.Page,
     page_row: *pagepkg.Row,
@@ -1615,12 +1635,91 @@ const ReflowCursor = struct {
         };
     }
 
+    /// Move an unchanged history page into the destination list. A later
+    /// cursor guarantees that reflow would eventually emit even the blank
+    /// rows at its end. Without that guarantee, require content on the last
+    /// row or leave blank-row deferral to row-wise reflow.
+    noinline fn reusePage(
+        self: *ReflowCursor,
+        list: *PageList,
+        node: *Node,
+        later_cursor: bool,
+        capacity_cols: size.CellCountInt,
+        waste_so_far: *u64,
+    ) Allocator.Error!bool {
+        const page = node.metadata();
+        const cols = list.cols;
+        if (cols > page.capacity.cols) return false;
+
+        const fresh = !self.sealed and self.total_rows == 1 and
+            self.x == 0 and !self.pending_wrap and self.new_rows == 0 and
+            self.page_row.semantic_prompt == .none;
+        if (!fresh and self.new_rows == 0) return false;
+
+        const summary = (switch (node.data) {
+            .compressed => |*compressed| compressed.reflow_summary,
+            .resident => page.reflowSummary(),
+        }) orelse return false;
+        if (summary.min_cols > cols or
+            (!later_cursor and !summary.last_row_has_content)) return false;
+
+        // Deferred rows ahead of this page become interior blanks. The last
+        // deferred row is the first row of the page we're about to append.
+        if (self.new_rows > 1) {
+            const cap = reflowCapacity(page, cols, capacity_cols, std_capacity.rows);
+            while (self.new_rows > 1) : (self.new_rows -= 1) {
+                try self.cursorScrollOrNewPage(list, cap);
+            }
+        }
+
+        const total = if (fresh) 0 else self.total_rows;
+        const spare_previous = if (fresh or self.sealed) 0 else
+            @as(u64, self.page.capacity.rows) * self.page.capacity.cols -
+                @as(u64, self.page.size.rows) * cols;
+        const spare_current = @as(u64, page.capacity.rows) * page.capacity.cols -
+            @as(u64, page.size.rows) * cols;
+        const waste = waste_so_far.* + spare_previous + spare_current;
+        if (waste > (@as(u64, total) + page.size.rows) * cols / 4) return false;
+        waste_so_far.* = waste;
+
+        list.pages.append(node);
+        if (fresh) {
+            list.pages.remove(self.node);
+            list.destroyNode(self.node);
+        }
+
+        list.invalidateNodeLayout(node);
+        const dst = switch (node.data) {
+            .resident => |*resident| resident,
+            .compressed => |*compressed| &compressed.page,
+        };
+        dst.size.cols = cols;
+        dst.dirty = true;
+
+        self.* = .{
+            .x = 0,
+            .y = undefined,
+            .pending_wrap = false,
+            .sealed = true,
+            .node = node,
+            .page = undefined,
+            .page_row = undefined,
+            .page_cell = undefined,
+            .new_rows = 1,
+            .total_rows = total + node.rows(),
+            .style_cache = .invalid,
+            .cap_memo = null,
+        };
+        return true;
+    }
+
     /// Reflow the provided row in to this cursor.
     fn reflowRow(
         self: *ReflowCursor,
         list: *PageList,
         row: Pin,
         cursor_pin: ?*Pin,
+        capacity_cols: size.CellCountInt,
     ) Allocator.Error!void {
         const src_page: *Page = row.node.page();
         const src_row = row.rowAndCell().row;
@@ -1659,12 +1758,11 @@ const ReflowCursor = struct {
 
                 if (cursor_pin != null and p == cursor_pin.?) continue;
 
-                // If this pin is in the blanks on the right and past the end
-                // of the dst col width then we move it to the end of the dst
-                // col width instead.
+                // A hard break starts at column zero, even when the cursor
+                // still points into the previous row pending a scroll.
                 if (p.x >= cols_len) p.x = @min(
                     p.x,
-                    self.page.size.cols - 1 - self.x,
+                    list.cols - 1 - (if (self.new_rows == 0) self.x else 0),
                 );
 
                 // We increase our col len to at least include this pin.
@@ -1702,8 +1800,8 @@ const ReflowCursor = struct {
         const cap: Capacity = if (self.cap_memo) |memo| cap: {
             if (memo.src_page == src_page) break :cap memo.cap;
             // Source page changed, fall through to recompute.
-            break :cap self.computeAndMemoizeCap(src_page);
-        } else self.computeAndMemoizeCap(src_page);
+            break :cap self.computeAndMemoizeCap(src_page, list.cols, capacity_cols);
+        } else self.computeAndMemoizeCap(src_page, list.cols, capacity_cols);
 
         // Our row isn't blank, write any new rows we deferred.
         while (self.new_rows > 0) {
@@ -1821,19 +1919,10 @@ const ReflowCursor = struct {
     fn computeAndMemoizeCap(
         self: *ReflowCursor,
         src_page: *const Page,
+        cols: size.CellCountInt,
+        capacity_cols: size.CellCountInt,
     ) Capacity {
-        const cap = src_page.capacity.adjust(
-            .{ .cols = self.page.size.cols },
-        ) catch |err| err: {
-            comptime assert(@TypeOf(err) == error{OutOfMemory});
-
-            var cap = src_page.capacity;
-            cap.cols = self.page.size.cols;
-            // We're already a non-standard page. We don't want to
-            // inherit a massive set of rows, so cap it at our std size.
-            cap.rows = @min(src_page.size.rows, std_capacity.rows);
-            break :err cap;
-        };
+        const cap = reflowCapacity(src_page, cols, capacity_cols, std_capacity.rows);
 
         self.cap_memo = .{ .src_page = src_page, .cap = cap };
         return cap;
@@ -2488,11 +2577,9 @@ const ReflowCursor = struct {
     ///
     /// Asserts that the cursor is on the final row of the page.
     ///
-    /// Expects that the provided capacity is sufficient to copy
-    /// the row.
-    ///
-    /// If this is the only row in the page, the page is removed
-    /// from the list after cloning the row.
+    /// The source row can contain data gathered from several source pages,
+    /// so the new page must be able to grow beyond the requested capacity.
+    /// The old row remains in place until the clone succeeds.
     fn moveLastRowToNewPage(
         self: *ReflowCursor,
         list: *PageList,
@@ -2506,40 +2593,53 @@ const ReflowCursor = struct {
         const old_row = self.page_row;
         const old_x = self.x;
 
-        // Our total row count never changes, because we're removing one
-        // row from the last page and moving it into a new page.
-        const old_total_rows = self.total_rows;
-        defer self.total_rows = old_total_rows;
+        var new_cap = cap;
+        inline for (comptime std.meta.tags(IncreaseCapacity)) |dim| {
+            const field = @tagName(dim);
+            @field(new_cap, field) = @max(@field(new_cap, field), @field(old_page.capacity, field));
+        }
 
-        try self.cursorNewPage(list, cap);
-        assert(self.node != old_node);
-        assert(self.y == 0);
+        const new_node = while (true) {
+            if (Page.layout(new_cap).total_size > size.max_page_size) new_cap.rows = 1;
+            if (Page.layout(new_cap).total_size > size.max_page_size) return error.OutOfMemory;
 
-        // We have no cleanup for our old state from here on out. No failures!
-        errdefer comptime unreachable;
+            const node = try list.createPage(.{ .cap = new_cap });
+            const page = node.page();
+            page.size = .{ .cols = list.cols, .rows = 1 };
+            page.cloneRowFrom(old_page, &page.rows.ptr(page.memory)[0], old_row) catch |err| {
+                list.destroyNode(node);
 
-        // Restore the x position of the cursor.
-        self.cursorAbsolute(old_x, 0);
-
-        // Copy our old data. This should NOT fail because we have the
-        // capacity of the old page which already fits the data we requested.
-        self.page.cloneRowFrom(
-            old_page,
-            self.page_row,
-            old_row,
-        ) catch |err| {
-            log.err(
-                "error cloning single row for moveLastRowToNewPage err={}",
-                .{err},
-            );
-            @panic("unexpected copy row failure");
+                // Bitmap allocator runs cannot span words. The row can pack
+                // differently in isolation even with the old page's capacity.
+                const dim = IncreaseCapacity.forCloneError(err) orelse return error.OutOfMemory;
+                switch (dim) {
+                    inline else => |tag| {
+                        const field = @tagName(tag);
+                        const old = @field(new_cap, field);
+                        const defaults: Capacity = .{ .cols = 0, .rows = 0 };
+                        const grown = if (old == 0) @field(defaults, field) else old *| 2;
+                        if (grown == old) return error.OutOfMemory;
+                        @field(new_cap, field) = grown;
+                    },
+                }
+                continue;
+            };
+            break node;
         };
+
+        const old_total_rows = self.total_rows;
+        const new_rows = self.new_rows;
+        list.pages.insertAfter(old_node, new_node);
+        self.* = .init(new_node);
+        self.total_rows = old_total_rows;
+        self.new_rows = new_rows;
+        self.cursorAbsolute(old_x, 0);
 
         // Move any tracked pins from that last row into this new node.
         {
             const pin_keys = list.tracked_pins.keys();
             for (pin_keys) |p| {
-                if (p.node.page() != old_page or
+                if (p.node != old_node or
                     p.y != old_page.size.rows - 1) continue;
 
                 p.node = self.node;
@@ -2680,7 +2780,7 @@ const ReflowCursor = struct {
 
         const node = try list.createPage(.{ .cap = cap });
         errdefer comptime unreachable;
-        node.page().size.rows = 1;
+        node.page().size = .{ .cols = list.cols, .rows = 1 };
         list.pages.insertAfter(self.node, node);
 
         self.* = .init(node);
@@ -2700,7 +2800,7 @@ const ReflowCursor = struct {
         const new_total_rows: usize = self.total_rows + 1;
         defer self.total_rows = new_total_rows;
 
-        if (self.bottom()) {
+        if (self.sealed or self.bottom()) {
             try self.cursorNewPage(list, cap);
         } else {
             self.cursorScroll();
@@ -3004,33 +3104,31 @@ fn resizeWithoutReflowGrowCols(
             page.size.rows,
         );
 
+        const prev_start = prev_page.size.rows;
         const src_rows = page.rows.ptr(page.memory)[0..len];
-        const dst_rows = prev_page.rows.ptr(prev_page.memory)[prev_page.size.rows..];
+        const dst_rows = prev_page.rows.ptr(prev_page.memory)[prev_start..];
         for (dst_rows, src_rows) |*dst_row, *src_row| {
             prev_page.size.rows += 1;
-            copied += 1;
             prev_page.cloneRowFrom(
                 page,
                 dst_row,
                 src_row,
             ) catch {
-                // If an error happens, we undo our row copy and break out
-                // into creating a new page.
+                // Retire the partially cloned row, but remap pins into all
+                // preceding rows that were copied successfully.
+                prev_page.resetRow(dst_row);
                 prev_page.size.rows -= 1;
-                copied -= 1;
-                break :prev;
+                break;
             };
+            copied += 1;
         }
 
-        assert(copied == len);
         assert(prev_page.size.rows <= prev_page.capacity.rows);
-
-        // Remap any tracked pins that pointed to rows we just copied to prev.
         const pin_keys = self.tracked_pins.keys();
         for (pin_keys) |p| {
-            if (p.node != chunk.node or p.y >= len) continue;
+            if (p.node != chunk.node or p.y >= copied) continue;
             p.node = prev_node;
-            p.y += prev_page.size.rows - len;
+            p.y += prev_start;
         }
     }
 
@@ -3982,20 +4080,14 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
 
     // Slower path: we have no space, we need to allocate a new page.
 
-    // Get the layout first so our failable work is done early.
-    // We'll need this for both paths.
-    const cap = initialCapacity(self.cols);
+    const layout = continuationLayout(self.cols, last.pageIfResident());
+    const pooled = layout.total_size <= std_size;
 
-    // If allocation would exceed our max size, we prune the first page.
-    // We don't need to reallocate because we can simply reuse that first
-    // page.
-    //
-    // We only take this path if we have more than one page since pruning
-    // reuses the popped page. It is possible to have a single page and
-    // exceed the max size if that page was adjusted to be larger after
-    // initial allocation.
-    if (self.pages.first != null and
-        self.pages.first != self.pages.last and
+    // Admit the next page at the same threshold as an ordinary page that
+    // grows after allocation. Once created, it counts at its full size
+    // toward the next prune. Charging the hint up front could discard a
+    // history page earlier solely because its successor grew sooner.
+    if (self.pages.first != self.pages.last and
         self.page_size + PagePool.item_size > self.limits.max(.bytes))
     prune: {
         const first = self.pages.popFirst().?;
@@ -4042,26 +4134,20 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
         }
         self.viewport_pin.garbage = false;
 
-        switch (first.owned) {
-            // Pool-owned pages are reused below.
-            .pool => {},
-
-            // Heap-owned pages can't be reused because they may be
-            // any size (larger or smaller than a standard page), so
-            // just destroy them.
-            .heap => {
-                self.destroyNode(first);
-                break :prune;
-            },
+        if (!pooled or first.owned == .heap) {
+            self.destroyNode(first);
+            break :prune;
         }
 
         // Reset our memory
         const buf = first.restore(.discard).memory;
         @memset(buf, 0);
         assert(buf.len <= std_size);
+        const item: *align(std.heap.page_size_min) [std_size]u8 =
+            @ptrCast(@alignCast(buf.ptr));
 
         // Initialize our new page and reinsert it as the last
-        first.data = .{ .resident = .initBuf(.init(buf), Page.layout(cap)) };
+        first.data = .{ .resident = .initBuf(.init(item), layout) };
         const page = first.page();
         page.size.rows = 1;
         self.pages.insertAfter(last, first);
@@ -4086,15 +4172,13 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
     }
 
     // We need to allocate a new memory buffer.
-    const next_node = try self.createPage(.{ .cap = cap });
+    const next_node = try self.createPage(.{ .cap = layout.capacity });
     // we don't errdefer this because we've added it to the linked
     // list and its fine to have dangling unused pages.
     self.pages.append(next_node);
     const page = next_node.page();
     page.size.rows = 1;
 
-    // We should never be more than our max size here because we've
-    // verified the case above.
     page.assertIntegrity();
 
     // Record the increased row count
@@ -4104,6 +4188,31 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
     // active-boundary page wholly historical.
     self.limits.enforce(self, .lines);
     return next_node;
+}
+
+fn continuationLayout(cols: size.CellCountInt, tail: ?*const Page) Page.Layout {
+    const initial = initialCapacity(cols);
+    var hinted = if (tail) |page| page.continuationCapacity(initial) else initial;
+    const layout = Page.layout(hinted);
+    if (layout.total_size <= std_size) return layout;
+    // An unusually large page should not reserve that much speculative
+    // space in its successor. The regular growth path can still reach it.
+    const ordinary = Page.layout(initial);
+    if (layout.total_size > @min(size.max_page_size, @as(u64, ordinary.total_size) * 4)) return ordinary;
+
+    // Prefer a pooled layout only if nearly all ordinary rows fit and
+    // it retains at least as many rows per byte as the grown layout.
+    const metadata = Page.MetaLayout.init(hinted).total_size;
+    if (metadata >= std_size) return layout;
+    const row_bytes = @sizeOf(Row) + @as(usize, cols) * @sizeOf(pagepkg.Cell);
+    hinted.rows = @intCast(@min(initial.rows, (std_size - metadata) / row_bytes));
+    while (@as(u32, hinted.rows) * 100 >= @as(u32, initial.rows) * 97) : (hinted.rows -= 1) {
+        const candidate = Page.layout(hinted);
+        if (candidate.total_size > std_size) continue;
+        if (@as(u64, hinted.rows) * layout.total_size < @as(u64, initial.rows) * std_size) break;
+        return candidate;
+    }
+    return layout;
 }
 
 /// Possible dimensions to increase capacity for.

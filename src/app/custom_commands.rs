@@ -52,6 +52,20 @@ impl App {
         self.client_shell_keybindings_profile.as_deref()
     }
 
+    pub(crate) fn client_shell_commands_match(
+        &self,
+        commands: &[crate::protocol::ClientShellCommand],
+    ) -> bool {
+        // The immutable registry creates fresh ids on every replacement.
+        self.endpoint_commands.entries.len() == commands.len()
+            && self
+                .endpoint_commands
+                .entries
+                .first()
+                .map(|entry| &entry.id)
+                == commands.first().map(|command| &command.command_id)
+    }
+
     pub(crate) fn client_shell_command_manifest(&self) -> Vec<crate::protocol::ClientShellCommand> {
         self.endpoint_commands
             .entries

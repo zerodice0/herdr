@@ -27,6 +27,8 @@ use std::sync::{Arc, Mutex, Once, OnceLock};
 use crate::pane_graphics_files::OwnedExport;
 #[cfg(target_os = "linux")]
 mod native_image_sources;
+#[cfg(target_os = "linux")]
+pub use native_image_sources::clone_file_range;
 mod native_source;
 pub mod pane_graphics_files;
 
@@ -366,7 +368,7 @@ pub struct RenderCursor {
     pub visual_style: CursorVisualStyle,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct RgbColor {
     pub r: u8,
     pub g: u8,
@@ -389,13 +391,13 @@ pub fn default_palette() -> [RgbColor; 256] {
     palette.map(Into::into)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CellColor {
     Palette(u8),
     Rgb(RgbColor),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct CellStyle {
     pub fg_color: Option<CellColor>,
     pub bg_color: Option<CellColor>,
@@ -479,6 +481,23 @@ pub struct ScreenTextRow {
     pub cells: Vec<ScreenTextCell>,
     pub soft_wrapped: bool,
     pub wrap_continuation: bool,
+}
+
+pub struct ScreenTextCells<'a> {
+    grid_ref: ffi::GhosttyGridRef,
+    cols: u16,
+    graphemes: &'a mut Vec<u32>,
+}
+
+impl ScreenTextCells<'_> {
+    pub fn visit(mut self, mut visit: impl FnMut(u16, CellWide, &[u32])) -> Result<(), Error> {
+        for col in 0..self.cols {
+            self.grid_ref.x = col;
+            let wide = grid_ref_text_into(&self.grid_ref, self.graphemes)?;
+            visit(col, wide, self.graphemes);
+        }
+        Ok(())
+    }
 }
 
 impl CellWide {
@@ -850,6 +869,7 @@ pub struct Terminal {
     max_scrollback: usize,
     #[cfg(windows)]
     tracked_row: ffi::GhosttyTrackedGridRef,
+    search_anchor: ffi::GhosttyTrackedGridRef,
     callback_state: Box<TerminalCallbackState>,
     kitty_fingerprints: Mutex<HashMap<u32, KittyImageFingerprintEntry>>,
     kitty_empty_generation: Cell<Option<u64>>,
@@ -869,6 +889,7 @@ impl Terminal {
             max_scrollback,
             #[cfg(windows)]
             tracked_row: ptr::null_mut(),
+            search_anchor: ptr::null_mut(),
             callback_state: Box::new(TerminalCallbackState {
                 size_report: ffi::GhosttySizeReportSize {
                     rows,
@@ -1056,6 +1077,8 @@ impl Terminal {
             cell_width: cell_width_px,
             cell_height: cell_height_px,
         };
+        // Invalidate even on a failed resize: libghostty can fail after partially reflowing.
+        self.clear_search_anchor();
         // SAFETY: self.raw is valid and sizes are plain values.
         unsafe {
             ffi::ghostty_terminal_resize(
@@ -1069,6 +1092,11 @@ impl Terminal {
         }
         self.callback_state.size_report = size_report;
         Ok(())
+    }
+
+    pub fn resize_preserves_bottom_text(&self, cols: u16, rows: u16) -> bool {
+        // SAFETY: the terminal handle is live and owned by this wrapper.
+        unsafe { ffi::ghostty_terminal_resize_preserves_bottom_text(self.raw, cols, rows) }
     }
 
     pub fn enable_kitty_graphics(&mut self) -> Result<(), Error> {
@@ -1281,6 +1309,66 @@ impl Terminal {
         (result == ffi::GhosttyResult_GHOSTTY_SUCCESS).then_some(point.y as usize)
     }
 
+    /// Track the last immutable history row. A nonzero column distinguishes an
+    /// erased pin remapped to the top-left from a surviving pin at row zero.
+    pub fn set_search_anchor(&mut self, row: u32, col: u16) {
+        let target = ghostty_screen_point(col, row);
+        // SAFETY: the terminal owns this tracked slot and serializes its access.
+        let result = unsafe {
+            if self.search_anchor.is_null() {
+                ffi::ghostty_terminal_grid_ref_track(self.raw, target, &mut self.search_anchor)
+            } else {
+                ffi::ghostty_tracked_grid_ref_set(self.search_anchor, self.raw, target)
+            }
+        };
+        if result != ffi::GhosttyResult_GHOSTTY_SUCCESS {
+            self.clear_search_anchor();
+        }
+    }
+
+    /// Returns the screen row and whether future lookups can use the active page.
+    pub fn search_anchor_row(&self, active_start: u32, col: u16) -> Option<(u32, bool)> {
+        let mut grid_ref = ffi::GhosttyGridRef {
+            size: mem::size_of::<ffi::GhosttyGridRef>(),
+            ..Default::default()
+        };
+        // SAFETY: both the tracked handle and its owner are held by this terminal.
+        unsafe {
+            ffi::ghostty_tracked_grid_ref_snapshot(self.search_anchor, &mut grid_ref)
+                .into_result()
+                .ok()?;
+        }
+        if grid_ref.x != col {
+            return None;
+        }
+        let active = self.grid_ref(active_grid_point(0, 0)).ok()?;
+        if active.node == grid_ref.node {
+            let row = active_start.checked_sub(u32::from(active.y.checked_sub(grid_ref.y)?))?;
+            return Some((row, true));
+        }
+        let mut point = ffi::GhosttyPointCoordinate::default();
+        unsafe {
+            ffi::ghostty_tracked_grid_ref_point(
+                self.search_anchor,
+                ffi::GhosttyPointTag_GHOSTTY_POINT_TAG_SCREEN,
+                &mut point,
+            )
+            .into_result()
+            .ok()?;
+        }
+        Some((point.y, false))
+    }
+
+    pub fn clear_search_anchor(&mut self) {
+        // SAFETY: the slot is the only owner; the C API accepts a null handle.
+        unsafe {
+            ffi::ghostty_tracked_grid_ref_free(mem::replace(
+                &mut self.search_anchor,
+                ptr::null_mut(),
+            ));
+        }
+    }
+
     pub fn screen_cell(&self, x: u16, y: u32) -> Result<(CellWide, Vec<u32>), Error> {
         let grid_ref = self.grid_ref(ghostty_screen_point(x, y))?;
         let wide = grid_ref_wide(&grid_ref)?;
@@ -1303,8 +1391,8 @@ impl Terminal {
         if row as usize >= self.total_rows()? {
             return Ok(());
         }
-        let cols = self.cols()?;
         let mut grid_ref = self.grid_ref(ghostty_screen_point(0, row))?;
+        let cols = self.cols()?;
         let mut graphemes = Vec::new();
         for x in 0..cols {
             grid_ref.x = x;
@@ -1321,30 +1409,102 @@ impl Terminal {
     ) -> Result<Vec<ScreenTextRow>, Error> {
         let total_rows = self.total_rows()?;
         let start_row = start_row.min(total_rows);
-        let end_row_exclusive = end_row_exclusive.min(total_rows).max(start_row);
-        let cols = self.cols()?;
-        let mut rows = Vec::with_capacity(end_row_exclusive.saturating_sub(start_row));
-        for y in start_row..end_row_exclusive {
-            let Some(y) = u32::try_from(y).ok() else {
-                break;
-            };
-            let mut grid_ref = self.grid_ref(ghostty_screen_point(0, y))?;
-            let (soft_wrapped, wrap_continuation) = grid_ref_wrap_state(&grid_ref)?;
-            let mut cells = Vec::with_capacity(usize::from(cols));
-            for x in 0..cols {
-                grid_ref.x = x;
-                cells.push(ScreenTextCell {
-                    wide: grid_ref_wide(&grid_ref)?,
-                    graphemes: grid_ref_graphemes(&grid_ref)?,
+        let end_row = end_row_exclusive.min(total_rows).max(start_row);
+        let mut rows = Vec::with_capacity(end_row - start_row);
+        self.visit_screen_text_rows(
+            start_row,
+            end_row,
+            |_, soft_wrapped, wrap_continuation, row| {
+                let mut cells = Vec::with_capacity(usize::from(row.cols));
+                row.visit(|_, wide, graphemes| {
+                    cells.push(ScreenTextCell {
+                        wide,
+                        graphemes: graphemes.to_vec(),
+                    })
+                })?;
+                rows.push(ScreenTextRow {
+                    cells,
+                    soft_wrapped,
+                    wrap_continuation,
                 });
-            }
-            rows.push(ScreenTextRow {
-                cells,
-                soft_wrapped,
-                wrap_continuation,
-            });
-        }
+                Ok(())
+            },
+        )?;
         Ok(rows)
+    }
+
+    /// Walk a range in page order, borrowing cell text until each callback returns.
+    pub fn visit_screen_text_rows(
+        &self,
+        start: usize,
+        end: usize,
+        mut visit: impl FnMut(u32, bool, bool, ScreenTextCells<'_>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if start >= end {
+            return Ok(());
+        }
+        let cols = self.cols()?;
+        let active_start = self.scrollback_rows()?;
+        let last_col = cols - 1;
+        let active = self.grid_ref(active_grid_point(last_col, 0))?;
+        let grid_at = |row: usize| {
+            if let Some(relative) = row.checked_sub(active_start) {
+                self.grid_ref(active_grid_point(last_col, relative as u32))
+            } else if active_start - row <= usize::from(active.y) {
+                let mut grid_ref = active;
+                grid_ref.y -= (active_start - row) as u16;
+                Ok(grid_ref)
+            } else {
+                self.grid_ref(ghostty_screen_point(last_col, row as u32))
+            }
+        };
+        let end = end.min(self.total_rows()?).min(u32::MAX as usize);
+        let mut row = start;
+        let mut graphemes = Vec::new();
+        while row < end {
+            let mut grid_ref = grid_at(row)?;
+            // The C grid ref exposes its page and in-page row. Probe the
+            // boundary using resolved refs rather than dereferencing the node.
+            let mut same = row;
+            let mut other = end.min(row.saturating_add(usize::from(u16::MAX - grid_ref.y) + 1));
+            let mut step = 64;
+            while same + 1 < other {
+                let probe = row.saturating_add(step).min(other - 1);
+                if grid_at(probe)?.node != grid_ref.node {
+                    other = probe;
+                    break;
+                }
+                same = probe;
+                step *= 2;
+            }
+            while same + 1 < other {
+                let probe = same + (other - same) / 2;
+                if grid_at(probe)?.node == grid_ref.node {
+                    same = probe;
+                } else {
+                    other = probe;
+                }
+            }
+            let page_start = row;
+            let page_y = grid_ref.y;
+            while row < other {
+                grid_ref.x = 0;
+                grid_ref.y = page_y + (row - page_start) as u16;
+                let (soft_wrapped, wrap_continuation) = grid_ref_wrap_state(&grid_ref)?;
+                visit(
+                    row as u32,
+                    soft_wrapped,
+                    wrap_continuation,
+                    ScreenTextCells {
+                        grid_ref,
+                        cols,
+                        graphemes: &mut graphemes,
+                    },
+                )?;
+                row += 1;
+            }
+        }
+        Ok(())
     }
 
     fn viewport_graphemes_and_style(&self, x: u16, y: u32) -> Result<(Vec<u32>, CellStyle), Error> {
@@ -1585,6 +1745,20 @@ impl Terminal {
             rectangle,
             FormatterFormat::Vt,
             false,
+            true,
+        )
+    }
+
+    pub fn read_text_active(&self) -> Result<String, Error> {
+        self.read_formatted_selection(
+            active_grid_point(0, 0),
+            active_grid_point(
+                self.cols()?.saturating_sub(1),
+                u32::from(self.rows()?.saturating_sub(1)),
+            ),
+            false,
+            FormatterFormat::Plain,
+            true,
             true,
         )
     }
@@ -2304,6 +2478,7 @@ unsafe impl Send for Terminal {}
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        self.clear_search_anchor();
         // SAFETY: freeing a null or live handle is allowed by the C API.
         unsafe {
             #[cfg(windows)]
@@ -2316,6 +2491,15 @@ impl Drop for Terminal {
 fn ghostty_viewport_point(x: u16, y: u32) -> ffi::GhosttyPoint {
     ffi::GhosttyPoint {
         tag: ffi::GhosttyPointTag_GHOSTTY_POINT_TAG_VIEWPORT,
+        value: ffi::GhosttyPointValue {
+            coordinate: ffi::GhosttyPointCoordinate { x, y },
+        },
+    }
+}
+
+fn active_grid_point(x: u16, y: u32) -> ffi::GhosttyPoint {
+    ffi::GhosttyPoint {
+        tag: ffi::GhosttyPointTag_GHOSTTY_POINT_TAG_ACTIVE,
         value: ffi::GhosttyPointValue {
             coordinate: ffi::GhosttyPointCoordinate { x, y },
         },
@@ -2388,7 +2572,15 @@ fn grid_ref_text_into(
     unsafe {
         ffi::ghostty_grid_ref_cell(grid_ref, &mut raw).into_result()?;
     }
-    if raw & CELL_PRESENTATION_BITS == 0 {
+    // In our vendored layout the tag/content occupy bits 0..26, and width
+    // occupies 42..44. Styles, links and other metadata do not affect text.
+    const TEXT_BITS: u64 = ((1 << 26) - 1) | (3 << 42);
+    let text = raw & TEXT_BITS;
+    if text & !(0x7f << 2) == 0 {
+        let ascii = (text >> 2) as u32;
+        if ascii != 0 {
+            graphemes.push(ascii);
+        }
         return Ok(CellWide::Narrow);
     }
 
@@ -3451,10 +3643,28 @@ impl<'a> RowIter<'a> {
         }
     }
 
-    pub fn populate_cells<'b>(
-        &'b mut self,
-        cells: &'b mut RowCells,
-    ) -> Result<RowCellIter<'b>, Error> {
+    pub fn raw_cells(&self) -> Result<&[RawRenderCell], Error> {
+        let mut view = ffi::GhosttyCellsView::default();
+        // SAFETY: the row iterator borrows the render state. The returned slice
+        // cannot outlive this borrow, so the state cannot be updated while used.
+        unsafe {
+            ffi::ghostty_render_state_row_get(
+                self.iterator.raw,
+                ffi::GhosttyRenderStateRowData_GHOSTTY_RENDER_STATE_ROW_DATA_CELLS_RAW,
+                (&mut view as *mut ffi::GhosttyCellsView).cast(),
+            )
+            .into_result()?;
+            if view.len == 0 {
+                return Ok(&[]);
+            }
+            Ok(slice::from_raw_parts(
+                view.ptr.cast::<RawRenderCell>(),
+                view.len,
+            ))
+        }
+    }
+
+    pub fn populate_cells<'b>(&'b self, cells: &'b mut RowCells) -> Result<RowCellIter<'b>, Error> {
         // SAFETY: cells raw handle is valid and will not outlive the current row borrow.
         unsafe {
             ffi::ghostty_render_state_row_get(
@@ -3499,6 +3709,74 @@ pub struct RowCellIter<'a> {
     cells: &'a mut RowCells,
 }
 
+#[derive(Default)]
+pub struct RowStyleBuffer(Vec<ffi::GhosttyStyle>);
+
+impl RowStyleBuffer {
+    pub fn iter(&self) -> impl Iterator<Item = CellStyle> + '_ {
+        self.0.iter().copied().map(CellStyle::from)
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct RawRenderCell(ffi::GhosttyCell);
+
+impl RawRenderCell {
+    // These positions follow the vendored page.Cell packed layout, like
+    // CELL_PRESENTATION_BITS. The per-cell differential test guards upgrades.
+    pub fn style_id(self) -> u16 {
+        (self.0 >> 26) as u16
+    }
+
+    pub fn style_key(self) -> u64 {
+        let id = self.0 & (u64::from(u16::MAX) << 26);
+        if self.0 & 2 != 0 {
+            id | (self.0 & ((1 << 26) - 1))
+        } else {
+            id
+        }
+    }
+
+    pub fn content_bg(self) -> Option<CellColor> {
+        let content = self.0 >> 2;
+        match self.0 & 3 {
+            2 => Some(CellColor::Palette(content as u8)),
+            3 => Some(CellColor::Rgb(RgbColor {
+                r: content as u8,
+                g: (content >> 8) as u8,
+                b: (content >> 16) as u8,
+            })),
+            _ => None,
+        }
+    }
+
+    pub fn wide(self) -> CellWide {
+        CellWide::from_raw(((self.0 >> 42) & 3) as ffi::GhosttyCellWide)
+    }
+
+    pub fn has_hyperlink(self) -> bool {
+        self.0 & (1 << 45) != 0
+    }
+
+    /// None means this cell needs the existing grapheme/inexact-width path.
+    pub fn simple_char(self) -> Option<char> {
+        if self.0 & ((3 << 42) | (1 << 45)) != 0 || self.0 & 3 == 1 {
+            return None;
+        }
+        let cp = if self.0 & 3 == 0 {
+            ((self.0 >> 2) & ((1 << 21) - 1)) as u32
+        } else {
+            0
+        };
+        match cp {
+            KITTY_UNICODE_PLACEHOLDER => None,
+            0 => Some(' '),
+            cp => char::from_u32(cp),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CellBasicData {
     pub wide: CellWide,
@@ -3527,6 +3805,26 @@ impl<'a> RowCellIter<'a> {
 
     pub fn select(&mut self, x: u16) -> Result<(), Error> {
         unsafe { ffi::ghostty_render_state_row_cells_select(self.cells.raw, x).into_result() }
+    }
+
+    pub fn styles_at(&self, columns: &[u16], out: &mut RowStyleBuffer) -> Result<(), Error> {
+        out.0.clear();
+        if !columns.is_empty() {
+            out.0.reserve(columns.len());
+            // SAFETY: the buffer has room for each column, and on success the
+            // native function writes every requested style with no iterator movement.
+            unsafe {
+                ffi::ghostty_render_state_row_cells_styles_at(
+                    self.cells.raw,
+                    columns.len(),
+                    columns.as_ptr(),
+                    out.0.as_mut_ptr(),
+                )
+                .into_result()?;
+                out.0.set_len(columns.len());
+            }
+        }
+        Ok(())
     }
 
     /// Whether the current cell was never written: no text, default style,

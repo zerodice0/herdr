@@ -1,6 +1,6 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -20,8 +20,12 @@ use crate::protocol::CellData;
 
 #[cfg(test)]
 mod migration_tests;
+#[path = "text_search.rs"]
+mod text_search;
 #[cfg(windows)]
 mod windows_recent_fallback;
+
+pub(crate) use text_search::RetainedTextSearch;
 
 #[cfg(test)]
 thread_local! {
@@ -115,6 +119,18 @@ pub struct TerminalCursorState {
     pub shape: u8,
 }
 
+pub(crate) struct TerminalScrollRequest<'a> {
+    pub generation: u64,
+    pub from: ScrollMetrics,
+    pub heights: &'a [u16],
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TerminalViewportShift {
+    pub shift: i16,
+    pub generation: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TerminalDirtyPatch {
     pub rows: Vec<(u16, Vec<CellData>)>,
@@ -199,7 +215,7 @@ pub(crate) enum TerminalCompressionStep {
 }
 
 pub(crate) struct GhosttyPaneTerminal {
-    pub core: Mutex<GhosttyPaneCore>,
+    pub core: Arc<Mutex<GhosttyPaneCore>>,
     alternate_screen_for_resize: AtomicBool,
     #[cfg(test)]
     pub(super) scroll_metrics_reads: std::sync::atomic::AtomicUsize,
@@ -217,6 +233,12 @@ pub(crate) struct GhosttyPaneCore {
     #[cfg(windows)]
     recent_fallback: windows_recent_fallback::Cache,
     pub render_state: crate::ghostty::RenderState,
+    cell_generation: u64,
+    clipped_render_rows: bool,
+    surface_cells: Option<StashedPaneCells>,
+    // Last clean content/viewport before a sequence of explicit scroll commands.
+    // Writes, geometry/theme changes, and consumers of render damage retire it.
+    viewport_scroll_anchor: Option<(u64, ScrollMetrics)>,
     pub kitty_keyboard: KittyKeyboardTracker,
     pub initial_default_foreground: Option<crate::ghostty::RgbColor>,
     pub initial_default_background: Option<crate::ghostty::RgbColor>,
@@ -386,7 +408,6 @@ impl PaneTerminal {
         motion: TerminalWordMotion,
     ) -> Option<TerminalTextPoint> {
         let core = self.ghostty.core.lock().ok()?;
-        let cols = core.terminal.cols().ok()?;
         let total_rows = core.terminal.total_rows().ok()?;
         let row = usize::try_from(row).ok()?;
         if row >= total_rows {
@@ -419,7 +440,7 @@ impl PaneTerminal {
             let ends_in_continuation = rows
                 .last()
                 .is_some_and(|row| row.soft_wrapped && end_row < total_rows);
-            let buffer = RetainedTextBuffer::new_words(cols, rows, u32::try_from(start_row).ok()?);
+            let buffer = RetainedTextBuffer::new_words(rows, u32::try_from(start_row).ok()?);
             let target = buffer.word_motion(u32::try_from(row).ok()?, col, motion);
             let needs_more_history = (motion == TerminalWordMotion::PreviousStart
                 || motion == TerminalWordMotion::PreviousBigStart)
@@ -497,12 +518,19 @@ impl PaneTerminal {
         None
     }
 
-    pub(crate) fn copy_search_geometry(&self) -> Option<(crate::ghostty::ActiveScreen, u16)> {
-        let core = self.ghostty.core.lock().ok()?;
-        Some((
-            core.terminal.active_screen().ok()?,
-            core.terminal.cols().ok()?,
-        ))
+    pub(crate) fn refresh_copy_search(
+        &self,
+        search: Option<RetainedTextSearch>,
+        changed: bool,
+    ) -> Option<RetainedTextSearch> {
+        // Drop the search after releasing the core lock, including on failure.
+        let mut search =
+            search.unwrap_or_else(|| RetainedTextSearch::new(Arc::downgrade(&self.ghostty.core)));
+        {
+            let mut core = self.ghostty.core.lock().ok()?;
+            search.refresh(&mut core.terminal, changed)?;
+        }
+        Some(search)
     }
 
     #[cfg(any(unix, test))]
@@ -624,7 +652,7 @@ impl PaneTerminal {
         self.ghostty.recent_unwrapped_text_snapshot(lines)
     }
 
-    #[cfg(any(unix, test))]
+    #[cfg(test)]
     pub fn recent_unwrapped_ansi(&self, lines: usize) -> String {
         self.ghostty.recent_unwrapped_ansi(lines)
     }
@@ -660,12 +688,43 @@ impl PaneTerminal {
         self.ghostty.render(frame, area, show_cursor);
     }
 
+    pub(super) fn render_surface_cells(
+        &self,
+        area: Rect,
+        marker: (u64, u64),
+    ) -> Option<Arc<PaneSurfaceCells>> {
+        self.ghostty.render_surface_cells(area, marker)
+    }
+
+    pub(super) fn clean_cell_stamp(&self, height: u16) -> Option<(u64, ScrollMetrics)> {
+        let mut core = self.ghostty.core.lock().ok()?;
+        clean_cell_stamp(&mut core, height)
+    }
+
+    #[cfg(test)]
     pub fn collect_dirty_patch(
         &self,
         area_width: u16,
         area_height: u16,
     ) -> TerminalDirtyPatchOutcome {
-        self.ghostty.collect_dirty_patch(area_width, area_height)
+        self.ghostty
+            .collect_dirty_patch(area_width, area_height, None, |_| false)
+            .map_or(TerminalDirtyPatchOutcome::Fallback, |(patch, _, _)| patch)
+    }
+
+    pub(super) fn collect_dirty_patch_for_scroll(
+        &self,
+        area_width: u16,
+        area_height: u16,
+        scroll: Option<TerminalScrollRequest<'_>>,
+        require_shift: impl FnOnce(ScrollMetrics) -> bool,
+    ) -> Option<(
+        TerminalDirtyPatchOutcome,
+        Option<TerminalViewportShift>,
+        ScrollMetrics,
+    )> {
+        self.ghostty
+            .collect_dirty_patch(area_width, area_height, scroll, require_shift)
     }
 
     pub fn visible_hyperlinks(&self, area: Rect) -> Vec<((u16, u16), String, String)> {
@@ -801,6 +860,7 @@ struct TextAtom {
     class: TextClass,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 struct TextSpan {
     byte_start: usize,
@@ -809,107 +869,55 @@ struct TextSpan {
     end: TerminalTextPoint,
 }
 
+#[cfg(test)]
 #[derive(Debug, Default)]
 struct LogicalTextLine {
     text: String,
     span_start: usize,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 struct RetainedTextMatch {
     start_span: usize,
     end_span: usize,
 }
 
-struct RetainedTextQuery {
-    query: String,
-    case_sensitive: bool,
-    matches: Vec<RetainedTextMatch>,
-}
-
-pub(crate) struct RetainedTextSearch {
-    active_screen: crate::ghostty::ActiveScreen,
-    buffer: RetainedTextBuffer,
-    last_query: Option<RetainedTextQuery>,
-}
-
-impl RetainedTextSearch {
-    pub(crate) fn new(
-        active_screen: crate::ghostty::ActiveScreen,
-        cols: u16,
-        rows: Vec<crate::ghostty::ScreenTextRow>,
-    ) -> Self {
-        Self {
-            active_screen,
-            buffer: RetainedTextBuffer::new_search(cols, rows),
-            last_query: None,
-        }
-    }
-
-    pub(crate) fn geometry(&self) -> (crate::ghostty::ActiveScreen, u16) {
-        (self.active_screen, self.buffer.cols)
-    }
-
-    pub(crate) fn search_window(
-        &mut self,
-        query: String,
-        case_sensitive: bool,
-        direction: TerminalSearchDirection,
-        cursor: TerminalTextPoint,
-        previous: Option<(TerminalTextPoint, TerminalTextPoint)>,
-        limit: usize,
-    ) -> TerminalSearchWindow {
-        if limit == 0 {
-            return TerminalSearchWindow::default();
-        }
-        if self
-            .last_query
-            .as_ref()
-            .is_some_and(|cached| cached.query != query || cached.case_sensitive != case_sensitive)
-        {
-            self.last_query = None;
-        }
-        let cached = self.last_query.get_or_insert_with(|| RetainedTextQuery {
-            matches: self.buffer.find_matches(&query, case_sensitive),
-            query,
-            case_sensitive,
-        });
-        self.buffer
-            .search_window(&cached.matches, direction, cursor, previous, limit)
-    }
-}
-
 #[derive(Debug)]
 struct RetainedTextBuffer {
-    cols: u16,
+    #[cfg(test)]
     lines: Vec<LogicalTextLine>,
+    #[cfg(test)]
     spans: Vec<TextSpan>,
     atoms: Vec<TextAtom>,
 }
 
 impl RetainedTextBuffer {
     #[cfg(test)]
-    fn new(cols: u16, rows: Vec<crate::ghostty::ScreenTextRow>) -> Self {
-        Self::build(cols, rows, 0, true, true)
+    fn new(_cols: u16, rows: Vec<crate::ghostty::ScreenTextRow>) -> Self {
+        Self::build(rows, 0, true, true)
     }
 
-    fn new_search(cols: u16, rows: Vec<crate::ghostty::ScreenTextRow>) -> Self {
-        Self::build(cols, rows, 0, true, false)
+    #[cfg(test)]
+    fn new_search(_cols: u16, rows: Vec<crate::ghostty::ScreenTextRow>) -> Self {
+        Self::build(rows, 0, true, false)
     }
 
-    fn new_words(cols: u16, rows: Vec<crate::ghostty::ScreenTextRow>, row_offset: u32) -> Self {
-        Self::build(cols, rows, row_offset, false, true)
+    fn new_words(rows: Vec<crate::ghostty::ScreenTextRow>, row_offset: u32) -> Self {
+        Self::build(rows, row_offset, false, true)
     }
 
     fn build(
-        cols: u16,
         rows: Vec<crate::ghostty::ScreenTextRow>,
         row_offset: u32,
-        build_lines: bool,
+        _build_lines: bool,
         build_atoms: bool,
     ) -> Self {
+        #[cfg(test)]
         let mut lines = Vec::new();
+        #[cfg(test)]
         let mut line = LogicalTextLine::default();
+        #[cfg(test)]
         let mut spans = Vec::new();
         let mut atoms: Vec<TextAtom> = Vec::new();
 
@@ -948,7 +956,8 @@ impl RetainedTextBuffer {
                     row: row_idx,
                     col: col.saturating_add(width - 1),
                 };
-                if build_lines {
+                #[cfg(test)]
+                if _build_lines {
                     let byte_start = line.text.len();
                     line.text.push_str(&text);
                     let byte_end = line.text.len();
@@ -972,7 +981,8 @@ impl RetainedTextBuffer {
                 continue;
             }
 
-            if build_lines {
+            #[cfg(test)]
+            if _build_lines {
                 let trimmed_len = line.text.trim_end().len();
                 while spans.len() > line.span_start
                     && spans
@@ -994,18 +1004,21 @@ impl RetainedTextBuffer {
             }
         }
 
-        if build_lines && !line.text.is_empty() {
+        #[cfg(test)]
+        if _build_lines && !line.text.is_empty() {
             lines.push(line);
         }
 
         Self {
-            cols,
+            #[cfg(test)]
             lines,
+            #[cfg(test)]
             spans,
             atoms,
         }
     }
 
+    #[cfg(test)]
     fn find_matches(&self, query: &str, case_sensitive: bool) -> Vec<RetainedTextMatch> {
         if query.is_empty() {
             return Vec::new();
@@ -1042,6 +1055,7 @@ impl RetainedTextBuffer {
         matches
     }
 
+    #[cfg(test)]
     fn search_window(
         &self,
         offsets: &[RetainedTextMatch],
@@ -1319,7 +1333,6 @@ impl GhosttyPaneTerminal {
                 .enable_kitty_graphics()
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
         }
-        // The callback buffers replay replies for the first live PTY read.
         let pane_terminal = Self::with_response_buffer(terminal)?;
         pane_terminal.apply_host_terminal_theme(host_terminal_theme);
         let _ = pane_terminal.apply_host_terminal_appearance(host_terminal_appearance);
@@ -1327,6 +1340,8 @@ impl GhosttyPaneTerminal {
             .set_windows_powershell_prompt_cwd_reporting(windows_powershell_prompt_cwd_reporting);
         if let Some(ansi) = initial_history_ansi {
             pane_terminal.seed_history_ansi(ansi);
+            // Restored output is not a request from the new shell.
+            drop(pane_terminal.drain_pending_pty_responses());
         }
         Ok(pane_terminal)
     }
@@ -1361,7 +1376,7 @@ impl GhosttyPaneTerminal {
             scroll_metrics_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(all(test, unix))]
             detection_text_reads: std::sync::atomic::AtomicUsize::new(0),
-            core: Mutex::new(GhosttyPaneCore {
+            core: Arc::new(Mutex::new(GhosttyPaneCore {
                 #[cfg(test)]
                 dirty_collection_hook: None,
                 terminal,
@@ -1369,6 +1384,10 @@ impl GhosttyPaneTerminal {
                 #[cfg(windows)]
                 recent_fallback: windows_recent_fallback::Cache::default(),
                 render_state,
+                cell_generation: 0,
+                clipped_render_rows: false,
+                surface_cells: None,
+                viewport_scroll_anchor: None,
                 kitty_keyboard: KittyKeyboardTracker::default(),
                 initial_default_foreground,
                 initial_default_background,
@@ -1384,7 +1403,7 @@ impl GhosttyPaneTerminal {
                 decscusr_tracker: DecscusrTracker::default(),
                 cursor_settle_state: CursorPositionSettleState::default(),
                 windows_powershell_prompt_cwd_reporting: false,
-            }),
+            })),
             key_encoder: Mutex::new(key_encoder),
             pending_pty_responses,
         })
@@ -1398,9 +1417,13 @@ impl GhosttyPaneTerminal {
 
     pub fn apply_host_terminal_theme(&self, theme: crate::terminal_theme::TerminalTheme) {
         if let Ok(mut core) = self.core.lock() {
+            core.viewport_scroll_anchor = None;
             let foreground_unowned = !core.child_default_foreground_changed;
             let background_unowned = !core.child_default_background_changed;
-            core.host_terminal_theme = theme;
+            if core.host_terminal_theme != theme {
+                core.cell_generation = core.cell_generation.wrapping_add(1);
+                core.host_terminal_theme = theme;
+            }
             if foreground_unowned && background_unowned {
                 core.transient_default_color_owner_pgid = None;
             }
@@ -1433,6 +1456,7 @@ impl GhosttyPaneTerminal {
         appearance: Option<crate::terminal_theme::HostAppearance>,
     ) -> Option<Bytes> {
         let mut core = self.core.lock().ok()?;
+        core.viewport_scroll_anchor = None;
         let color_scheme = appearance.map(|appearance| match appearance {
             crate::terminal_theme::HostAppearance::Dark => crate::ghostty::ColorScheme::Dark,
             crate::terminal_theme::HostAppearance::Light => crate::ghostty::ColorScheme::Light,
@@ -1552,6 +1576,7 @@ impl GhosttyPaneTerminal {
             };
         };
 
+        core.viewport_scroll_anchor = None;
         let _ = core.terminal.take_pwd_changes();
         // Restored history may have exercised terminal callbacks before this live PTY write.
         // Those effects must not be delivered as live pane output.
@@ -1569,7 +1594,7 @@ impl GhosttyPaneTerminal {
             }
         }
 
-        core.osc_debug_tracker.observe(bytes);
+        core.osc_debug_tracker.observe_if(interest, bytes);
         for event in core.osc_debug_tracker.drain_pending() {
             debug!(
                 pane = pane_id.raw(),
@@ -1781,6 +1806,7 @@ impl GhosttyPaneTerminal {
         let Ok(mut core) = self.core.lock() else {
             return;
         };
+        core.viewport_scroll_anchor = None;
         core.kitty_keyboard.observe(ansi.as_bytes());
         core.terminal.write(ansi.as_bytes());
         #[cfg(windows)]
@@ -1797,6 +1823,7 @@ impl GhosttyPaneTerminal {
             return;
         };
 
+        core.viewport_scroll_anchor = None;
         if input_state.alternate_screen {
             core.terminal.write(b"\x1b[?1049h");
         }
@@ -1872,6 +1899,7 @@ impl GhosttyPaneTerminal {
         let Ok(mut core) = self.core.lock() else {
             return;
         };
+        core.viewport_scroll_anchor = None;
         core.kitty_keyboard.observe(ansi.as_bytes());
         core.terminal.write(ansi.as_bytes());
         if let Ok(mut key_encoder) = self.key_encoder.lock() {
@@ -1888,31 +1916,24 @@ impl GhosttyPaneTerminal {
         cell_height_px: u32,
     ) -> Vec<Bytes> {
         if let Ok(mut core) = self.core.lock() {
+            core.viewport_scroll_anchor = None;
             let synchronized_output_before = core
                 .terminal
                 .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
                 .unwrap_or(false);
             #[cfg(windows)]
             windows_recent_fallback::refresh_if_needed(&mut core);
-            let offset_from_bottom = core
-                .terminal
-                .scrollbar()
-                .ok()
-                .map(|scrollbar| {
-                    scrollbar
-                        .total
-                        .saturating_sub(scrollbar.offset + scrollbar.len)
-                })
-                .unwrap_or(0);
-            let bottom_before_resize = ghostty_detection_text(&mut core)
-                .map(|text| !text.trim().is_empty())
-                .unwrap_or(false);
+            let offset_from_bottom = ghostty_scroll_metrics(&core.terminal)
+                .map_or(0, |metrics| metrics.offset_from_bottom);
             let resize_recovery_probe_lines = usize::from(rows)
                 .saturating_mul(8)
                 .max(DEFAULT_DETECTION_ROWS);
-            let replay_ansi = if core.terminal.active_screen().ok()
-                == Some(crate::ghostty::ActiveScreen::Primary)
-                && bottom_before_resize
+            let skip_replay = !cfg!(windows)
+                && offset_from_bottom == 0
+                && core.terminal.resize_preserves_bottom_text(cols, rows);
+            let replay_ansi = if !skip_replay
+                && core.terminal.active_screen().ok() == Some(crate::ghostty::ActiveScreen::Primary)
+                && ghostty_detection_text(&mut core).is_ok_and(|text| !text.trim().is_empty())
             {
                 ghostty_recent_ansi(&mut core, resize_recovery_probe_lines, true)
                     .ok()
@@ -1939,14 +1960,11 @@ impl GhosttyPaneTerminal {
             }
             let terminal_responses = self.drain_pending_pty_responses();
 
-            let bottom_is_blank = ghostty_detection_text(&mut core)
-                .map(|text| text.trim().is_empty())
-                .unwrap_or(false);
-            if bottom_is_blank {
-                if let Some(ansi) = replay_ansi.as_deref() {
-                    core.terminal.scroll_viewport_bottom();
-                    core.terminal.write(ansi.as_bytes());
-                }
+            if let Some(ansi) = replay_ansi.as_deref().filter(|_| {
+                ghostty_detection_text(&mut core).is_ok_and(|text| text.trim().is_empty())
+            }) {
+                core.terminal.scroll_viewport_bottom();
+                core.terminal.write(ansi.as_bytes());
             }
             #[cfg(windows)]
             if core.recent_fallback.usable {
@@ -1954,8 +1972,10 @@ impl GhosttyPaneTerminal {
                 core.terminal.scroll_viewport_bottom();
                 windows_recent_fallback::update(&mut core);
             }
-            ghostty_set_scroll_offset_from_bottom(&mut core.terminal, offset_from_bottom);
-            if offset_from_bottom > 0 {
+            if offset_from_bottom == 0 {
+                core.terminal.scroll_viewport_bottom();
+            } else {
+                ghostty_set_scroll_offset_from_bottom(&mut core.terminal, offset_from_bottom);
                 let mut remaining = offset_from_bottom.min(resize_recovery_probe_lines);
                 while remaining > 0
                     && ghostty_visible_text(&mut core)
@@ -1977,18 +1997,21 @@ impl GhosttyPaneTerminal {
         if let Ok(mut core) = self.core.lock() {
             #[cfg(windows)]
             windows_recent_fallback::refresh_if_needed(&mut core);
+            remember_viewport_scroll_anchor(&mut core);
             core.terminal.scroll_viewport_delta(-(lines as isize));
         }
     }
 
     pub fn scroll_down(&self, lines: usize) {
         if let Ok(mut core) = self.core.lock() {
+            remember_viewport_scroll_anchor(&mut core);
             core.terminal.scroll_viewport_delta(lines as isize);
         }
     }
 
     pub fn scroll_reset(&self) {
         if let Ok(mut core) = self.core.lock() {
+            remember_viewport_scroll_anchor(&mut core);
             core.terminal.scroll_viewport_bottom();
         }
     }
@@ -1998,6 +2021,7 @@ impl GhosttyPaneTerminal {
             .core
             .lock()
             .map_err(|_| "terminal lock poisoned".to_owned())?;
+        core.viewport_scroll_anchor = None;
         if core.terminal.clear_screen() {
             #[cfg(windows)]
             {
@@ -2013,6 +2037,7 @@ impl GhosttyPaneTerminal {
         if let Ok(mut core) = self.core.lock() {
             #[cfg(windows)]
             windows_recent_fallback::refresh_if_needed(&mut core);
+            remember_viewport_scroll_anchor(&mut core);
             ghostty_set_scroll_offset_from_bottom(&mut core.terminal, lines);
         }
     }
@@ -2024,14 +2049,7 @@ impl GhosttyPaneTerminal {
         let Ok(core) = self.core.lock() else {
             return None;
         };
-        let scrollbar = core.terminal.scrollbar().ok()?;
-        Some(ScrollMetrics {
-            offset_from_bottom: scrollbar
-                .total
-                .saturating_sub(scrollbar.offset + scrollbar.len),
-            max_offset_from_bottom: scrollbar.total.saturating_sub(scrollbar.len),
-            viewport_rows: scrollbar.len,
-        })
+        ghostty_scroll_metrics(&core.terminal)
     }
 
     pub fn keyboard_protocol(&self) -> Option<crate::input::KeyboardProtocol> {
@@ -2509,7 +2527,7 @@ impl GhosttyPaneTerminal {
             .unwrap_or_default()
     }
 
-    #[cfg(any(unix, test))]
+    #[cfg(test)]
     pub fn recent_unwrapped_ansi(&self, lines: usize) -> String {
         self.recent_unwrapped_ansi_snapshot(lines).text
     }
@@ -2616,137 +2634,204 @@ impl GhosttyPaneTerminal {
         {
             return;
         }
-        let host_theme = core.host_terminal_theme;
-        let initial_default_foreground = core.initial_default_foreground;
-        let initial_default_background = core.initial_default_background;
-        let GhosttyPaneCore {
-            terminal,
-            render_state,
-            decscusr_tracker,
-            ..
-        } = &mut *core;
-        if render_state.update(terminal).is_err() {
+        let buf = frame.buffer_mut();
+        if ghostty_render_cells(
+            &mut core,
+            area.width,
+            area.height,
+            std::convert::identity,
+            |x, y, symbol, style| {
+                let cell = &mut buf[(area.x + x, area.y + y)];
+                cell.reset();
+                if symbol != " " {
+                    cell.set_symbol(symbol);
+                }
+                cell.set_style(style);
+            },
+            false,
+        )
+        .is_err()
+        {
             return;
         }
-        let colors = render_state.colors().ok();
-        let default_bg = colors
-            .and_then(|c| ghostty_default_bg(c.background, host_theme, initial_default_background));
-        let default_fg = colors
-            .and_then(|c| ghostty_default_fg(c.foreground, host_theme, initial_default_foreground));
-        let resolved_fg = colors.map(|c| ghostty_color(c.foreground));
-        let resolved_bg = colors.map(|c| ghostty_color(c.background));
-        let palette_overrides = colors
-            .zip(terminal.default_palette().ok())
-            .and_then(|(colors, default)| PaletteOverrides::new(&colors.palette, &default));
-        let hide_kitty_placeholders = crate::kitty_graphics::is_enabled();
-
-        let mut row_iterator = match crate::ghostty::RowIterator::new() {
-            Ok(iterator) => iterator,
-            Err(_) => return,
-        };
-        let mut row_cells = match crate::ghostty::RowCells::new() {
-            Ok(cells) => cells,
-            Err(_) => return,
-        };
-        {
-            let buf = frame.buffer_mut();
-            let mut rows = match render_state.populate_row_iterator(&mut row_iterator) {
-                Ok(rows) => rows,
-                Err(_) => return,
-            };
-            let mut grapheme_bytes = Vec::new();
-            let mut symbol_scratch = String::new();
-            let mut y = 0u16;
-            while y < area.height && rows.next() {
-                let mut cells = match rows.populate_cells(&mut row_cells) {
-                    Ok(cells) => cells,
-                    Err(_) => break,
-                };
-                let mut x = 0u16;
-                while x < area.width && cells.next() {
-                    let basic = cells.basic_data().unwrap_or_default();
-                    let style = ghostty_cell_style(
-                        &cells,
-                        &basic,
-                        default_fg,
-                        default_bg,
-                        resolved_fg,
-                        resolved_bg,
-                        palette_overrides.as_ref(),
-                    );
-                    let symbol = match ghostty_buffer_symbol_into(
-                        &cells,
-                        basic.wide,
-                        hide_kitty_placeholders,
-                        &mut grapheme_bytes,
-                        &mut symbol_scratch,
-                    ) {
-                        Ok(symbol) => symbol,
-                        Err(_) => {
-                            symbol_scratch.clear();
-                            symbol_scratch.push_str(ghostty_blank_symbol_for_width(basic.wide));
-                            symbol_scratch.as_str()
-                        }
-                    };
-                    let cell = &mut buf[(area.x + x, area.y + y)];
-                    cell.reset();
-                    cell.set_symbol(symbol);
-                    cell.set_style(style);
-                    x += 1;
-                }
-                while x < area.width {
-                    let cell = &mut buf[(area.x + x, area.y + y)];
-                    ghostty_reset_cell(cell, default_fg, default_bg);
-                    x += 1;
-                }
-                y += 1;
-            }
-            while y < area.height {
-                for x in 0..area.width {
-                    let cell = &mut buf[(area.x + x, area.y + y)];
-                    ghostty_reset_cell(cell, default_fg, default_bg);
-                }
-                y += 1;
-            }
-        }
-
-        ghostty_clear_render_dirty(render_state, area.height);
-
-        let current_cursor = cursor_state_from_render_state(render_state, decscusr_tracker);
         if show_cursor {
-            if let Some(cursor) =
-                effective_cursor_state(&mut core, current_cursor).filter(|cursor| cursor.visible)
+            let GhosttyPaneCore {
+                render_state,
+                decscusr_tracker,
+                ..
+            } = &mut *core;
+            let current = cursor_state_from_render_state(render_state, decscusr_tracker);
+            if let Some(cursor) = effective_cursor_state(&mut core, current)
+                .filter(|cursor| cursor.visible && cursor.x < area.width && cursor.y < area.height)
             {
-                if cursor.x < area.width && cursor.y < area.height {
-                    frame.set_cursor_position((area.x + cursor.x, area.y + cursor.y));
-                }
+                frame.set_cursor_position((area.x + cursor.x, area.y + cursor.y));
             }
         }
     }
 
-    pub fn collect_dirty_patch(
+    fn render_surface_cells(
+        &self,
+        area: Rect,
+        marker: (u64, u64),
+    ) -> Option<Arc<PaneSurfaceCells>> {
+        let mut core = self.core.lock().ok()?;
+        if core.synchronized_output_epoch != marker.0
+            || core
+                .terminal
+                .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
+                .ok()?
+        {
+            return None;
+        }
+        let clean_key = |core: &mut GhosttyPaneCore| {
+            if !marker.1.is_multiple_of(2) {
+                return None;
+            }
+            Some(PaneCellsKey {
+                area,
+                marker,
+                generation: clean_cell_generation(core, area.height)?,
+                scroll: ghostty_scroll_metrics(&core.terminal)?,
+                alternate: core.terminal.active_screen().ok()?,
+                kitty: crate::kitty_graphics::is_enabled(),
+            })
+        };
+        if core
+            .surface_cells
+            .as_ref()
+            .is_some_and(|last| last.key.area == area && last.key.marker == marker)
+        {
+            if let Some(last) = clean_key(&mut core)
+                .and_then(|key| core.surface_cells.as_ref().filter(|last| last.key == key))
+            {
+                return Some(Arc::clone(&last.cells));
+            }
+        }
+
+        core.surface_cells = None;
+        let kitty = crate::kitty_graphics::is_enabled();
+        let mut cells = Vec::with_capacity(usize::from(area.width) * usize::from(area.height));
+        let mut long_symbols = 0;
+        let mut has_wide = false;
+        let has_links = ghostty_render_cells(
+            &mut core,
+            area.width,
+            area.height,
+            WireCellStyle::from,
+            |_, _, symbol, style| {
+                has_wide |= symbol.len() > 1 && symbol.width() > 1;
+                if symbol.len() > size_of::<crate::protocol::CellSymbol>() {
+                    long_symbols += symbol.len();
+                }
+                cells.push(style.cell(symbol.into()));
+            },
+            false,
+        )
+        .ok()?;
+        let links = if has_links {
+            ghostty_visible_hyperlinks(&mut core, area).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let retained_bytes = long_symbols
+            + cells.capacity() * size_of::<CellData>()
+            + links.capacity() * size_of::<((u16, u16), String, String)>()
+            + links
+                .iter()
+                .map(|(_, symbol, uri)| symbol.capacity() + uri.capacity())
+                .sum::<usize>()
+            + size_of::<PaneSurfaceCells>();
+        let key = clean_key(&mut core).filter(|key| key.kitty == kitty);
+        let retained_bytes = if key.is_some()
+            && retained_bytes <= MAX_RETAINED_PANE_BYTES
+            && RETAINED_PANE_BYTES
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+                    (total + retained_bytes <= PANE_CACHE_BUDGET).then_some(total + retained_bytes)
+                })
+                .is_ok()
+        {
+            retained_bytes
+        } else {
+            0
+        };
+        let cells = Arc::new(PaneSurfaceCells {
+            cells,
+            links,
+            has_wide,
+            retained_bytes,
+        });
+        if let Some(key) = key.filter(|_| retained_bytes != 0) {
+            core.surface_cells = Some(StashedPaneCells {
+                key,
+                cells: Arc::clone(&cells),
+            });
+        }
+        Some(cells)
+    }
+
+    fn collect_dirty_patch(
         &self,
         area_width: u16,
         area_height: u16,
-    ) -> TerminalDirtyPatchOutcome {
-        self.core
-            .lock()
-            .ok()
-            .map(|mut core| {
-                if core
-                    .terminal
-                    .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
-                    .unwrap_or(false)
-                {
-                    return TerminalDirtyPatchOutcome::Fallback;
-                }
-                #[cfg(test)]
-                if let Some(hook) = core.dirty_collection_hook.take() {
-                    hook();
-                }
-                ghostty_collect_dirty_patch(&mut core, area_width, area_height)
-            })
-            .unwrap_or(TerminalDirtyPatchOutcome::Fallback)
+        scroll: Option<TerminalScrollRequest<'_>>,
+        require_shift: impl FnOnce(ScrollMetrics) -> bool,
+    ) -> Option<(
+        TerminalDirtyPatchOutcome,
+        Option<TerminalViewportShift>,
+        ScrollMetrics,
+    )> {
+        let mut core = self.core.lock().ok()?;
+        if core
+            .terminal
+            .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
+            .ok()?
+        {
+            return None;
+        }
+        let to = ghostty_scroll_metrics(&core.terminal)?;
+        #[cfg(test)]
+        if let Some(hook) = core.dirty_collection_hook.take() {
+            hook();
+        }
+        let anchor = core.viewport_scroll_anchor.take();
+        let exposed = scroll.and_then(|request| {
+            let (generation, from) = anchor?;
+            if generation != request.generation
+                || generation != core.cell_generation
+                || from != request.from
+                || (CURSOR_POSITION_SETTLE_ENABLED && core.cursor_settle_state.pending())
+            {
+                return None;
+            }
+            let shift = if from.offset_from_bottom >= to.offset_from_bottom {
+                i16::try_from(from.offset_from_bottom - to.offset_from_bottom).ok()?
+            } else {
+                -i16::try_from(to.offset_from_bottom - from.offset_from_bottom).ok()?
+            };
+            if shift == 0
+                || from.max_offset_from_bottom != to.max_offset_from_bottom
+                || from.viewport_rows != to.viewport_rows
+                || request.heights.iter().any(|&height| {
+                    shift.unsigned_abs() >= height || usize::from(height) > to.viewport_rows
+                })
+                || (crate::kitty_graphics::is_enabled()
+                    && core.terminal.kitty_graphics_may_have_placements().ok() != Some(false))
+            {
+                return None;
+            }
+            Some((shift, request.heights))
+        });
+        if exposed.is_none() && require_shift(to) {
+            return None;
+        }
+        let patch = ghostty_collect_dirty_patch(&mut core, area_width, area_height, exposed);
+        let shift = exposed
+            .filter(|_| matches!(patch, TerminalDirtyPatchOutcome::Patch(_)))
+            .map(|(shift, _)| TerminalViewportShift {
+                shift,
+                generation: core.cell_generation,
+            });
+        Some((patch, shift, to))
     }
 }
 
@@ -2847,6 +2932,99 @@ fn cursor_state_from_render_state(
 
 type VisibleHyperlinks = Vec<((u16, u16), String, String)>;
 
+const MAX_RETAINED_PANE_BYTES: usize = 1024 * 1024;
+const PANE_CACHE_BUDGET: usize = 64 * 1024 * 1024;
+static RETAINED_PANE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(PartialEq, Eq)]
+struct PaneCellsKey {
+    area: Rect,
+    marker: (u64, u64),
+    generation: u64,
+    scroll: ScrollMetrics,
+    alternate: crate::ghostty::ActiveScreen,
+    kitty: bool,
+}
+
+struct StashedPaneCells {
+    key: PaneCellsKey,
+    cells: Arc<PaneSurfaceCells>,
+}
+
+pub(crate) struct PaneSurfaceCells {
+    pub(crate) cells: Vec<CellData>,
+    pub(crate) links: VisibleHyperlinks,
+    pub(crate) has_wide: bool,
+    retained_bytes: usize,
+}
+
+impl Drop for PaneSurfaceCells {
+    fn drop(&mut self) {
+        if self.retained_bytes != 0 {
+            RETAINED_PANE_BYTES.fetch_sub(self.retained_bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+fn clean_cell_generation(core: &mut GhosttyPaneCore, height: u16) -> Option<u64> {
+    if CURSOR_POSITION_SETTLE_ENABLED && core.cursor_settle_state.pending() {
+        // A settled popup cursor can advance by time alone, without a PTY revision.
+        return None;
+    }
+    let GhosttyPaneCore {
+        terminal,
+        render_state,
+        cell_generation,
+        clipped_render_rows,
+        ..
+    } = core;
+    if terminal
+        .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
+        .ok()?
+    {
+        return None;
+    }
+    // Harvest VT dirtiness without consuming it. Only an actual draw/patch may clean it.
+    render_state.update(terminal).ok()?;
+    if render_state.dirty().ok()? != crate::ghostty::Dirty::Clean {
+        return None;
+    }
+    if *clipped_render_rows {
+        let mut iterator = crate::ghostty::RowIterator::new().ok()?;
+        match render_state
+            .populate_row_iterator(&mut iterator)
+            .ok()?
+            .next_dirty()
+        {
+            Some(y) if y < height => return None,
+            Some(_) => {}
+            None => *clipped_render_rows = false,
+        }
+    }
+    Some(*cell_generation)
+}
+
+fn ghostty_scroll_metrics(terminal: &crate::ghostty::Terminal) -> Option<ScrollMetrics> {
+    let scrollbar = terminal.scrollbar().ok()?;
+    let max_offset_from_bottom = scrollbar.total.saturating_sub(scrollbar.len);
+    Some(ScrollMetrics {
+        offset_from_bottom: max_offset_from_bottom.saturating_sub(scrollbar.offset),
+        max_offset_from_bottom,
+        viewport_rows: scrollbar.len,
+    })
+}
+
+fn clean_cell_stamp(core: &mut GhosttyPaneCore, height: u16) -> Option<(u64, ScrollMetrics)> {
+    let generation = clean_cell_generation(core, height)?;
+    Some((generation, ghostty_scroll_metrics(&core.terminal)?))
+}
+
+fn remember_viewport_scroll_anchor(core: &mut GhosttyPaneCore) {
+    if core.viewport_scroll_anchor.is_none() {
+        core.viewport_scroll_anchor = clean_cell_stamp(core, u16::MAX);
+    }
+}
+
 fn ghostty_clear_render_dirty(render_state: &mut crate::ghostty::RenderState, area_height: u16) {
     if render_state.rows().is_ok_and(|rows| area_height >= rows) && render_state.clean().is_ok() {
         return;
@@ -2869,6 +3047,7 @@ fn ghostty_collect_dirty_patch(
     core: &mut GhosttyPaneCore,
     area_width: u16,
     area_height: u16,
+    exposed: Option<(i16, &[u16])>,
 ) -> TerminalDirtyPatchOutcome {
     let prof_started = crate::render_prof::timer();
     macro_rules! finish {
@@ -2907,14 +3086,18 @@ fn ghostty_collect_dirty_patch(
     let GhosttyPaneCore {
         terminal,
         render_state,
+        cell_generation,
+        clipped_render_rows,
         ..
     } = core;
     if render_state.update(terminal).is_err() {
         fallback!("render_state_update_error");
     }
     match render_state.dirty() {
-        Ok(crate::ghostty::Dirty::Clean) => finish!(TerminalDirtyPatchOutcome::Clean),
-        Ok(crate::ghostty::Dirty::Partial | crate::ghostty::Dirty::Full) => {}
+        Ok(crate::ghostty::Dirty::Clean) if exposed.is_none() => {
+            finish!(TerminalDirtyPatchOutcome::Clean);
+        }
+        Ok(_) => {}
         Err(_) => fallback!("dirty_read_error"),
     }
 
@@ -2944,9 +3127,33 @@ fn ghostty_collect_dirty_patch(
     let mut patch_rows = Vec::new();
     let mut hyperlinks = Vec::<String>::new();
     let blank = blank_cell_data(default_fg, default_bg);
-    while let Some(y) = rows.next_dirty() {
+    let mut next_y = 0;
+    while let Some(y) = if exposed.is_some() {
+        (next_y < area_height && rows.next()).then(|| {
+            let y = next_y;
+            next_y += 1;
+            y
+        })
+    } else {
+        rows.next_dirty()
+    } {
         if y >= area_height {
             break;
+        }
+        if let Some((shift, heights)) = exposed {
+            let distance = shift.unsigned_abs();
+            // All observers share the top rows. Each clipped bottom may uncover
+            // a different band, so visit their union once.
+            let needed = if shift < 0 {
+                y < distance
+            } else {
+                heights
+                    .iter()
+                    .any(|&height| y >= height - distance && y < height)
+            };
+            if !needed {
+                continue;
+            }
         }
         match rows.selection() {
             Ok(None) => {}
@@ -2958,10 +3165,14 @@ fn ghostty_collect_dirty_patch(
         };
         let mut patch_cells = Vec::with_capacity(usize::from(area_width));
         let mut x = 0u16;
+        let mut emoji_spacer = false;
         while x < area_width && cells.next() {
+            #[cfg(test)]
+            super::RENDER_CELL_READS.with(|count| count.set(count.get() + 1));
             match cells.is_default_blank() {
                 Ok(true) => {
                     patch_cells.push(blank.clone());
+                    emoji_spacer = false;
                     x += 1;
                     continue;
                 }
@@ -2971,25 +3182,6 @@ fn ghostty_collect_dirty_patch(
             let Ok(basic) = cells.basic_data() else {
                 fallback!("basic_data_error");
             };
-            // Like a full render, leave the spacer behind a wide linked cell unlinked.
-            let hyperlink =
-                if basic.has_hyperlink && basic.wide != crate::ghostty::CellWide::SpacerTail {
-                    let Ok(uri) = terminal.viewport_hyperlink_uri(x, y.into()) else {
-                        fallback!("hyperlink_error");
-                    };
-                    uri.map(|uri| {
-                        // Links span adjacent cells, so the last one usually matches.
-                        hyperlinks
-                            .iter()
-                            .rposition(|known| *known == uri)
-                            .unwrap_or_else(|| {
-                                hyperlinks.push(uri);
-                                hyperlinks.len() - 1
-                            }) as u32
-                    })
-                } else {
-                    None
-                };
             let style = ghostty_cell_style(
                 &cells,
                 &basic,
@@ -2999,19 +3191,42 @@ fn ghostty_collect_dirty_patch(
                 resolved_bg,
                 palette_overrides.as_ref(),
             );
-            let symbol = match ghostty_buffer_symbol_into(
+            let symbol = ghostty_buffer_symbol_into(
                 &cells,
                 basic.wide,
                 hide_kitty_placeholders,
                 &mut grapheme_bytes,
                 &mut symbol_scratch,
-            ) {
-                Ok(symbol) => symbol.into(),
-                Err(_) => ghostty_blank_symbol_for_width(basic.wide).into(),
+            )
+            .unwrap_or_else(|_| ghostty_blank_symbol_for_width(basic.wide));
+            // Full rendering only attaches the link when the raw and displayed symbols
+            // match, including an explicitly presented emoji spacer.
+            let hyperlink = if basic.has_hyperlink
+                && (basic.wide != crate::ghostty::CellWide::SpacerTail || emoji_spacer)
+            {
+                let Ok(raw_symbol) = ghostty_cell_symbol(&cells) else {
+                    fallback!("hyperlink_symbol_error");
+                };
+                let Ok(uri) = terminal.viewport_hyperlink_uri(x, y.into()) else {
+                    fallback!("hyperlink_error");
+                };
+                uri.filter(|_| raw_symbol == symbol).map(|uri| {
+                    // Links span adjacent cells, so the last one usually matches.
+                    hyperlinks
+                        .iter()
+                        .rposition(|known| *known == uri)
+                        .unwrap_or_else(|| {
+                            hyperlinks.push(uri);
+                            hyperlinks.len() - 1
+                        }) as u32
+                })
+            } else {
+                None
             };
+            emoji_spacer = symbol.contains('\u{fe0f}') && symbol.width() > 1;
             patch_cells.push(CellData {
                 hyperlink,
-                ..cell_data_from_style(symbol, style)
+                ..cell_data_from_style(symbol.into(), style)
             });
             x += 1;
         }
@@ -3022,33 +3237,249 @@ fn ghostty_collect_dirty_patch(
     // Nothing above mutates dirty state. Only clear it after every row has
     // been collected successfully, so a safety fallback leaves the next
     // collection with the same information.
-    if !patch_rows.is_empty() {
-        let Ok(mut clear_row_iterator) = crate::ghostty::RowIterator::new() else {
-            fallback!("clear_row_iterator_new_error");
-        };
-        let Ok(mut clear_rows) = render_state.populate_row_iterator(&mut clear_row_iterator) else {
-            fallback!("clear_populate_rows_error");
-        };
-        while let Some(y) = clear_rows.next_dirty() {
-            if y >= area_height {
-                break;
-            }
-            if clear_rows.clear_dirty().is_err() {
-                fallback!("clear_dirty_error");
+    if exposed.is_some() {
+        // Every dirty row is explained by the viewport move, including rows
+        // left outside a clipped recipient. No PTY damage is being discarded.
+        if render_state.clean().is_err() {
+            fallback!("set_clean_error");
+        }
+        *clipped_render_rows = false;
+    } else {
+        if !patch_rows.is_empty() {
+            let Ok(mut clear_row_iterator) = crate::ghostty::RowIterator::new() else {
+                fallback!("clear_row_iterator_new_error");
+            };
+            let Ok(mut clear_rows) = render_state.populate_row_iterator(&mut clear_row_iterator)
+            else {
+                fallback!("clear_populate_rows_error");
+            };
+            while let Some(y) = clear_rows.next_dirty() {
+                if y >= area_height {
+                    break;
+                }
+                if clear_rows.clear_dirty().is_err() {
+                    fallback!("clear_dirty_error");
+                }
             }
         }
+        if render_state
+            .set_dirty(crate::ghostty::Dirty::Clean)
+            .is_err()
+        {
+            fallback!("set_clean_error");
+        }
+        *clipped_render_rows = render_state.rows().is_ok_and(|rows| rows > area_height);
     }
-    if render_state
-        .set_dirty(crate::ghostty::Dirty::Clean)
-        .is_err()
-    {
-        fallback!("set_clean_error");
-    }
-
+    *cell_generation = cell_generation.wrapping_add(1);
     finish!(TerminalDirtyPatchOutcome::Patch(TerminalDirtyPatch {
         rows: patch_rows,
         hyperlinks,
     }));
+}
+
+#[cfg(test)]
+thread_local! {
+    static BULK_RENDER_READS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn ghostty_render_cells<T: Copy>(
+    core: &mut GhosttyPaneCore,
+    width: u16,
+    height: u16,
+    project_style: impl Fn(Style) -> T,
+    mut write: impl FnMut(u16, u16, &str, T),
+    force_per_cell: bool,
+) -> Result<bool, crate::ghostty::Error> {
+    use crate::ghostty::{CellColor, CellStyle, RowStyleBuffer};
+
+    core.viewport_scroll_anchor = None;
+    let GhosttyPaneCore {
+        terminal,
+        render_state,
+        cell_generation,
+        clipped_render_rows,
+        host_terminal_theme,
+        initial_default_foreground,
+        initial_default_background,
+        ..
+    } = core;
+    render_state.update(terminal)?;
+    if render_state.dirty().ok() != Some(crate::ghostty::Dirty::Clean) {
+        *cell_generation = cell_generation.wrapping_add(1);
+    }
+
+    let colors = render_state.colors().ok();
+    let default_bg = colors.and_then(|c| {
+        ghostty_default_bg(
+            c.background,
+            *host_terminal_theme,
+            *initial_default_background,
+        )
+    });
+    let default_fg = colors.and_then(|c| {
+        ghostty_default_fg(
+            c.foreground,
+            *host_terminal_theme,
+            *initial_default_foreground,
+        )
+    });
+    let resolved_fg = colors.map(|c| ghostty_color(c.foreground));
+    let resolved_bg = colors.map(|c| ghostty_color(c.background));
+    let palette_overrides = colors
+        .zip(terminal.default_palette().ok())
+        .and_then(|(colors, default)| PaletteOverrides::new(&colors.palette, &default));
+    let hide_kitty_placeholders = crate::kitty_graphics::is_enabled();
+    let blank = project_style(ghostty_default_style(default_fg, default_bg));
+
+    let mut row_iterator = crate::ghostty::RowIterator::new()?;
+    let mut row_cells = crate::ghostty::RowCells::new()?;
+    let mut rows = render_state.populate_row_iterator(&mut row_iterator)?;
+    let mut grapheme_bytes = Vec::new();
+    let mut symbol_scratch = String::new();
+    let mut columns = Vec::new();
+    let mut native_styles = RowStyleBuffer::default();
+    // A numeric style id is only meaningful inside its backing page. Cache the
+    // decoded attributes across rows, not the id (which can be recycled).
+    let mut styles = HashMap::<(CellStyle, Option<CellColor>), T>::new();
+    let mut has_links = false;
+    let mut y = 0;
+    while y < height && rows.next() {
+        let Ok(mut cells) = rows.populate_cells(&mut row_cells) else {
+            break;
+        };
+        let mut x = 0;
+        if let Some(raw) = (!force_per_cell).then(|| rows.raw_cells().ok()).flatten() {
+            let raw = &raw[..raw.len().min(usize::from(width))];
+            columns.clear();
+            let mut last = 0;
+            for (i, cell) in raw.iter().copied().enumerate() {
+                let key = cell.style_key();
+                if key != last && cell.style_id() != 0 {
+                    columns.push(i as u16);
+                }
+                last = key;
+            }
+            if cells.styles_at(&columns, &mut native_styles).is_ok() {
+                #[cfg(test)]
+                {
+                    super::RENDER_CELL_READS.with(|count| count.set(count.get() + raw.len()));
+                    BULK_RENDER_READS.with(|count| {
+                        let (row_calls, complex) = count.get();
+                        count.set((row_calls + 3 + usize::from(!columns.is_empty()), complex));
+                    });
+                }
+                let mut native_styles = native_styles.iter();
+                let mut last = 0;
+                let mut style = blank;
+                for cell in raw.iter().copied() {
+                    let key = cell.style_key();
+                    if key != last {
+                        style = if key == 0 {
+                            blank
+                        } else {
+                            let attributes = if cell.style_id() == 0 {
+                                CellStyle::default()
+                            } else {
+                                native_styles.next().expect("one style per requested run")
+                            };
+                            let background = cell.content_bg();
+                            *styles.entry((attributes, background)).or_insert_with(|| {
+                                let convert =
+                                    |value| ghostty_cell_color(value, palette_overrides.as_ref());
+                                project_style(finish_ghostty_cell_style(
+                                    attributes,
+                                    attributes.fg_color.map(convert).or(default_fg),
+                                    background
+                                        .or(attributes.bg_color)
+                                        .map(convert)
+                                        .or(default_bg),
+                                    resolved_fg,
+                                    resolved_bg,
+                                    palette_overrides.as_ref(),
+                                ))
+                            })
+                        };
+                        last = key;
+                    }
+                    if let Some(ch) = cell.simple_char() {
+                        let mut utf8 = [0; 4];
+                        let symbol = ch.encode_utf8(&mut utf8);
+                        let symbol = if (' '..='~').contains(&ch) || matches!(symbol.width(), 1 | 2)
+                        {
+                            &*symbol
+                        } else {
+                            " "
+                        };
+                        write(x, y, symbol, style);
+                    } else {
+                        has_links |= cell.has_hyperlink();
+                        #[cfg(test)]
+                        BULK_RENDER_READS.with(|count| {
+                            let (row_calls, complex) = count.get();
+                            count.set((row_calls, complex + 1));
+                        });
+                        let wide = cell.wide();
+                        let symbol = cells.select(x).and_then(|()| {
+                            ghostty_buffer_symbol_into(
+                                &cells,
+                                wide,
+                                hide_kitty_placeholders,
+                                &mut grapheme_bytes,
+                                &mut symbol_scratch,
+                            )
+                        });
+                        write(
+                            x,
+                            y,
+                            symbol.unwrap_or_else(|_| ghostty_blank_symbol_for_width(wide)),
+                            style,
+                        );
+                    }
+                    x += 1;
+                }
+            }
+        }
+        if x == 0 {
+            while x < width && cells.next() {
+                #[cfg(test)]
+                super::RENDER_CELL_READS.with(|count| count.set(count.get() + 1));
+                let basic = cells.basic_data().unwrap_or_default();
+                has_links |= basic.has_hyperlink;
+                let style = ghostty_cell_style(
+                    &cells,
+                    &basic,
+                    default_fg,
+                    default_bg,
+                    resolved_fg,
+                    resolved_bg,
+                    palette_overrides.as_ref(),
+                );
+                let symbol = ghostty_buffer_symbol_into(
+                    &cells,
+                    basic.wide,
+                    hide_kitty_placeholders,
+                    &mut grapheme_bytes,
+                    &mut symbol_scratch,
+                )
+                .unwrap_or_else(|_| ghostty_blank_symbol_for_width(basic.wide));
+                write(x, y, symbol, project_style(style));
+                x += 1;
+            }
+        }
+        for x in x..width {
+            write(x, y, " ", blank);
+        }
+        y += 1;
+    }
+    for y in y..height {
+        for x in 0..width {
+            write(x, y, " ", blank);
+        }
+    }
+
+    *clipped_render_rows = render_state.rows().is_ok_and(|rows| rows > height);
+    ghostty_clear_render_dirty(render_state, height);
+    Ok(has_links)
 }
 
 fn ghostty_visible_hyperlinks(
@@ -3067,9 +3498,31 @@ fn ghostty_visible_hyperlinks(
     let mut links = Vec::new();
     let mut y = 0u16;
     while y < area.height && rows.next() {
+        if let Ok(raw) = rows.raw_cells() {
+            let mut linked = raw
+                .iter()
+                .copied()
+                .take(usize::from(area.width))
+                .enumerate()
+                .filter_map(|(x, cell)| cell.has_hyperlink().then_some(x as u16))
+                .peekable();
+            if linked.peek().is_some() {
+                let mut cells = rows.populate_cells(&mut row_cells)?;
+                for x in linked {
+                    if let Some(uri) = terminal.viewport_hyperlink_uri(x, y.into())? {
+                        cells.select(x)?;
+                        links.push(((area.x + x, area.y + y), ghostty_cell_symbol(&cells)?, uri));
+                    }
+                }
+            }
+            y += 1;
+            continue;
+        }
         let mut cells = rows.populate_cells(&mut row_cells)?;
         let mut x = 0u16;
         while x < area.width && cells.next() {
+            #[cfg(test)]
+            super::RENDER_CELL_READS.with(|count| count.set(count.get() + 1));
             if cells.has_hyperlink()? {
                 if let Some(uri) = terminal.viewport_hyperlink_uri(x, y.into())? {
                     links.push(((area.x + x, area.y + y), ghostty_cell_symbol(&cells)?, uri));
@@ -3119,17 +3572,7 @@ fn ghostty_detection_text(core: &mut GhosttyPaneCore) -> Result<String, crate::g
 }
 
 fn ghostty_active_text(core: &GhosttyPaneCore) -> Result<String, crate::ghostty::Error> {
-    let total_rows = core.terminal.total_rows()?;
-    let rows = usize::from(core.terminal.rows()?);
-    let cols = core.terminal.cols()?;
-    if total_rows == 0 || rows == 0 || cols == 0 {
-        return Ok(String::new());
-    }
-    core.terminal.read_text_screen(
-        (0, total_rows.saturating_sub(rows) as u32),
-        (cols - 1, (total_rows - 1) as u32),
-        false,
-    )
+    core.terminal.read_text_active()
 }
 
 fn ghostty_detection_text_for_cache(
@@ -3395,24 +3838,29 @@ fn ghostty_screen_row(
     let mut blanks = 0;
     // Keep one page lookup per row and reuse grapheme storage across its cells.
     terminal.for_each_screen_row_cell(y, |wide, graphemes| {
-        if wide == crate::ghostty::CellWide::SpacerTail {
-            return;
-        }
-        if graphemes.is_empty()
-            || graphemes.first().copied() == Some(crate::ghostty::KITTY_UNICODE_PLACEHOLDER)
-        {
-            blanks += 1;
-        } else {
-            line.extend(std::iter::repeat_n(' ', std::mem::take(&mut blanks)));
-            for &codepoint in graphemes {
-                if let Some(ch) = char::from_u32(codepoint) {
-                    line.push(ch);
-                }
-            }
-        }
+        append_row_cell(&mut line, &mut blanks, wide, graphemes);
     })?;
     line.truncate(line.trim_end().len());
     Ok(line)
+}
+
+fn append_row_cell(
+    line: &mut String,
+    blanks: &mut usize,
+    wide: crate::ghostty::CellWide,
+    graphemes: &[u32],
+) {
+    if wide == crate::ghostty::CellWide::SpacerTail {
+        return;
+    }
+    if graphemes.is_empty()
+        || graphemes.first().copied() == Some(crate::ghostty::KITTY_UNICODE_PLACEHOLDER)
+    {
+        *blanks += 1;
+    } else {
+        line.extend(std::iter::repeat_n(' ', std::mem::take(blanks)));
+        line.extend(graphemes.iter().copied().filter_map(char::from_u32));
+    }
 }
 
 fn ghostty_line_from_cells(
@@ -3528,34 +3976,42 @@ fn ghostty_buffer_symbol_into<'a>(
     Ok(symbol_scratch.as_str())
 }
 
-fn ghostty_reset_cell(
-    cell: &mut ratatui::buffer::Cell,
-    default_fg: Option<Color>,
-    default_bg: Option<Color>,
-) {
-    cell.reset();
-    cell.set_symbol(" ");
-    if let Some(bg) = default_bg {
-        cell.set_bg(bg);
-    }
-    if let Some(fg) = default_fg {
-        cell.set_fg(fg);
-    }
-}
-
 fn blank_cell_data(default_fg: Option<Color>, default_bg: Option<Color>) -> CellData {
     cell_data_from_style(" ".into(), ghostty_default_style(default_fg, default_bg))
 }
 
-fn cell_data_from_style(symbol: crate::protocol::CellSymbol, style: Style) -> CellData {
-    CellData {
-        symbol,
-        fg: crate::protocol::color_to_u32(style.fg.unwrap_or(Color::Reset)),
-        bg: crate::protocol::color_to_u32(style.bg.unwrap_or(Color::Reset)),
-        modifier: crate::protocol::modifier_to_u16(style.add_modifier),
-        skip: false,
-        hyperlink: None,
+#[derive(Clone, Copy)]
+struct WireCellStyle {
+    fg: u32,
+    bg: u32,
+    modifier: u16,
+}
+
+impl From<Style> for WireCellStyle {
+    fn from(style: Style) -> Self {
+        Self {
+            fg: crate::protocol::color_to_u32(style.fg.unwrap_or(Color::Reset)),
+            bg: crate::protocol::color_to_u32(style.bg.unwrap_or(Color::Reset)),
+            modifier: crate::protocol::modifier_to_u16(style.add_modifier),
+        }
     }
+}
+
+impl WireCellStyle {
+    fn cell(self, symbol: crate::protocol::CellSymbol) -> CellData {
+        CellData {
+            symbol,
+            fg: self.fg,
+            bg: self.bg,
+            modifier: self.modifier,
+            skip: false,
+            hyperlink: None,
+        }
+    }
+}
+
+fn cell_data_from_style(symbol: crate::protocol::CellSymbol, style: Style) -> CellData {
+    WireCellStyle::from(style).cell(symbol)
 }
 
 fn ghostty_default_style(default_fg: Option<Color>, default_bg: Option<Color>) -> Style {
@@ -3578,13 +4034,13 @@ fn ghostty_cell_style(
     resolved_bg: Option<Color>,
     palette_overrides: Option<&PaletteOverrides>,
 ) -> Style {
-    let mut fg = basic
+    let fg = basic
         .style
         .fg_color
         .map(|color| ghostty_cell_color(color, palette_overrides))
         .or_else(|| cells.fg_color().ok().flatten().map(ghostty_color))
         .or(default_fg);
-    let mut bg = cells
+    let bg = cells
         .content_bg_color()
         .ok()
         .flatten()
@@ -3592,10 +4048,28 @@ fn ghostty_cell_style(
         .map(|color| ghostty_cell_color(color, palette_overrides))
         .or_else(|| cells.bg_color().ok().flatten().map(ghostty_color))
         .or(default_bg);
-    if basic.style.invisible {
-        fg = bg.or(default_bg);
+    finish_ghostty_cell_style(
+        basic.style,
+        fg,
+        bg,
+        resolved_fg,
+        resolved_bg,
+        palette_overrides,
+    )
+}
+
+fn finish_ghostty_cell_style(
+    attributes: crate::ghostty::CellStyle,
+    mut fg: Option<Color>,
+    mut bg: Option<Color>,
+    resolved_fg: Option<Color>,
+    resolved_bg: Option<Color>,
+    palette_overrides: Option<&PaletteOverrides>,
+) -> Style {
+    if attributes.invisible {
+        fg = bg;
     }
-    if basic.style.inverse {
+    if attributes.inverse {
         // When the background is transparent (None), resolve it to the
         // actual terminal background color before swapping.  Otherwise
         // the swapped fg becomes None (Color::Reset) which the host
@@ -3611,33 +4085,32 @@ fn ghostty_cell_style(
     }
 
     let mut style = ghostty_default_style(fg, bg);
-    if let Some(underline_color) = basic
-        .style
+    if let Some(underline_color) = attributes
         .underline_color
         .map(|color| ghostty_cell_color(color, palette_overrides))
     {
         style = style.underline_color(underline_color);
     }
     let mut modifiers = Modifier::empty();
-    if basic.style.bold {
+    if attributes.bold {
         modifiers |= Modifier::BOLD;
     }
-    if basic.style.italic {
+    if attributes.italic {
         modifiers |= Modifier::ITALIC;
     }
-    if basic.style.faint {
+    if attributes.faint {
         modifiers |= Modifier::DIM;
     }
-    if basic.style.blink {
+    if attributes.blink {
         modifiers |= Modifier::SLOW_BLINK;
     }
-    if basic.style.underlined {
+    if attributes.underlined {
         modifiers |= Modifier::UNDERLINED;
     }
-    if basic.style.strikethrough {
+    if attributes.strikethrough {
         modifiers |= Modifier::CROSSED_OUT;
     }
-    modifiers = crate::protocol::modifier_with_underline_style(modifiers, basic.style.underline);
+    modifiers = crate::protocol::modifier_with_underline_style(modifiers, attributes.underline);
     style.add_modifier(modifiers)
 }
 
@@ -3982,6 +4455,107 @@ mod tests {
 
     fn rgb(r: u8, g: u8, b: u8) -> crate::ghostty::RgbColor {
         crate::ghostty::RgbColor { r, g, b }
+    }
+
+    #[test]
+    fn bulk_row_render_matches_per_cell_for_randomized_styles_and_symbols() {
+        use std::fmt::Write as _;
+
+        const COLS: u16 = 47;
+        const ROWS: u16 = 13;
+        let (tx, _rx) = mpsc::channel(4);
+        let mut terminal = crate::ghostty::Terminal::new(COLS, ROWS, 256_000).unwrap();
+        let styles = [
+            "\x1b[0m",
+            "\x1b[0;1;2;3;4;5;9;31;44m",
+            "\x1b[0;7m",
+            "\x1b[0;7;8;38;2;18;200;3m",
+            "\x1b[0;4:3;58:2::17:52:99;48;5;113m",
+            "\x1b[0;38;5;19;48;2;179;88;33m",
+        ];
+        let symbols = ["x", " ", "界", "a\u{301}\u{308}", "❤️", "ｶﾞ", "─", "🦊", "é"];
+        let mut seed = 0x9d73_adefu32;
+        let mut random = |count| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed as usize) % count
+        };
+        let mut input = String::from("\x1b]4;19;#112233\x07\x1b]10;#abc010\x07\x1b]11;#030405\x07");
+        for _ in 0..60 {
+            for _ in 0..9 {
+                input.push_str(styles[random(styles.len())]);
+                let link = random(4) == 0;
+                if link {
+                    write!(
+                        &mut input,
+                        "\x1b]8;id=same;https://example.test/{}\x1b\\",
+                        random(2)
+                    )
+                    .unwrap();
+                }
+                for _ in 0..random(10) {
+                    input.push_str(symbols[random(symbols.len())]);
+                }
+                if link {
+                    input.push_str("\x1b]8;;\x1b\\");
+                }
+            }
+            input.push_str("\x1b[K\r\n");
+        }
+        // Include edge wrapping and both palette and RGB background-only cells.
+        write!(
+            &mut input,
+            "\x1b[1;{COLS}H界\x1b[3;7H\x1b[0;48;2;40;50;60m\x1b[K"
+        )
+        .unwrap();
+        terminal.write(input.as_bytes());
+        let pane = GhosttyPaneTerminal::new(terminal, tx).unwrap();
+        let mut core = pane.core.lock().unwrap();
+        let mut capture = |oracle| {
+            let mut cells = Vec::new();
+            ghostty_render_cells(
+                &mut core,
+                COLS,
+                ROWS,
+                std::convert::identity,
+                |_, _, symbol, style| cells.push((symbol.to_owned(), style)),
+                oracle,
+            )
+            .unwrap();
+            cells
+        };
+
+        BULK_RENDER_READS.set((0, 0));
+        let bulk = capture(false);
+        let (row_calls, complex_calls) = BULK_RENDER_READS.get();
+        assert!(row_calls >= 3 * usize::from(ROWS));
+        assert!(complex_calls > 0);
+        assert_eq!(bulk, capture(true));
+    }
+
+    #[test]
+    fn blank_row_render_uses_only_row_ffi_calls() {
+        for cols in [20, 190] {
+            let (tx, _rx) = mpsc::channel(4);
+            let terminal = crate::ghostty::Terminal::new(cols, 50, 0).unwrap();
+            let pane = GhosttyPaneTerminal::new(terminal, tx).unwrap();
+            let mut core = pane.core.lock().unwrap();
+
+            BULK_RENDER_READS.set((0, 0));
+            ghostty_render_cells(
+                &mut core,
+                cols,
+                50,
+                WireCellStyle::from,
+                |_, _, symbol, _| assert_eq!(symbol, " "),
+                false,
+            )
+            .unwrap();
+            // One advance, one cell handle, and one raw view per row, no
+            // style, grapheme or single-cell requests.
+            assert_eq!(BULK_RENDER_READS.get(), (150, 0));
+        }
     }
 
     #[test]
@@ -4538,6 +5112,28 @@ mod tests {
         assert_eq!(result.clipboard_writes, vec![b"clipboard".to_vec()]);
         assert_eq!(result.reported_cwd, None);
         assert!(result.terminal_responses.is_empty());
+    }
+
+    #[test]
+    fn restore_does_not_send_replayed_terminal_query_responses_to_shell() {
+        let query = "\x1b[6n";
+        let pane = GhosttyPaneTerminal::prepare_spawn(
+            24,
+            80,
+            4096,
+            crate::terminal_theme::TerminalTheme::default(),
+            None,
+            false,
+            Some(query),
+        )
+        .unwrap();
+        let (tx, _rx) = mpsc::channel(4);
+        let pane_id = PaneId::from_raw(1);
+
+        let live = pane.process_pty_bytes(pane_id, 0, b"shell output", &tx);
+        assert!(live.terminal_responses.is_empty());
+        let reply = pane.process_pty_bytes(pane_id, 0, query.as_bytes(), &tx);
+        assert_eq!(reply.terminal_responses.len(), 1);
     }
 
     #[test]

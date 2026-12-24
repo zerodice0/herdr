@@ -193,12 +193,7 @@ impl App {
         workspace_id: &str,
         correlation_id: &str,
     ) -> Option<PluginInvocationContext> {
-        let ws_idx = self
-            .state
-            .workspaces
-            .iter()
-            .enumerate()
-            .find_map(|(idx, _)| (self.public_workspace_id(idx) == workspace_id).then_some(idx))?;
+        let ws_idx = self.parse_current_workspace_id(workspace_id)?;
         Some(self.plugin_context_for_workspace(ws_idx, correlation_id))
     }
 

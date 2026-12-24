@@ -62,10 +62,10 @@ pub(super) fn server_reader_thread(
 
         let message = protocol::read_message(&mut stream, max_frame_size).and_then(|message| {
             match &mut surface_decoder {
-                Some(decoder) => decoder.decode(message).map_err(|error| {
+                Some(decoder) => decoder.decode_retaining_grid(message).map_err(|error| {
                     protocol::FramingError::Io(io::Error::new(io::ErrorKind::InvalidData, error))
                 }),
-                None => Ok(message),
+                None => Ok(message.into()),
             }
         });
         match message {
@@ -74,7 +74,8 @@ pub(super) fn server_reader_thread(
                     .blocking_send(ClientLoopEvent::ServerMessage {
                         endpoint_id: endpoint_id.clone(),
                         generation,
-                        message: Box::new(msg),
+                        message: Box::new(msg.message),
+                        retained_grid: msg.retained_grid,
                     })
                     .is_err()
                 {

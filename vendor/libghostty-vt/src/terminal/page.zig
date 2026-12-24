@@ -810,6 +810,58 @@ pub const Page = struct {
         };
     }
 
+    /// Start from ordinary capacities and carry only the growth tiers still
+    /// needed by the tail. Never carry more than was actually allocated.
+    pub fn continuationCapacity(self: *const Page, initial: Capacity) Capacity {
+        var cap = initial;
+        const previous = self.capacity;
+
+        if (cap.styles < previous.styles) {
+            const styles = self.styles.count();
+            while (cap.styles < previous.styles and styles >= StyleSet.Layout.init(cap.styles).cap) {
+                cap.styles = @min(cap.styles *| 2, previous.styles);
+            }
+        }
+
+        if (cap.grapheme_bytes < previous.grapheme_bytes) {
+            const used = self.grapheme_alloc.usedBytes(self.memory);
+            while (cap.grapheme_bytes < previous.grapheme_bytes) {
+                const l = GraphemeAlloc.layout(cap.grapheme_bytes);
+                if (used <= l.total_size - l.chunks_start) break;
+                cap.grapheme_bytes = @min(cap.grapheme_bytes *| 2, previous.grapheme_bytes);
+            }
+        }
+
+        const cells = if (cap.string_bytes < previous.string_bytes or
+            cap.hyperlink_bytes < previous.hyperlink_bytes)
+            self.hyperlinkCount()
+        else
+            0;
+        if (cells != 0) {
+            if (cap.string_bytes < previous.string_bytes) {
+                const used = self.string_alloc.usedBytes(self.memory);
+                while (cap.string_bytes < previous.string_bytes) {
+                    const l = StringAlloc.layout(cap.string_bytes);
+                    if (used <= l.total_size - l.chunks_start) break;
+                    cap.string_bytes = @min(cap.string_bytes *| 2, previous.string_bytes);
+                }
+            }
+
+            if (cap.hyperlink_bytes < previous.hyperlink_bytes) {
+                const links = self.hyperlink_set.count();
+                while (cap.hyperlink_bytes < previous.hyperlink_bytes) {
+                    const count = cap.hyperlink_bytes / @sizeOf(hyperlink.Set.Item);
+                    const set = hyperlink.Set.Layout.init(@intCast(count));
+                    const map = hyperlink.Map.layout(@as(u32, count) * hyperlink_cell_multiplier);
+                    if (links < set.cap and cells <= hyperlink.Map.Unmanaged.maxLoadForCapacity(map.capacity)) break;
+                    cap.hyperlink_bytes = @min(cap.hyperlink_bytes *| 2, previous.hyperlink_bytes);
+                }
+            }
+        }
+
+        return cap;
+    }
+
     /// Clone the contents of another page into this page. The capacities
     /// can be different, but the size of the other page must fit into
     /// this page.
@@ -834,8 +886,9 @@ pub const Page = struct {
 
         const other_rows = other.rows.ptr(other.memory)[y_start..y_end];
         const rows = self.rows.ptr(self.memory)[0 .. y_end - y_start];
+        var link_cache: LinkCloneCache = .{};
         for (rows, other_rows) |*dst_row, *src_row| {
-            try self.cloneRowFrom(other, dst_row, src_row);
+            try self.clonePartialRowFromCached(other, dst_row, src_row, 0, self.size.cols, &link_cache);
         }
 
         // We should remain consistent
@@ -868,6 +921,25 @@ pub const Page = struct {
         x_start: usize,
         x_end_req: usize,
     ) CloneFromError!void {
+        var link_cache: LinkCloneCache = .{};
+        try self.clonePartialRowFromCached(other, dst_row, src_row, x_start, x_end_req, &link_cache);
+    }
+
+    const LinkCloneCache = struct {
+        src: hyperlink.Id = 0,
+        dst: hyperlink.Id = 0,
+        hits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+    };
+
+    fn clonePartialRowFromCached(
+        self: *Page,
+        other: *const Page,
+        dst_row: *Row,
+        src_row: *const Row,
+        x_start: usize,
+        x_end_req: usize,
+        link_cache: *LinkCloneCache,
+    ) CloneFromError!void {
         // This whole operation breaks integrity until the end.
         self.pauseIntegrityChecks(true);
         defer {
@@ -883,7 +955,11 @@ pub const Page = struct {
 
         // If our destination has styles or graphemes then we need to
         // clear some state. This will free up the managed memory as well.
-        if (dst_row.managedMemory()) self.clearCells(dst_row, x_start, x_end);
+        if (dst_row.managedMemory()) {
+            self.clearCells(dst_row, x_start, x_end);
+            // Clearing can release the last reference holding the cached ID.
+            link_cache.src = 0;
+        }
 
         // Copy all the row metadata but keep our cells offset
         dst_row.* = copy: {
@@ -964,8 +1040,14 @@ pub const Page = struct {
                         return error.HyperlinkMapOutOfMemory;
                     }
 
-                    const other_link = other.hyperlink_set.get(other.memory, id);
                     const dst_id = dst_id: {
+                        if (id == link_cache.src) {
+                            if (builtin.is_test) link_cache.hits += 1;
+                            self.hyperlink_set.use(self.memory, link_cache.dst);
+                            break :dst_id link_cache.dst;
+                        }
+                        const other_link = other.hyperlink_set.get(other.memory, id);
+
                         // First check if the link already exists in our page,
                         // and increment its refcount if so, since we're about
                         // to use it.
@@ -987,6 +1069,7 @@ pub const Page = struct {
                             // The string alloc capacity needs to be increased.
                             return error.StringAllocOutOfMemory;
                         };
+                        errdefer dst_link.free(self);
 
                         // Add it, preferring to use the same ID as the other
                         // page, since this *probably* speeds up full-page
@@ -1009,6 +1092,8 @@ pub const Page = struct {
                     };
 
                     try self.setHyperlink(dst_row, dst_cell, dst_id);
+                    link_cache.src = id;
+                    link_cache.dst = dst_id;
                 }
                 if (src_cell.style_id != stylepkg.default_id) style: {
                     dst_row.styled = true;
@@ -1716,6 +1801,41 @@ pub const Page = struct {
         row.styled = false;
     }
 
+    pub const ReflowSummary = struct {
+        min_cols: size.CellCountInt = 0,
+        last_row_has_content: bool = false,
+    };
+
+    /// Facts needed to move this page without replaying its rows. Capacity
+    /// beyond size.cols is already zero: every truncation either clears the
+    /// discarded cells or proves they are zero.
+    pub fn reflowSummary(self: *const Page) ?ReflowSummary {
+        const rows = self.rows.ptr(self.memory)[0..self.size.rows];
+        for (rows) |row| {
+            if (row.wrap or row.wrap_continuation or row.kitty_virtual_placeholder)
+                return null;
+        }
+
+        var result: ReflowSummary = .{};
+        for (rows) |*row| {
+            const cells = self.getCells(row);
+            const end = Cell.nonZeroEnd(cells);
+            result.last_row_has_content = end != 0 or row.semantic_prompt != .none;
+            if (end == 0) continue;
+
+            const last = cells[end - 1];
+            // Reflow discards trailing cells that are semantically empty even
+            // if their backing bits (style, protection, etc.) are nonzero.
+            if (last.isEmpty() or last.wide == .spacer_head) return null;
+            // A no-reflow truncation can leave a wide head without its tail.
+            // Reflow cannot keep that head in the new last column.
+            const cols = end + @intFromBool(last.wide == .wide);
+            if (cols > std.math.maxInt(size.CellCountInt)) return null;
+            result.min_cols = @max(result.min_cols, @as(size.CellCountInt, @intCast(cols)));
+        }
+        return result;
+    }
+
     /// Returns true if this page is dirty at all.
     pub inline fn isDirty(self: *const Page) bool {
         if (self.dirty) return true;
@@ -2309,6 +2429,23 @@ pub const Cell = packed struct(u64) {
 
     pub inline fn isZero(self: Cell) bool {
         return @as(u64, @bitCast(self)) == 0;
+    }
+
+    /// The end of the last nonzero cell, or zero if the row is all zero.
+    fn nonZeroEnd(cells: []const Cell) usize {
+        const lanes = @import("../simd/main.zig").lanes(Backing) orelse 8;
+        const Group = @Vector(lanes, Backing);
+        var end = cells.len;
+        while (end >= lanes) : (end -= lanes) {
+            const group: Group = @bitCast(cells[end - lanes ..][0..lanes].*);
+            if (@reduce(.Or, group) != 0) {
+                while (cells[end - 1].isZero()) end -= 1;
+                return end;
+            }
+        }
+
+        while (end > 0 and cells[end - 1].isZero()) end -= 1;
+        return end;
     }
 
     /// Returns true if this cell represents a cell with text to render.
@@ -3340,6 +3477,63 @@ test "Page cloneFrom hyperlinks exact capacity" {
 
     // We should have the same number of hyperlinks
     try testing.expectEqual(page2.hyperlinkCount(), page.hyperlinkCount());
+}
+
+test "Page link clone cache matches uncached copies with conflicting page IDs" {
+    const cap: Capacity = .{ .cols = 4, .rows = 3 };
+    var src = try Page.init(cap);
+    defer src.deinit();
+    var cached = try Page.init(cap);
+    defer cached.deinit();
+    var reference = try Page.init(cap);
+    defer reference.deinit();
+
+    // Equal explicit IDs with different URIs are distinct links.
+    const a: hyperlink.Hyperlink = .{ .id = .{ .explicit = "shared" }, .uri = "file:///a" };
+    const b: hyperlink.Hyperlink = .{ .id = .{ .explicit = "shared" }, .uri = "file:///b" };
+    const a_id = try src.insertHyperlink(a);
+    const b_id = try src.insertHyperlink(b);
+
+    for (0..3) |y| {
+        for (0..4) |x| {
+            const rac = src.getRowAndCell(x, y);
+            const id = if (y == 2 and x % 2 == 0) b_id else a_id;
+            src.hyperlink_set.use(src.memory, id);
+            try src.setHyperlink(rac.row, rac.cell, id);
+        }
+    }
+    for ([_]*Page{ &cached, &reference }) |dst| {
+        const id = try dst.insertHyperlink(b);
+        try testing.expectEqual(a_id, id);
+        const rac = dst.getRowAndCell(0, 2);
+        dst.hyperlink_set.use(dst.memory, id);
+        try dst.setHyperlink(rac.row, rac.cell, id);
+    }
+
+    var cache: Page.LinkCloneCache = .{};
+    for (0..3) |y| {
+        try cached.clonePartialRowFromCached(&src, cached.getRow(y), src.getRow(y), 0, 4, &cache);
+        for (0..4) |x| {
+            try reference.clonePartialRowFrom(&src, reference.getRow(y), src.getRow(y), x, x + 1);
+        }
+    }
+    try testing.expect(cache.hits > 0);
+    try cached.verifyIntegrity(testing.allocator);
+    try reference.verifyIntegrity(testing.allocator);
+
+    for (0..3) |y| {
+        for (0..4) |x| {
+            const cached_id = cached.lookupHyperlink(cached.getRowAndCell(x, y).cell).?;
+            const reference_id = reference.lookupHyperlink(reference.getRowAndCell(x, y).cell).?;
+            const actual = cached.hyperlink_set.get(cached.memory, cached_id);
+            const expected = reference.hyperlink_set.get(reference.memory, reference_id);
+            try testing.expect(actual.eql(cached.memory, expected, reference.memory));
+            try testing.expectEqual(
+                reference.hyperlink_set.refCount(reference.memory, reference_id),
+                cached.hyperlink_set.refCount(cached.memory, cached_id),
+            );
+        }
+    }
 }
 
 test "Page cloneFrom graphemes" {

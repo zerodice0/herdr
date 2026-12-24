@@ -3,12 +3,25 @@ use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 
-#[repr(C)]
-struct CloneRange {
-    src_fd: i64,
-    src_offset: u64,
-    src_length: u64,
-    dest_offset: u64,
+/// Clone a nonempty extent without falling back to byte copies.
+pub fn clone_file_range(
+    source_fd: libc::c_int,
+    destination: &File,
+    source_offset: u64,
+    length: std::num::NonZeroU64,
+    destination_offset: u64,
+) -> io::Result<()> {
+    let range = libc::file_clone_range {
+        src_fd: i64::from(source_fd),
+        src_offset: source_offset,
+        src_length: length.get(),
+        dest_offset: destination_offset,
+    };
+    // SAFETY: the kernel consumes a valid range and does not take ownership of either fd.
+    if unsafe { libc::ioctl(destination.as_raw_fd(), libc::FICLONERANGE, &range) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn stat(fd: libc::c_int) -> io::Result<libc::stat> {
@@ -62,23 +75,9 @@ pub(crate) fn clone_native_image_source(
     {
         return Err(invalid());
     }
-    let range = CloneRange {
-        src_fd: source_fd,
-        src_offset: 0,
-        src_length: expected_len as u64,
-        dest_offset: 0,
-    };
-    // Explicit nonzero length is essential: FICLONE (or a zero range length)
-    // clones through EOF and source growth could exceed the reservation before
-    // post-validation. This request cannot extend the destination past the
-    // reservation even if the producer changes size concurrently. Filesystems
-    // requiring block alignment may reject an EOF range after concurrent growth;
-    // that is a normal fallback, never a reason to try an unbounded clone.
-    // SAFETY: the request consumes a valid repr(C) range, both descriptors stay
-    // open throughout the call, and the source descriptor is never owned here.
-    if unsafe { libc::ioctl(destination.as_raw_fd(), libc::FICLONERANGE, &range) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    // Cloning through EOF could exceed the reservation if the producer grows.
+    let length = std::num::NonZeroU64::new(expected_len as u64).ok_or_else(invalid)?;
+    clone_file_range(fd, destination, 0, length, 0)?;
     let after = stat(destination.as_raw_fd())?;
     if !valid_source(&stat(fd)?)
         || after.st_dev != dest.st_dev

@@ -1,3 +1,5 @@
+type InputActivityCallback = Box<dyn Fn() + Send + 'static>;
+
 #[cfg(unix)]
 mod unix;
 
@@ -202,7 +204,10 @@ mod windows {
     pub(crate) struct PtyIoActor;
 
     impl PtyIoActor {
-        pub(crate) fn spawn(config: PtyIoActorConfig) -> std::io::Result<PtyIoActorHandle> {
+        pub(crate) fn spawn_with_input_activity(
+            config: PtyIoActorConfig,
+            _on_input_written: Option<super::InputActivityCallback>,
+        ) -> std::io::Result<PtyIoActorHandle> {
             let PtyIoActorConfig {
                 pane_id,
                 master,

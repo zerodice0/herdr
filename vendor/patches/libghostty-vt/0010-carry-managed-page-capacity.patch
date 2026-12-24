@@ -1,0 +1,468 @@
+diff --git a/vendor/libghostty-vt/src/terminal/PageList.zig b/vendor/libghostty-vt/src/terminal/PageList.zig
+index 0074c72..7859c1e 100644
+--- a/vendor/libghostty-vt/src/terminal/PageList.zig
++++ b/vendor/libghostty-vt/src/terminal/PageList.zig
+@@ -4080,20 +4080,14 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
+ 
+     // Slower path: we have no space, we need to allocate a new page.
+ 
+-    // Get the layout first so our failable work is done early.
+-    // We'll need this for both paths.
+-    const cap = initialCapacity(self.cols);
++    const layout = continuationLayout(self.cols, last.pageIfResident());
++    const pooled = layout.total_size <= std_size;
+ 
+-    // If allocation would exceed our max size, we prune the first page.
+-    // We don't need to reallocate because we can simply reuse that first
+-    // page.
+-    //
+-    // We only take this path if we have more than one page since pruning
+-    // reuses the popped page. It is possible to have a single page and
+-    // exceed the max size if that page was adjusted to be larger after
+-    // initial allocation.
+-    if (self.pages.first != null and
+-        self.pages.first != self.pages.last and
++    // Admit the next page at the same threshold as an ordinary page that
++    // grows after allocation. Once created, it counts at its full size
++    // toward the next prune. Charging the hint up front could discard a
++    // history page earlier solely because its successor grew sooner.
++    if (self.pages.first != self.pages.last and
+         self.page_size + PagePool.item_size > self.limits.max(.bytes))
+     prune: {
+         const first = self.pages.popFirst().?;
+@@ -4140,26 +4134,20 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
+         }
+         self.viewport_pin.garbage = false;
+ 
+-        switch (first.owned) {
+-            // Pool-owned pages are reused below.
+-            .pool => {},
+-
+-            // Heap-owned pages can't be reused because they may be
+-            // any size (larger or smaller than a standard page), so
+-            // just destroy them.
+-            .heap => {
+-                self.destroyNode(first);
+-                break :prune;
+-            },
++        if (!pooled or first.owned == .heap) {
++            self.destroyNode(first);
++            break :prune;
+         }
+ 
+         // Reset our memory
+         const buf = first.restore(.discard).memory;
+         @memset(buf, 0);
+         assert(buf.len <= std_size);
++        const item: *align(std.heap.page_size_min) [std_size]u8 =
++            @ptrCast(@alignCast(buf.ptr));
+ 
+         // Initialize our new page and reinsert it as the last
+-        first.data = .{ .resident = .initBuf(.init(buf), Page.layout(cap)) };
++        first.data = .{ .resident = .initBuf(.init(item), layout) };
+         const page = first.page();
+         page.size.rows = 1;
+         self.pages.insertAfter(last, first);
+@@ -4184,15 +4172,13 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
+     }
+ 
+     // We need to allocate a new memory buffer.
+-    const next_node = try self.createPage(.{ .cap = cap });
++    const next_node = try self.createPage(.{ .cap = layout.capacity });
+     // we don't errdefer this because we've added it to the linked
+     // list and its fine to have dangling unused pages.
+     self.pages.append(next_node);
+     const page = next_node.page();
+     page.size.rows = 1;
+ 
+-    // We should never be more than our max size here because we've
+-    // verified the case above.
+     page.assertIntegrity();
+ 
+     // Record the increased row count
+@@ -4204,6 +4190,31 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
+     return next_node;
+ }
+ 
++fn continuationLayout(cols: size.CellCountInt, tail: ?*const Page) Page.Layout {
++    const initial = initialCapacity(cols);
++    var hinted = if (tail) |page| page.continuationCapacity(initial) else initial;
++    const layout = Page.layout(hinted);
++    if (layout.total_size <= std_size) return layout;
++    // An unusually large page should not reserve that much speculative
++    // space in its successor. The regular growth path can still reach it.
++    const ordinary = Page.layout(initial);
++    if (layout.total_size > @min(size.max_page_size, @as(u64, ordinary.total_size) * 4)) return ordinary;
++
++    // Prefer a pooled layout only if nearly all ordinary rows fit and
++    // it retains at least as many rows per byte as the grown layout.
++    const metadata = Page.MetaLayout.init(hinted).total_size;
++    if (metadata >= std_size) return layout;
++    const row_bytes = @sizeOf(Row) + @as(usize, cols) * @sizeOf(pagepkg.Cell);
++    hinted.rows = @intCast(@min(initial.rows, (std_size - metadata) / row_bytes));
++    while (@as(u32, hinted.rows) * 100 >= @as(u32, initial.rows) * 97) : (hinted.rows -= 1) {
++        const candidate = Page.layout(hinted);
++        if (candidate.total_size > std_size) continue;
++        if (@as(u64, hinted.rows) * layout.total_size < @as(u64, initial.rows) * std_size) break;
++        return candidate;
++    }
++    return layout;
++}
++
+ /// Possible dimensions to increase capacity for.
+ pub const IncreaseCapacity = enum {
+     styles,
+diff --git a/vendor/libghostty-vt/src/terminal/Terminal.zig b/vendor/libghostty-vt/src/terminal/Terminal.zig
+index 087c1d4..6848d79 100644
+--- a/vendor/libghostty-vt/src/terminal/Terminal.zig
++++ b/vendor/libghostty-vt/src/terminal/Terminal.zig
+@@ -7293,6 +7293,85 @@ test "Terminal: print over cell with same hyperlink" {
+     try testing.expect(t.isDirty(.{ .screen = .{ .x = 0, .y = 0 } }));
+ }
+ 
++test "Terminal: consecutive linked pages carry capacity and plain output drops it" {
++    var t = try init(testing.io, testing.allocator, .{
++        .cols = 800,
++        .rows = 3,
++        .max_scrollback_bytes = null,
++    });
++    defer t.deinit(testing.allocator);
++
++    var stream = t.vtStream();
++    defer stream.deinit();
++    const pages = &t.screens.active.pages.pages;
++    const ordinary = pages.last.?.capacity();
++    var linked_rows: usize = 0;
++    const uri_prefix = "file:///workspace/project/source/file-";
++
++    for (0..3) |i| {
++        const cap = pages.last.?.capacity();
++        const serial = pages.last.?.serial;
++        for (0..cap.rows) |_| {
++            var buf: [256]u8 = undefined;
++            const input = try std.fmt.bufPrint(
++                &buf,
++                "\x1b]8;;" ++ uri_prefix ++ "{d}-0.rs\x07abcdefgh\x1b]8;;\x07 " ++
++                    "\x1b]8;id=shared;" ++ uri_prefix ++ "{d}-1.rs\x1b\\ijklmnop\x1b]8;;\x1b\\\r\n",
++                .{ linked_rows, linked_rows },
++            );
++            stream.nextSlice(input);
++            linked_rows += 1;
++        }
++        if (i != 0) {
++            // Replacing a page assigns a new serial. Continuing the same
++            // workload should not have caused even one growth clone.
++            try testing.expectEqual(serial, pages.last.?.prev.?.serial);
++        }
++        const previous = pages.last.?.prev.?.capacity();
++        const next = pages.last.?.capacity();
++        try testing.expect(next.hyperlink_bytes > ordinary.hyperlink_bytes);
++        try testing.expect(next.string_bytes > ordinary.string_bytes);
++
++        const pooled_bytes = pagepkg.Page.layout(pagepkg.std_capacity).total_size;
++        const previous_bytes = @max(pooled_bytes, pagepkg.Page.layout(previous).total_size);
++        const next_bytes = @max(pooled_bytes, pagepkg.Page.layout(next).total_size);
++        try testing.expect(@as(u64, next.rows) * previous_bytes >= @as(u64, previous.rows) * next_bytes);
++    }
++
++    for (0..pages.last.?.capacity().rows) |_| stream.nextSlice("ordinary\r\n");
++    try testing.expectEqual(ordinary, pages.last.?.capacity());
++
++    var y: usize = 0;
++    var node_ = pages.first;
++    while (node_) |node| : (node_ = node.next) {
++        const page = node.page();
++        try page.verifyIntegrity(testing.allocator);
++        for (0..page.size.rows) |py| {
++            for (page.getCells(page.getRow(py)), 0..) |*cell, x| {
++                if (y >= linked_rows or x >= 17 or x == 8) {
++                    try testing.expect(!cell.hyperlink);
++                    continue;
++                }
++                const second = x > 8;
++                const id = page.lookupHyperlink(cell) orelse return error.TestExpectedEqual;
++                const link = page.hyperlink_set.get(page.memory, id);
++                var buf: [64]u8 = undefined;
++                const uri = try std.fmt.bufPrint(&buf, uri_prefix ++ "{d}-{d}.rs", .{ y, @intFromBool(second) });
++                try testing.expectEqualStrings(uri, link.uri.slice(page.memory));
++                switch (link.id) {
++                    .explicit => |value| {
++                        try testing.expect(second);
++                        try testing.expectEqualStrings("shared", value.slice(page.memory));
++                    },
++                    .implicit => try testing.expect(!second),
++                }
++            }
++            y += 1;
++        }
++    }
++    try testing.expect(y > linked_rows);
++}
++
+ test "Terminal: print and end hyperlink" {
+     var t = try init(testing.io, testing.allocator, .{ .cols = 80, .rows = 80 });
+     defer t.deinit(testing.allocator);
+diff --git a/vendor/libghostty-vt/src/terminal/hash_map.zig b/vendor/libghostty-vt/src/terminal/hash_map.zig
+index 050bea6..bf49cb9 100644
+--- a/vendor/libghostty-vt/src/terminal/hash_map.zig
++++ b/vendor/libghostty-vt/src/terminal/hash_map.zig
+@@ -928,7 +928,7 @@ fn HashMapUnmanaged(
+             if (new_count > available) return error.OutOfMemory;
+         }
+ 
+-        fn maxLoadForCapacity(cap: Size) Size {
++        pub fn maxLoadForCapacity(cap: Size) Size {
+             if (cap == 0) return 0;
+             return @intCast(@divFloor(
+                 @as(u64, cap) * max_load_percentage,
+diff --git a/vendor/libghostty-vt/src/terminal/hyperlink.zig b/vendor/libghostty-vt/src/terminal/hyperlink.zig
+index 68f914f..94c388e 100644
+--- a/vendor/libghostty-vt/src/terminal/hyperlink.zig
++++ b/vendor/libghostty-vt/src/terminal/hyperlink.zig
+@@ -9,8 +9,6 @@ const Cell = pagepkg.Cell;
+ const Page = pagepkg.Page;
+ const RefCountedSet = @import("ref_counted_set.zig").RefCountedSet;
+ const Wyhash = std.hash.Wyhash;
+-const autoHash = std.hash.autoHash;
+-const autoHashStrat = std.hash.autoHashStrat;
+ 
+ /// The unique identifier for a hyperlink. This is at most the number of cells
+ /// that can fit in a single terminal page, since each cell can only contain
+@@ -141,22 +139,11 @@ pub const PageEntry = struct {
+     }
+ 
+     pub fn hash(self: *const PageEntry, base: anytype) u64 {
+-        var hasher = Wyhash.init(0);
+-        autoHash(&hasher, std.meta.activeTag(self.id));
+-        switch (self.id) {
+-            .implicit => |v| autoHash(&hasher, v),
+-            .explicit => |slice| autoHashStrat(
+-                &hasher,
+-                slice.slice(base),
+-                .Deep,
+-            ),
+-        }
+-        autoHashStrat(
+-            &hasher,
+-            self.uri.slice(base),
+-            .Deep,
+-        );
+-        return hasher.final();
++        const seed: u64 = switch (self.id) {
++            .implicit => |v| @as(u64, v) + 1,
++            .explicit => |slice| Wyhash.hash(0, slice.slice(base)),
++        };
++        return Wyhash.hash(seed, self.uri.slice(base));
+     }
+ 
+     pub fn eql(
+diff --git a/vendor/libghostty-vt/src/terminal/page.zig b/vendor/libghostty-vt/src/terminal/page.zig
+index 60704e4..e2784fc 100644
+--- a/vendor/libghostty-vt/src/terminal/page.zig
++++ b/vendor/libghostty-vt/src/terminal/page.zig
+@@ -810,6 +810,58 @@ pub const Page = struct {
+         };
+     }
+ 
++    /// Start from ordinary capacities and carry only the growth tiers still
++    /// needed by the tail. Never carry more than was actually allocated.
++    pub fn continuationCapacity(self: *const Page, initial: Capacity) Capacity {
++        var cap = initial;
++        const previous = self.capacity;
++
++        if (cap.styles < previous.styles) {
++            const styles = self.styles.count();
++            while (cap.styles < previous.styles and styles >= StyleSet.Layout.init(cap.styles).cap) {
++                cap.styles = @min(cap.styles *| 2, previous.styles);
++            }
++        }
++
++        if (cap.grapheme_bytes < previous.grapheme_bytes) {
++            const used = self.grapheme_alloc.usedBytes(self.memory);
++            while (cap.grapheme_bytes < previous.grapheme_bytes) {
++                const l = GraphemeAlloc.layout(cap.grapheme_bytes);
++                if (used <= l.total_size - l.chunks_start) break;
++                cap.grapheme_bytes = @min(cap.grapheme_bytes *| 2, previous.grapheme_bytes);
++            }
++        }
++
++        const cells = if (cap.string_bytes < previous.string_bytes or
++            cap.hyperlink_bytes < previous.hyperlink_bytes)
++            self.hyperlinkCount()
++        else
++            0;
++        if (cells != 0) {
++            if (cap.string_bytes < previous.string_bytes) {
++                const used = self.string_alloc.usedBytes(self.memory);
++                while (cap.string_bytes < previous.string_bytes) {
++                    const l = StringAlloc.layout(cap.string_bytes);
++                    if (used <= l.total_size - l.chunks_start) break;
++                    cap.string_bytes = @min(cap.string_bytes *| 2, previous.string_bytes);
++                }
++            }
++
++            if (cap.hyperlink_bytes < previous.hyperlink_bytes) {
++                const links = self.hyperlink_set.count();
++                while (cap.hyperlink_bytes < previous.hyperlink_bytes) {
++                    const count = cap.hyperlink_bytes / @sizeOf(hyperlink.Set.Item);
++                    const set = hyperlink.Set.Layout.init(@intCast(count));
++                    const map = hyperlink.Map.layout(@as(u32, count) * hyperlink_cell_multiplier);
++                    if (links < set.cap and cells <= hyperlink.Map.Unmanaged.maxLoadForCapacity(map.capacity)) break;
++                    cap.hyperlink_bytes = @min(cap.hyperlink_bytes *| 2, previous.hyperlink_bytes);
++                }
++            }
++        }
++
++        return cap;
++    }
++
+     /// Clone the contents of another page into this page. The capacities
+     /// can be different, but the size of the other page must fit into
+     /// this page.
+@@ -834,8 +886,9 @@ pub const Page = struct {
+ 
+         const other_rows = other.rows.ptr(other.memory)[y_start..y_end];
+         const rows = self.rows.ptr(self.memory)[0 .. y_end - y_start];
++        var link_cache: LinkCloneCache = .{};
+         for (rows, other_rows) |*dst_row, *src_row| {
+-            try self.cloneRowFrom(other, dst_row, src_row);
++            try self.clonePartialRowFromCached(other, dst_row, src_row, 0, self.size.cols, &link_cache);
+         }
+ 
+         // We should remain consistent
+@@ -867,6 +920,25 @@ pub const Page = struct {
+         src_row: *const Row,
+         x_start: usize,
+         x_end_req: usize,
++    ) CloneFromError!void {
++        var link_cache: LinkCloneCache = .{};
++        try self.clonePartialRowFromCached(other, dst_row, src_row, x_start, x_end_req, &link_cache);
++    }
++
++    const LinkCloneCache = struct {
++        src: hyperlink.Id = 0,
++        dst: hyperlink.Id = 0,
++        hits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
++    };
++
++    fn clonePartialRowFromCached(
++        self: *Page,
++        other: *const Page,
++        dst_row: *Row,
++        src_row: *const Row,
++        x_start: usize,
++        x_end_req: usize,
++        link_cache: *LinkCloneCache,
+     ) CloneFromError!void {
+         // This whole operation breaks integrity until the end.
+         self.pauseIntegrityChecks(true);
+@@ -883,7 +955,11 @@ pub const Page = struct {
+ 
+         // If our destination has styles or graphemes then we need to
+         // clear some state. This will free up the managed memory as well.
+-        if (dst_row.managedMemory()) self.clearCells(dst_row, x_start, x_end);
++        if (dst_row.managedMemory()) {
++            self.clearCells(dst_row, x_start, x_end);
++            // Clearing can release the last reference holding the cached ID.
++            link_cache.src = 0;
++        }
+ 
+         // Copy all the row metadata but keep our cells offset
+         dst_row.* = copy: {
+@@ -964,8 +1040,14 @@ pub const Page = struct {
+                         return error.HyperlinkMapOutOfMemory;
+                     }
+ 
+-                    const other_link = other.hyperlink_set.get(other.memory, id);
+                     const dst_id = dst_id: {
++                        if (id == link_cache.src) {
++                            if (builtin.is_test) link_cache.hits += 1;
++                            self.hyperlink_set.use(self.memory, link_cache.dst);
++                            break :dst_id link_cache.dst;
++                        }
++                        const other_link = other.hyperlink_set.get(other.memory, id);
++
+                         // First check if the link already exists in our page,
+                         // and increment its refcount if so, since we're about
+                         // to use it.
+@@ -987,6 +1069,7 @@ pub const Page = struct {
+                             // The string alloc capacity needs to be increased.
+                             return error.StringAllocOutOfMemory;
+                         };
++                        errdefer dst_link.free(self);
+ 
+                         // Add it, preferring to use the same ID as the other
+                         // page, since this *probably* speeds up full-page
+@@ -1009,6 +1092,8 @@ pub const Page = struct {
+                     };
+ 
+                     try self.setHyperlink(dst_row, dst_cell, dst_id);
++                    link_cache.src = id;
++                    link_cache.dst = dst_id;
+                 }
+                 if (src_cell.style_id != stylepkg.default_id) style: {
+                     dst_row.styled = true;
+@@ -3394,6 +3479,63 @@ test "Page cloneFrom hyperlinks exact capacity" {
+     try testing.expectEqual(page2.hyperlinkCount(), page.hyperlinkCount());
+ }
+ 
++test "Page link clone cache matches uncached copies with conflicting page IDs" {
++    const cap: Capacity = .{ .cols = 4, .rows = 3 };
++    var src = try Page.init(cap);
++    defer src.deinit();
++    var cached = try Page.init(cap);
++    defer cached.deinit();
++    var reference = try Page.init(cap);
++    defer reference.deinit();
++
++    // Equal explicit IDs with different URIs are distinct links.
++    const a: hyperlink.Hyperlink = .{ .id = .{ .explicit = "shared" }, .uri = "file:///a" };
++    const b: hyperlink.Hyperlink = .{ .id = .{ .explicit = "shared" }, .uri = "file:///b" };
++    const a_id = try src.insertHyperlink(a);
++    const b_id = try src.insertHyperlink(b);
++
++    for (0..3) |y| {
++        for (0..4) |x| {
++            const rac = src.getRowAndCell(x, y);
++            const id = if (y == 2 and x % 2 == 0) b_id else a_id;
++            src.hyperlink_set.use(src.memory, id);
++            try src.setHyperlink(rac.row, rac.cell, id);
++        }
++    }
++    for ([_]*Page{ &cached, &reference }) |dst| {
++        const id = try dst.insertHyperlink(b);
++        try testing.expectEqual(a_id, id);
++        const rac = dst.getRowAndCell(0, 2);
++        dst.hyperlink_set.use(dst.memory, id);
++        try dst.setHyperlink(rac.row, rac.cell, id);
++    }
++
++    var cache: Page.LinkCloneCache = .{};
++    for (0..3) |y| {
++        try cached.clonePartialRowFromCached(&src, cached.getRow(y), src.getRow(y), 0, 4, &cache);
++        for (0..4) |x| {
++            try reference.clonePartialRowFrom(&src, reference.getRow(y), src.getRow(y), x, x + 1);
++        }
++    }
++    try testing.expect(cache.hits > 0);
++    try cached.verifyIntegrity(testing.allocator);
++    try reference.verifyIntegrity(testing.allocator);
++
++    for (0..3) |y| {
++        for (0..4) |x| {
++            const cached_id = cached.lookupHyperlink(cached.getRowAndCell(x, y).cell).?;
++            const reference_id = reference.lookupHyperlink(reference.getRowAndCell(x, y).cell).?;
++            const actual = cached.hyperlink_set.get(cached.memory, cached_id);
++            const expected = reference.hyperlink_set.get(reference.memory, reference_id);
++            try testing.expect(actual.eql(cached.memory, expected, reference.memory));
++            try testing.expectEqual(
++                reference.hyperlink_set.refCount(reference.memory, reference_id),
++                cached.hyperlink_set.refCount(cached.memory, cached_id),
++            );
++        }
++    }
++}
++
+ test "Page cloneFrom graphemes" {
+     var page = try Page.init(.{
+         .cols = 10,

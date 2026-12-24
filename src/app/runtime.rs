@@ -153,6 +153,23 @@ impl App {
         self.agent_metadata_deadline = self.state.next_agent_metadata_expiry();
     }
 
+    pub(crate) fn note_terminal_metadata_deadline(
+        &mut self,
+        terminal_id: &crate::terminal::TerminalId,
+    ) {
+        let Some(terminal) = self.state.terminals.get(terminal_id) else {
+            return;
+        };
+        // An obsolete minimum wakes once; expiration checks the live report
+        // before clearing it and rebuilds the global minimum at that point.
+        self.agent_metadata_deadline = self
+            .agent_metadata_deadline
+            .into_iter()
+            .chain(terminal.next_agent_metadata_expiry())
+            .chain(terminal.metadata_tokens.next_expiry())
+            .min();
+    }
+
     pub(crate) fn expire_due_metadata(&mut self, now: Instant) -> bool {
         let Some(deadline) = self
             .agent_metadata_deadline
@@ -187,20 +204,8 @@ impl App {
         }
     }
 
-    pub(crate) fn can_present_now(&self, now: Instant) -> bool {
-        match self.last_presentation_at {
-            Some(last_presentation_at) => {
-                now.duration_since(last_presentation_at) >= MIN_RENDER_INTERVAL
-            }
-            None => true,
-        }
-    }
-
-    pub(crate) fn record_render_attempt(&mut self, now: Instant, presentation: bool) {
+    pub(crate) fn record_render_attempt(&mut self, now: Instant) {
         self.last_render_at = Some(now);
-        if presentation {
-            self.last_presentation_at = Some(now);
-        }
     }
 
     pub(crate) fn run_auto_update_check(&mut self) {
@@ -327,49 +332,11 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::Workspace;
-
-    #[test]
-    fn hidden_render_attempt_keeps_presentation_cadence_available() {
-        let (mut app, _) = test_app_with_pane();
-        let initial_presentation = Instant::now();
-        app.record_render_attempt(initial_presentation, true);
-
-        let hidden_attempt = initial_presentation + MIN_RENDER_INTERVAL;
-        app.record_render_attempt(hidden_attempt, false);
-        let foreground_echo = hidden_attempt + Duration::from_millis(1);
-
-        assert!(!app.can_render_now(foreground_echo));
-        assert!(app.can_present_now(foreground_echo));
-    }
 
     #[test]
     fn interrupted_detached_process_wait_keeps_child_for_retry() {
         let interrupted = std::io::Error::new(std::io::ErrorKind::Interrupted, "test interrupt");
 
         assert!(retain_detached_process_after_wait(42, Err(interrupted)));
-    }
-
-    fn test_app_with_pane() -> (super::super::App, crate::layout::PaneId) {
-        let mut app = super::super::App::new(
-            &crate::config::Config::default(),
-            crate::app::AppPolicy::TEST,
-            None,
-            tokio::sync::mpsc::unbounded_channel().1,
-            crate::api::EventHub::default(),
-        );
-        let ws = Workspace::test_new("test");
-        let pane_id = ws.tabs[0].root_pane;
-        app.state.workspaces.push(ws);
-        app.state.active = Some(0);
-        app.state.view.pane_infos.push(crate::layout::PaneInfo {
-            id: pane_id,
-            rect: ratatui::layout::Rect::new(0, 0, 80, 24),
-            inner_rect: ratatui::layout::Rect::new(0, 0, 80, 24),
-            scrollbar_rect: None,
-            borders: ratatui::widgets::Borders::NONE,
-            is_focused: true,
-        });
-        (app, pane_id)
     }
 }

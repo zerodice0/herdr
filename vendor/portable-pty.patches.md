@@ -174,3 +174,36 @@ cp -r vendor/portable-pty "$TMP/portable-pty"
 printf '\n[workspace]\n' >> "$TMP/portable-pty/Cargo.toml"
 cargo test --manifest-path "$TMP/portable-pty/Cargo.toml" windows_search_path_skips_directories
 ```
+
+## 0005 mark inherited descriptors with close_range on Linux
+
+status: active
+
+patch: `vendor/patches/portable-pty/0005-mark-inherited-fds-with-close-range.patch`
+
+herdr issue: none; found while profiling session restore
+
+upstream discussion: none
+
+upstream pr: none
+
+vendored base: `portable-pty 0.9.0`
+
+local files:
+
+- `vendor/portable-pty/src/unix.rs`
+
+reason: Every child listed `/dev/fd` between fork and exec and closed each
+inherited descriptor. With many panes that made starting a shell slower for
+each pane already open. One `close_range` call marks them close-on-exec, which
+also keeps Rust's exec error pipe usable. Kernels and sandboxes without the
+call still use the old sweep.
+
+remove when: upstream `portable-pty` stops walking `/dev/fd` in the child on
+Linux.
+
+verification:
+
+```sh
+python3 -m unittest scripts.test_vendor_portable_pty
+```

@@ -332,7 +332,7 @@ impl ClientShellState {
                 outcome,
             );
             self.push_pane_scroll_offset(hit.pane_id, offset_from_bottom, outcome);
-            outcome.repaint = true;
+            outcome.repaint_decorations();
         }
         true
     }
@@ -355,7 +355,7 @@ impl ClientShellState {
             .is_some_and(|deadline| now >= deadline)
         {
             self.selection_repaint_deadline = None;
-            outcome.repaint = true;
+            outcome.repaint_decorations();
         }
         if self
             .selection_autoscroll_deadline
@@ -422,7 +422,7 @@ impl ClientShellState {
         self.push_pane_scroll_offset(autoscroll.pane_id.clone(), next_offset, &mut outcome);
         self.selection_autoscroll = Some(autoscroll);
         self.selection_autoscroll_deadline = Some(now + SELECTION_AUTOSCROLL_INTERVAL);
-        outcome.repaint = true;
+        outcome.repaint_decorations();
         outcome
     }
 
@@ -1743,8 +1743,11 @@ impl ClientShellState {
             if let Some(hit) = selection_hit {
                 self.update_selection_drag(&hit, mouse.column, mouse.row, outcome);
                 // Consume every motion, but do not rebuild a frame for every intermediate position.
-                outcome.repaint |= !outcome.actions.is_empty()
-                    || self.request_selection_drag_repaint(std::time::Instant::now());
+                if !outcome.actions.is_empty()
+                    || self.request_selection_drag_repaint(std::time::Instant::now())
+                {
+                    outcome.repaint_decorations();
+                }
                 return;
             }
         }
@@ -1752,7 +1755,7 @@ impl ClientShellState {
             && self.word_selection_gesture.is_some()
         {
             self.finish_word_selection(outcome);
-            outcome.repaint = true;
+            outcome.repaint_decorations();
             return;
         }
         if mouse.kind == MouseEventKind::Up(MouseButton::Left) && self.selection.is_some() {
@@ -1774,7 +1777,7 @@ impl ClientShellState {
             if copied {
                 self.last_pane_click = None;
             }
-            outcome.repaint = true;
+            outcome.repaint_decorations();
             return;
         }
         if self.scroll_in_progress_selection(mouse, outcome) {

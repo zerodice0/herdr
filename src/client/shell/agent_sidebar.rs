@@ -21,20 +21,28 @@ pub(super) fn ordered_agent_pane_ids(
     snapshot: &ClientShellSnapshot,
     sort: crate::config::AgentPanelSortConfig,
 ) -> Vec<String> {
+    ordered_agents(snapshot, sort)
+        .into_iter()
+        .map(|agent| agent.pane_id.clone())
+        .collect()
+}
+
+pub(super) fn ordered_agents(
+    snapshot: &ClientShellSnapshot,
+    sort: crate::config::AgentPanelSortConfig,
+) -> Vec<&crate::protocol::ClientShellAgent> {
     if snapshot.agent_view_label.is_some() {
+        let mut by_id = HashMap::with_capacity(snapshot.agents.len());
+        for agent in &snapshot.agents {
+            by_id.entry(agent.pane_id.as_str()).or_insert(agent);
+        }
         return snapshot
             .agent_order
             .iter()
-            .filter(|pane_id| {
-                snapshot
-                    .agents
-                    .iter()
-                    .any(|agent| agent.pane_id == pane_id.as_str())
-            })
-            .cloned()
+            .filter_map(|id| by_id.get(id.as_str()).copied())
             .collect();
     }
-    let mut agents = snapshot.agents.iter().collect::<Vec<_>>();
+    let mut agents: Vec<_> = snapshot.agents.iter().collect();
     if sort == crate::config::AgentPanelSortConfig::Priority {
         agents.sort_by_key(|agent| {
             (
@@ -44,9 +52,6 @@ pub(super) fn ordered_agent_pane_ids(
         });
     }
     agents
-        .into_iter()
-        .map(|agent| agent.pane_id.clone())
-        .collect()
 }
 
 pub(super) fn render_agent_panel(
@@ -239,36 +244,109 @@ pub(super) fn agent_rows(
     config: &ClientShellConfig,
     machine: Option<&str>,
 ) -> Vec<AgentRow> {
-    ordered_agent_pane_ids(snapshot, config.agent_panel_sort)
+    let context = AgentRowContext::new(snapshot);
+    if snapshot.agent_view_label.is_none()
+        && config.agent_panel_sort == crate::config::AgentPanelSortConfig::Spaces
+    {
+        return snapshot
+            .agents
+            .iter()
+            .filter_map(|agent| context.row(agent, config, machine))
+            .collect();
+    }
+    ordered_agents(snapshot, config.agent_panel_sort)
         .into_iter()
-        .filter_map(|pane_id| agent_row(snapshot, &pane_id, config, machine))
+        .filter_map(|agent| context.row(agent, config, machine))
         .collect()
 }
 
-pub(super) fn agent_row(
+pub(super) struct AgentRowContext<'a> {
+    workspaces: HashMap<&'a str, &'a crate::protocol::ClientShellWorkspace>,
+    tabs: HashMap<&'a str, &'a ClientShellTab>,
+    panes: HashMap<&'a str, &'a crate::protocol::ClientShellPane>,
+    tab_counts: HashMap<&'a str, usize>,
+}
+
+impl<'a> AgentRowContext<'a> {
+    pub(super) fn new(snapshot: &'a ClientShellSnapshot) -> Self {
+        let mut workspaces = HashMap::with_capacity(snapshot.workspaces.len());
+        let mut tabs = HashMap::with_capacity(snapshot.tabs.len());
+        let mut panes = HashMap::with_capacity(snapshot.panes.len());
+        let mut tab_counts = HashMap::new();
+        for workspace in &snapshot.workspaces {
+            workspaces
+                .entry(workspace.workspace_id.as_str())
+                .or_insert(workspace);
+        }
+        for tab in &snapshot.tabs {
+            tabs.entry(tab.tab_id.as_str()).or_insert(tab);
+            *tab_counts.entry(tab.workspace_id.as_str()).or_default() += 1;
+        }
+        for pane in &snapshot.panes {
+            panes.entry(pane.pane_id.as_str()).or_insert(pane);
+        }
+        Self {
+            workspaces,
+            tabs,
+            panes,
+            tab_counts,
+        }
+    }
+
+    pub(super) fn row(
+        &self,
+        agent: &crate::protocol::ClientShellAgent,
+        config: &ClientShellConfig,
+        machine: Option<&str>,
+    ) -> Option<AgentRow> {
+        let workspace = self.workspaces.get(agent.workspace_id.as_str())?;
+        let tab = self.tabs.get(agent.tab_id.as_str()).copied();
+        let pane = self.panes.get(agent.pane_id.as_str()).copied();
+        let tab_count = self
+            .tab_counts
+            .get(agent.workspace_id.as_str())
+            .copied()
+            .unwrap_or_default();
+        Some(resolve_agent_row(
+            agent, config, machine, workspace, tab, pane, tab_count,
+        ))
+    }
+}
+
+pub(super) fn single_agent_row(
     snapshot: &ClientShellSnapshot,
-    pane_id: &str,
     config: &ClientShellConfig,
-    machine: Option<&str>,
+    agent: &crate::protocol::ClientShellAgent,
 ) -> Option<AgentRow> {
-    let agent = snapshot
-        .agents
-        .iter()
-        .find(|agent| agent.pane_id == pane_id)?;
     let workspace = snapshot
         .workspaces
         .iter()
-        .find(|workspace| workspace.workspace_id == agent.workspace_id)?;
-    let tab = snapshot.tabs.iter().find(|tab| tab.tab_id == agent.tab_id);
+        .find(|row| row.workspace_id == agent.workspace_id)?;
+    let tab = snapshot.tabs.iter().find(|row| row.tab_id == agent.tab_id);
     let pane = snapshot
         .panes
         .iter()
-        .find(|pane| pane.pane_id == agent.pane_id);
+        .find(|row| row.pane_id == agent.pane_id);
     let tab_count = snapshot
         .tabs
         .iter()
-        .filter(|candidate| candidate.workspace_id == agent.workspace_id)
+        .filter(|row| row.workspace_id == agent.workspace_id)
+        .take(2)
         .count();
+    Some(resolve_agent_row(
+        agent, config, None, workspace, tab, pane, tab_count,
+    ))
+}
+
+fn resolve_agent_row(
+    agent: &crate::protocol::ClientShellAgent,
+    config: &ClientShellConfig,
+    machine: Option<&str>,
+    workspace: &crate::protocol::ClientShellWorkspace,
+    tab: Option<&ClientShellTab>,
+    pane: Option<&crate::protocol::ClientShellPane>,
+    tab_count: usize,
+) -> AgentRow {
     let tab_label = tab
         .filter(|tab| tab_count > 1 || tab.custom_label)
         .map(|tab| tab.label.as_str());
@@ -278,15 +356,13 @@ pub(super) fn agent_row(
         .or(agent.name.as_deref())
         .or(agent.agent.as_deref())
         .or(agent.title.as_deref());
-    let labels = agent
+    let tokens = agent.tokens.iter().cloned().collect::<HashMap<_, _>>();
+    let state_text = agent
         .state_labels
         .iter()
-        .cloned()
-        .collect::<HashMap<_, _>>();
-    let tokens = agent.tokens.iter().cloned().collect::<HashMap<_, _>>();
-    let state_text = labels
-        .get(status_text(agent.agent_status))
-        .map(String::as_str)
+        .rev()
+        .find(|(status, _)| status == status_text(agent.agent_status))
+        .map(|(_, label)| label.as_str())
         .unwrap_or_else(|| sidebar_status_text(agent.agent_status));
     let canonical_agent = agent
         .agent
@@ -310,12 +386,12 @@ pub(super) fn agent_row(
         },
         state_text,
     );
-    Some(AgentRow {
+    AgentRow {
         pane_id: agent.pane_id.clone(),
         status: agent.agent_status,
         focused: agent.focused,
         rows,
-    })
+    }
 }
 
 pub(super) fn render_agent_row(
@@ -345,15 +421,16 @@ pub(super) fn render_agent_row(
         status_icon(row.status, config.status_indicators),
         Style::default().fg(status_color(row.status, palette)),
     );
-    let rows = if row.rows.is_empty() {
-        vec![vec![crate::ui::ResolvedToken {
-            kind: crate::ui::ResolvedTokenKind::StateIcon,
-            style: Default::default(),
-        }]]
-    } else {
-        row.rows.clone()
-    };
-    for (index, tokens) in rows.iter().take(rect.height as usize).enumerate() {
+    let fallback = [crate::ui::ResolvedToken {
+        kind: crate::ui::ResolvedTokenKind::StateIcon,
+        style: Default::default(),
+    }];
+    let rows = row
+        .rows
+        .iter()
+        .map(Vec::as_slice)
+        .chain(row.rows.is_empty().then_some(fallback.as_slice()));
+    for (index, tokens) in rows.take(rect.height as usize).enumerate() {
         let indent = if index == 0 { 1 } else { 3 };
         let mut spans = vec![ratatui::text::Span::raw(" ".repeat(indent))];
         spans.extend(crate::ui::resolved_token_spans(

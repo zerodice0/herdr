@@ -710,6 +710,32 @@ pub struct CellData {
 }
 
 impl CellData {
+    pub(crate) fn copy_to_ratatui_cell(&self, cell: &mut ratatui::buffer::Cell) {
+        cell.set_symbol(&self.symbol);
+        self.copy_ratatui_style(cell);
+        cell.skip = self.skip;
+    }
+
+    pub(crate) fn copy_ratatui_style(&self, cell: &mut ratatui::buffer::Cell) {
+        cell.fg = u32_to_color(self.fg);
+        cell.bg = u32_to_color(self.bg);
+        cell.modifier = u16_to_modifier(self.modifier);
+    }
+
+    pub(crate) fn ratatui_style_is_lossless(&self) -> bool {
+        // Runs for every changed cell, so test the encodings instead of converting twice.
+        let color = |value: u32| value <= 0x10 || value >> 8 == 0x01_00_00 || value >> 24 == 0x02;
+        self.modifier & !ratatui::style::Modifier::all().bits() == 0
+            && color(self.fg)
+            && color(self.bg)
+    }
+
+    pub(crate) fn write_ratatui_style(&mut self, cell: &ratatui::buffer::Cell) {
+        self.fg = color_to_u32(cell.fg);
+        self.bg = color_to_u32(cell.bg);
+        self.modifier = modifier_to_u16(cell.modifier);
+    }
+
     pub(crate) fn from_ratatui_cell(cell: &ratatui::buffer::Cell) -> Self {
         Self {
             symbol: cell.symbol().into(),
@@ -861,6 +887,7 @@ impl FrameData {
     /// Reconstructs a ratatui `Buffer` from this frame data.
     ///
     /// Returns `None` if the cells vector length doesn't match `width * height`.
+    #[cfg(test)]
     pub(crate) fn to_ratatui_buffer(&self) -> Option<ratatui::buffer::Buffer> {
         let expected = (self.width as usize) * (self.height as usize);
         if self.cells.len() != expected {
@@ -873,13 +900,8 @@ impl FrameData {
         for row in 0..self.height {
             for col in 0..self.width {
                 let idx = (row as usize) * (self.width as usize) + (col as usize);
-                let cell_data = &self.cells[idx];
                 let cell = buffer.cell_mut((col, row)).expect("cell within bounds");
-                cell.set_symbol(&cell_data.symbol);
-                cell.fg = u32_to_color(cell_data.fg);
-                cell.bg = u32_to_color(cell_data.bg);
-                cell.modifier = u16_to_modifier(cell_data.modifier);
-                cell.skip = cell_data.skip;
+                self.cells[idx].copy_to_ratatui_cell(cell);
             }
         }
 
@@ -3505,6 +3527,37 @@ mod tests {
     }
 
     // ---- Modifier conversion ----
+
+    #[test]
+    fn lossless_style_check_matches_the_conversions() {
+        let mut colors: Vec<u32> = (0..=0x120).collect();
+        for tag in [0x00, 0x01, 0x02, 0x03, 0x80, 0xFF_u32] {
+            for low in [
+                0, 1, 0x10, 0x11, 0xFF, 0x100, 0x1_00FF, 0xFF_0000, 0xFF_FFFF,
+            ] {
+                colors.push(tag << 24 | low);
+            }
+        }
+        let cell = |fg, bg, modifier| CellData {
+            symbol: " ".into(),
+            fg,
+            bg,
+            modifier,
+            skip: false,
+            hyperlink: None,
+        };
+        for &color in &colors {
+            let lossless = color == color_to_u32(u32_to_color(color));
+            assert_eq!(cell(color, 0, 0).ratatui_style_is_lossless(), lossless);
+            assert_eq!(cell(0, color, 0).ratatui_style_is_lossless(), lossless);
+        }
+        for modifier in 0..=u16::MAX {
+            assert_eq!(
+                cell(0, 0, modifier).ratatui_style_is_lossless(),
+                modifier == modifier_to_u16(u16_to_modifier(modifier)),
+            );
+        }
+    }
 
     #[test]
     fn modifier_roundtrip() {

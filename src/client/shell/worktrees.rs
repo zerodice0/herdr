@@ -33,9 +33,7 @@ impl ClientShellState {
                 if open.search_focused && !open.opening =>
             {
                 if open.query.insert(text) {
-                    if let Some(first) = open.filtered_indices().first().copied() {
-                        open.selected = first;
-                    }
+                    open.worktree_query_changed();
                 }
                 true
             }
@@ -99,9 +97,7 @@ impl ClientShellState {
                     if let Some(ClientShellOverlay::WorktreeOpen(open)) = self.overlay.as_mut() {
                         if let Some(content_changed) = open.query.handle_key(key) {
                             if content_changed {
-                                if let Some(first) = open.filtered_indices().first().copied() {
-                                    open.selected = first;
-                                }
+                                open.worktree_query_changed();
                             }
                             outcome.repaint = true;
                             return true;
@@ -287,17 +283,18 @@ impl ClientShellState {
         let Some(ClientShellOverlay::WorktreeOpen(open)) = self.overlay.as_mut() else {
             return;
         };
-        let filtered = open.filtered_indices();
-        if filtered.is_empty() {
-            open.selected = 0;
-            return;
-        }
-        let current = filtered
-            .iter()
-            .position(|index| *index == open.selected)
-            .unwrap_or(0);
-        let next = (current as isize + delta).clamp(0, filtered.len() as isize - 1) as usize;
-        open.selected = filtered[next];
+        let next = {
+            let filtered = open.filtered_indices();
+            if filtered.is_empty() {
+                0
+            } else {
+                let current = filtered.binary_search(&open.selected).unwrap_or(0);
+                let next =
+                    (current as isize + delta).clamp(0, filtered.len() as isize - 1) as usize;
+                filtered[next]
+            }
+        };
+        open.selected = next;
     }
 
     pub(super) fn submit_worktree_open(&mut self, outcome: &mut ClientShellInput) {
@@ -310,7 +307,7 @@ impl ClientShellState {
         let Some(index) = open.selected_entry_index() else {
             return;
         };
-        let Some(entry) = open.entries.get(index) else {
+        let Some(entry) = open.entries().get(index) else {
             return;
         };
         let workspace_id = open.source_workspace_id.clone();
@@ -423,15 +420,7 @@ impl ClientShellState {
                     self.set_endpoint_error("No Git worktrees found for this repo.");
                 } else {
                     self.overlay = Some(ClientShellOverlay::WorktreeOpen(
-                        ClientWorktreeOpenOverlay {
-                            source_workspace_id: workspace_id,
-                            entries,
-                            selected: 0,
-                            query: TextEditor::default(),
-                            search_focused: false,
-                            error: None,
-                            opening: false,
-                        },
+                        ClientWorktreeOpenOverlay::new(workspace_id, entries),
                     ));
                 }
                 true

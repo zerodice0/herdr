@@ -1,10 +1,13 @@
+use std::time::{Duration, Instant};
+
 use regex::Regex;
 
 use crate::api::event_hub::EventHistoryError;
 use crate::api::schema::{
     ErrorBody, ErrorResponse, EventKind, Method, PaneAgentStatusChangedEvent,
-    PaneOutputMatchedEvent, PaneReadResult, PaneScrollChangedEvent, PaneScrollInfo, Request,
-    Subscription, SubscriptionEventData, SubscriptionEventEnvelope, SubscriptionEventKind,
+    PaneOutputMatchedEvent, PaneReadParams, PaneReadResult, PaneScrollChangedEvent, PaneScrollInfo,
+    ReadIntent, Request, Subscription, SubscriptionEventData, SubscriptionEventEnvelope,
+    SubscriptionEventKind,
 };
 use crate::api::server::{dispatch_to_app_with_timeout, APP_RESPONSE_TIMEOUT};
 use crate::api::{ApiRequestSender, EventHub};
@@ -58,13 +61,35 @@ pub(super) struct ActiveAgentStatusChangedSubscription {
     last_presentation: Option<PanePresentationSnapshot>,
     last_sequence: u64,
     initial_event: Option<PaneAgentStatusChangedEvent>,
+    sampled: SnapshotRevision,
     request_prefix: String,
 }
 
 pub(super) struct ActiveScrollChangedSubscription {
     pane_id: String,
     last_scroll: Option<PaneScrollInfo>,
+    output: OutputWaitSlot,
+    sampled: SnapshotRevision,
+    retry_read: bool,
     request_prefix: String,
+}
+
+struct SnapshotRevision {
+    revision: u64,
+    safety_due: Instant,
+}
+
+impl SnapshotRevision {
+    fn new(revision: u64) -> Self {
+        Self {
+            revision,
+            safety_due: Instant::now() + Duration::from_secs(2),
+        }
+    }
+
+    fn needs_sample(&self, revision: u64, safety_poll: bool) -> bool {
+        self.revision != revision || (safety_poll && Instant::now() >= self.safety_due)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,6 +234,7 @@ impl ActiveSubscription {
                 agent_status,
             } => {
                 let last_sequence = event_hub.current_sequence();
+                let revision = event_hub.pane_status_revision();
                 let probe = pane_get(format!("{request_id}:sub:{index}:probe"), &pane_id, api_tx)?;
                 let last_status = probe.agent_status;
                 let last_presentation = PanePresentationSnapshot::from(&probe);
@@ -232,16 +258,27 @@ impl ActiveSubscription {
                         last_presentation: Some(last_presentation),
                         last_sequence,
                         initial_event,
+                        sampled: SnapshotRevision::new(revision),
                         request_prefix: format!("{request_id}:sub:{index}"),
                     },
                 )))
             }
             Subscription::PaneScrollChanged { pane_id } => {
-                let probe = pane_get(format!("{request_id}:sub:{index}:probe"), &pane_id, api_tx)?;
+                let output = OutputWaitSlot::default();
+                let revision = event_hub.pane_layout_revision();
+                let probe = scroll_watch(
+                    format!("{request_id}:sub:{index}:probe"),
+                    &pane_id,
+                    api_tx,
+                    &output,
+                )?;
 
                 Ok(Self::ScrollChanged(ActiveScrollChangedSubscription {
                     pane_id: probe.pane_id,
                     last_scroll: probe.scroll,
+                    output,
+                    sampled: SnapshotRevision::new(revision),
+                    retry_read: false,
                     request_prefix: format!("{request_id}:sub:{index}"),
                 }))
             }
@@ -262,7 +299,7 @@ impl ActiveSubscription {
                 serde_json::to_value(subscription.poll(api_tx, event_hub)?).ok()
             }
             Self::ScrollChanged(subscription) => {
-                serde_json::to_value(subscription.poll(api_tx)?).ok()
+                serde_json::to_value(subscription.poll(api_tx, event_hub)?).ok()
             }
         }
     }
@@ -312,8 +349,10 @@ impl ActiveSubscription {
                     }
                 }
                 if matching.is_empty() && sample_due {
-                    if let Some(event) =
-                        subscription.poll_snapshot(api_tx, event_hub).ok().flatten()
+                    if let Some(event) = subscription
+                        .poll_snapshot(api_tx, event_hub, true)
+                        .ok()
+                        .flatten()
                     {
                         matching.push(serde_json::to_value(event).map_err(event_encoding_error)?);
                     }
@@ -488,7 +527,8 @@ impl ActiveAgentStatusChangedSubscription {
         if !sample_due {
             return Ok(None);
         }
-        self.poll_snapshot(api_tx, event_hub)
+        // A one-shot wait must still detect a vanished pane and take a final sample at its deadline.
+        self.poll_snapshot(api_tx, event_hub, false)
     }
 
     fn event_from_history(
@@ -545,6 +585,7 @@ impl ActiveAgentStatusChangedSubscription {
         &mut self,
         api_tx: &ApiRequestSender,
         event_hub: &EventHub,
+        revision_gated: bool,
     ) -> Result<Option<SubscriptionEventEnvelope>, ErrorResponse> {
         if event_hub.current_sequence() != self.last_sequence {
             return Ok(None);
@@ -553,6 +594,12 @@ impl ActiveAgentStatusChangedSubscription {
                 event: SubscriptionEventKind::PaneAgentStatusChanged,
                 data: SubscriptionEventData::PaneAgentStatusChanged(event),
             }));
+        }
+
+        let revision = event_hub.pane_status_revision();
+        // Reconcile time-dependent presentation even if no change was published.
+        if revision_gated && !self.sampled.needs_sample(revision, true) {
+            return Ok(None);
         }
 
         let before_snapshot_sequence = self.last_sequence;
@@ -565,6 +612,7 @@ impl ActiveAgentStatusChangedSubscription {
         if after_snapshot_sequence != before_snapshot_sequence {
             return Ok(None);
         }
+        self.sampled = SnapshotRevision::new(revision);
         let pane = pane?;
 
         let event = self.event_from_snapshot(pane);
@@ -612,14 +660,41 @@ impl ActiveAgentStatusChangedSubscription {
 }
 
 impl ActiveScrollChangedSubscription {
-    fn poll(&mut self, api_tx: &ApiRequestSender) -> Option<SubscriptionEventEnvelope> {
-        let pane = pane_get(
+    fn poll(
+        &mut self,
+        api_tx: &ApiRequestSender,
+        event_hub: &EventHub,
+    ) -> Option<SubscriptionEventEnvelope> {
+        let revision = event_hub.pane_layout_revision();
+        // A pane awaiting a runtime has no output watch to notify us yet.
+        let pending = self.output.change_pending();
+        if pending != Some(true)
+            && !self.retry_read
+            && !self.sampled.needs_sample(revision, pending.is_none())
+        {
+            return None;
+        }
+
+        let pane = scroll_watch(
             format!("{}:pane", self.request_prefix),
             &self.pane_id,
             api_tx,
-        )
-        .ok()?;
-        self.event_from_snapshot(pane)
+            &self.output,
+        );
+        self.sampled = SnapshotRevision::new(revision);
+        self.retry_read = false;
+        match pane {
+            Ok(pane) => self.event_from_snapshot(pane),
+            Err(response) => {
+                if response.error.code == "pane_not_found" {
+                    self.output.disarm();
+                } else {
+                    // A response can be lost after the app already rearmed the watch.
+                    self.retry_read = true;
+                }
+                None
+            }
+        }
     }
 
     fn event_from_snapshot(
@@ -649,12 +724,44 @@ fn pane_get(
     pane_id: &str,
     api_tx: &ApiRequestSender,
 ) -> Result<crate::api::schema::PaneInfo, ErrorResponse> {
+    pane_snapshot(
+        request_id,
+        Method::PaneGet(crate::api::schema::PaneTarget {
+            pane_id: pane_id.to_owned(),
+        }),
+        api_tx,
+    )
+}
+
+fn scroll_watch(
+    request_id: String,
+    pane_id: &str,
+    api_tx: &ApiRequestSender,
+    output: &OutputWaitSlot,
+) -> Result<crate::api::schema::PaneInfo, ErrorResponse> {
+    pane_snapshot(
+        request_id,
+        Method::PaneRead(PaneReadParams {
+            pane_id: pane_id.to_owned(),
+            source: crate::api::schema::ReadSource::Visible,
+            lines: None,
+            format: crate::api::schema::ReadFormat::Text,
+            strip_ansi: true,
+            intent: ReadIntent::ScrollWatch(output.clone()),
+        }),
+        api_tx,
+    )
+}
+
+fn pane_snapshot(
+    request_id: String,
+    method: Method,
+    api_tx: &ApiRequestSender,
+) -> Result<crate::api::schema::PaneInfo, ErrorResponse> {
     let response = dispatch_to_app_with_timeout(
         Request {
             id: request_id.clone(),
-            method: Method::PaneGet(crate::api::schema::PaneTarget {
-                pane_id: pane_id.to_string(),
-            }),
+            method,
         },
         api_tx,
         Some(APP_RESPONSE_TIMEOUT),
@@ -1097,6 +1204,7 @@ mod tests {
                         display_agent: None,
                         state_labels: HashMap::new(),
                     }),
+                    sampled: SnapshotRevision::new(event_hub.pane_status_revision()),
                     request_prefix: "batch".into(),
                 },
             ));
@@ -1136,6 +1244,137 @@ mod tests {
     }
 
     #[test]
+    fn scroll_subscription_skips_idle_app_reads_and_coalesces_changes() {
+        let (api_tx, mut api_rx) = tokio::sync::mpsc::unbounded_channel::<ApiRequestMessage>();
+        let watch = Arc::new(TestOutputWatch::default());
+        let app_watch = Arc::clone(&watch);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let app_reads = Arc::clone(&reads);
+        let app = std::thread::spawn(move || {
+            while let Some(message) = api_rx.blocking_recv() {
+                let Method::PaneRead(params) = message.request.method else {
+                    panic!("expected watched pane snapshot");
+                };
+                let ReadIntent::ScrollWatch(slot) = params.intent else {
+                    panic!("expected scroll watch");
+                };
+                app_watch.arm(&slot);
+                let sample = app_reads.fetch_add(1, Ordering::Relaxed);
+                let pane = pane_info_with_scroll(Some(PaneScrollInfo {
+                    offset_from_bottom: sample as u64 * 8,
+                    max_offset_from_bottom: 40,
+                    viewport_rows: 20,
+                }));
+                if sample == 1 {
+                    // A viewport change after capture but before reply still needs sampling.
+                    app_watch.notify();
+                }
+                message
+                    .respond_to
+                    .send(
+                        serde_json::to_string(&SuccessResponse {
+                            id: message.request.id,
+                            result: ResponseResult::PaneInfo { pane },
+                        })
+                        .unwrap(),
+                    )
+                    .unwrap();
+            }
+        });
+
+        let hub = EventHub::default();
+        let mut subscription = ActiveSubscription::new(
+            Subscription::PaneScrollChanged {
+                pane_id: "pane_1".into(),
+            },
+            "scroll",
+            0,
+            &api_tx,
+            &hub,
+            hub.current_sequence(),
+        )
+        .unwrap();
+        let poll = |subscription: &mut ActiveSubscription, sample_due| {
+            subscription.poll_batch(&api_tx, &hub, sample_due).unwrap()
+        };
+        for _ in 0..4 {
+            assert!(poll(&mut subscription, true).is_empty());
+        }
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+        watch.notify();
+        watch.notify();
+        assert!(poll(&mut subscription, false).is_empty());
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        let scroll = poll(&mut subscription, true);
+        assert_eq!(scroll[0]["data"]["scroll"]["offset_from_bottom"], 8);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+
+        let scroll = poll(&mut subscription, true);
+        assert_eq!(scroll[0]["data"]["scroll"]["offset_from_bottom"], 16);
+        assert!(poll(&mut subscription, true).is_empty());
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
+        drop(api_tx);
+        app.join().unwrap();
+    }
+
+    #[test]
+    fn agent_subscription_samples_after_unpublished_state_revision() {
+        let (api_tx, mut api_rx) = tokio::sync::mpsc::unbounded_channel::<ApiRequestMessage>();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let app_reads = Arc::clone(&reads);
+        let app = std::thread::spawn(move || {
+            while let Some(message) = api_rx.blocking_recv() {
+                assert!(matches!(message.request.method, Method::PaneGet(_)));
+                let mut pane = pane_info_with_scroll(None);
+                let sample = app_reads.fetch_add(1, Ordering::Relaxed);
+                pane.agent_status = if sample == 0 {
+                    AgentStatus::Done
+                } else {
+                    AgentStatus::Idle
+                };
+                message
+                    .respond_to
+                    .send(
+                        serde_json::to_string(&SuccessResponse {
+                            id: message.request.id,
+                            result: ResponseResult::PaneInfo { pane },
+                        })
+                        .unwrap(),
+                    )
+                    .unwrap();
+            }
+        });
+
+        let hub = EventHub::default();
+        let mut subscription = ActiveSubscription::new(
+            Subscription::PaneAgentStatusChanged {
+                pane_id: "pane_1".into(),
+                agent_status: None,
+            },
+            "agent",
+            0,
+            &api_tx,
+            &hub,
+            hub.current_sequence(),
+        )
+        .unwrap();
+        let poll = |subscription: &mut ActiveSubscription| {
+            subscription.poll_batch(&api_tx, &hub, true).unwrap()
+        };
+        assert!(poll(&mut subscription).is_empty());
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        hub.pane_status_revision_handle()
+            .fetch_add(1, Ordering::Release);
+        let event = poll(&mut subscription);
+        assert_eq!(event[0]["data"]["agent_status"], "idle");
+        assert!(poll(&mut subscription).is_empty());
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        drop(api_tx);
+        app.join().unwrap();
+    }
+
+    #[test]
     fn scroll_subscription_emits_when_scroll_snapshot_changes() {
         let at_bottom = PaneScrollInfo {
             offset_from_bottom: 0,
@@ -1150,6 +1389,9 @@ mod tests {
         let mut subscription = ActiveScrollChangedSubscription {
             pane_id: "pane_1".into(),
             last_scroll: Some(at_bottom),
+            output: OutputWaitSlot::default(),
+            sampled: SnapshotRevision::new(0),
+            retry_read: false,
             request_prefix: "test".into(),
         };
 
@@ -1183,6 +1425,7 @@ mod tests {
             }),
             last_sequence: event_hub.current_sequence(),
             initial_event: None,
+            sampled: SnapshotRevision::new(event_hub.pane_status_revision()),
             request_prefix: "test".into(),
         };
 
@@ -1228,6 +1471,7 @@ mod tests {
                 display_agent: None,
                 state_labels: HashMap::new(),
             }),
+            sampled: SnapshotRevision::new(event_hub.pane_status_revision()),
             request_prefix: "test".into(),
         };
 
@@ -1273,6 +1517,7 @@ mod tests {
                 display_agent: None,
                 state_labels: HashMap::new(),
             }),
+            sampled: SnapshotRevision::new(event_hub.pane_status_revision()),
             request_prefix: "test".into(),
         };
 

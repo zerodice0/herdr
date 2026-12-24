@@ -1,0 +1,952 @@
+diff --git a/vendor/libghostty-vt/include/ghostty/vt/terminal.h b/vendor/libghostty-vt/include/ghostty/vt/terminal.h
+index 6404af5..12b8017 100644
+--- a/vendor/libghostty-vt/include/ghostty/vt/terminal.h
++++ b/vendor/libghostty-vt/include/ghostty/vt/terminal.h
+@@ -2083,6 +2083,10 @@ GHOSTTY_API GhosttyResult ghostty_terminal_resize(GhosttyTerminal terminal,
+                                       uint32_t cell_width_px,
+                                       uint32_t cell_height_px);
+ 
++/** A conservative check that the resize cannot empty the bottom text. */
++GHOSTTY_API bool ghostty_terminal_resize_preserves_bottom_text(
++    GhosttyTerminal terminal, uint16_t cols, uint16_t rows);
++
+ /**
+  * Set an option on the terminal.
+  *
+diff --git a/vendor/libghostty-vt/src/lib_vt.zig b/vendor/libghostty-vt/src/lib_vt.zig
+index df8ff42..3bdac2d 100644
+--- a/vendor/libghostty-vt/src/lib_vt.zig
++++ b/vendor/libghostty-vt/src/lib_vt.zig
+@@ -320,6 +320,7 @@ comptime {
+         @export(&c.terminal_reset, .{ .name = "ghostty_terminal_reset" });
+         @export(&c.terminal_clear_screen, .{ .name = "ghostty_terminal_clear_screen" });
+         @export(&c.terminal_resize, .{ .name = "ghostty_terminal_resize" });
++        @export(&c.terminal_resize_preserves_bottom_text, .{ .name = "ghostty_terminal_resize_preserves_bottom_text" });
+         @export(&c.terminal_set, .{ .name = "ghostty_terminal_set" });
+         @export(&c.terminal_vt_write, .{ .name = "ghostty_terminal_vt_write" });
+         @export(&c.terminal_vt_write_until_ground, .{ .name = "ghostty_terminal_vt_write_until_ground" });
+diff --git a/vendor/libghostty-vt/src/terminal/PageList.zig b/vendor/libghostty-vt/src/terminal/PageList.zig
+index 0508994..7859c1e 100644
+--- a/vendor/libghostty-vt/src/terminal/PageList.zig
++++ b/vendor/libghostty-vt/src/terminal/PageList.zig
+@@ -1244,14 +1244,11 @@ pub const Resize = struct {
+     };
+ };
+ 
+-/// Resize
+-/// TODO: docs
++/// Resize the page list, optionally reflowing text on column changes.
+ pub fn resize(self: *PageList, opts: Resize) Allocator.Error!void {
+     defer self.assertIntegrity();
+ 
+-    // Resizing forces all nodes to be decompressed today so we need to
+-    // reschedule compression.
+-    // TODO(mitchellh): Deferred reflow on non-viewport/non-active pages.
++    // Resizing can restore pages or change the cold-history boundary.
+     self.page_compression.reset();
+     self.page_compression.markActivity();
+ 
+@@ -1390,55 +1387,35 @@ fn resizeCols(
+         if (c.untrack) self.untrackPin(c.tracked_pin);
+     };
+ 
+-    // Update our cols. We have to do this early because grow() that we
+-    // may call below relies on this to calculate the proper page size, but
+-    // after preserved_cursor so that the cursor pin can resolve coordinates in
+-    // the old active coordinate space.
++    const active_node = self.getTopLeft(.active).node;
++    const cursor_pin = if (preserved_cursor) |c| c.tracked_pin else null;
++    const cursor_node = if (cursor_pin) |p| p.node else null;
++
++    // Line-limit pruning removes whole pages, so retain the original page
++    // packing when an explicit limit might make that visible.
++    const reuse = (if (builtin.is_test) test_reuse_pages else true) and
++        active_node != self.pages.first.? and
++        self.limits.lines.explicit == std.math.maxInt(usize);
++    const capacity_cols = if (reuse and cols > self.cols and cols - self.cols <= 8)
++        @min(cols +| (8 - cols % 8), cols +| (cols / 8))
++    else
++        cols;
++
++    // Allocate the initial writable row without reading the oldest page.
++    var source = self.pages.first;
++    const first_page = source.?.metadata();
++    const cap = reflowCapacity(first_page, cols, capacity_cols, first_page.size.rows);
++    const first_rewritten_node = try self.createPage(.{ .cap = cap });
++    first_rewritten_node.page().size = .{ .cols = cols, .rows = 1 };
++
++    // We need the new width for grow() and for destination pages, but
++    // preserved_cursor above resolved the cursor in the old grid.
+     self.cols = cols;
+-
+-    // Create the first node that contains our reflow.
+-    const first_rewritten_node = node: {
+-        const page = self.pages.first.?.page();
+-        const cap = page.capacity.adjust(
+-            .{ .cols = cols },
+-        ) catch |err| err: {
+-            comptime assert(@TypeOf(err) == error{OutOfMemory});
+-
+-            // We verify all maxed out page layouts work.
+-            var cap = page.capacity;
+-            cap.cols = cols;
+-
+-            // We're growing columns so we can only get less rows so use
+-            // the lesser of our capacity and size so we minimize wasted
+-            // rows.
+-            cap.rows = @min(page.size.rows, cap.rows);
+-            break :err cap;
+-        };
+-
+-        const node = try self.createPage(.{ .cap = cap });
+-        node.page().size.rows = 1;
+-        break :node node;
++    errdefer while (source) |node| {
++        source = node.next;
++        self.destroyNode(node);
+     };
+ 
+-    // We need to grab our rowIterator now before we rewrite our
+-    // linked list below.
+-    var it = self.rowIterator(
+-        .right_down,
+-        .{ .screen = .{} },
+-        null,
+-    );
+-    errdefer {
+-        // If an error occurs, we're in a pretty disastrous broken state,
+-        // but we should still try to clean up our leaked memory. Free
+-        // any of the remaining orphaned pages from before. If we reflowed
+-        // successfully this will be null.
+-        var node_: ?*Node = if (it.chunk) |chunk| chunk.node else null;
+-        while (node_) |node| {
+-            node_ = node.next;
+-            self.destroyNode(node);
+-        }
+-    }
+-
+     // Reflowed source pages are stashed for reuse as destination
+     // pages (see recycle_node). Whether we succeed or fail, a stashed
+     // node must not outlive the reflow.
+@@ -1452,39 +1429,55 @@ fn resizeCols(
+     self.pages.first = first_rewritten_node;
+     self.pages.last = first_rewritten_node;
+ 
+-    // Reflow all our rows.
+     {
+         var reflow_cursor: ReflowCursor = .init(first_rewritten_node);
+-        while (it.next()) |row| {
+-            try reflow_cursor.reflowRow(
++        var reuse_history = reuse;
++        var later_cursor = cursor_node != null;
++        var reuse_waste: u64 = 0;
++        while (source) |node| {
++            const next = node.next;
++            if (node == active_node) reuse_history = false;
++            if (node == cursor_node) later_cursor = false;
++            if (reuse_history and node != cursor_node and try reflow_cursor.reusePage(
+                 self,
+-                row,
+-                if (preserved_cursor) |c| c.tracked_pin else null,
+-            );
++                node,
++                later_cursor,
++                capacity_cols,
++                &reuse_waste,
++            )) {
++                source = next;
++                continue;
++            }
+ 
+-            // Once we're done reflowing a page, we're done with it, so
+-            // make it available for reuse (or destroy it). Making it
+-            // immediately available frees memory and makes it more
+-            // likely in memory constrained environments that the next
+-            // reflow will work.
+-            if (row.y == row.node.rows() - 1) destroy_node: {
+-                if (self.recycle_node != null or
+-                    row.node.owned != .pool or
+-                    row.node.data != .resident)
+-                {
+-                    self.destroyNode(row.node);
+-                    break :destroy_node;
+-                }
+-
+-                self.recycle_node = row.node;
++            // Reflow this page, then make its storage available for subsequent
++            // destination pages without retaining the entire original list.
++            for (0..node.rows()) |y| {
++                try reflow_cursor.reflowRow(
++                    self,
++                    .{ .node = node, .y = @intCast(y) },
++                    cursor_pin,
++                    capacity_cols,
++                );
++            }
++            source = next;
++            if (self.recycle_node == null and node.owned == .pool) {
++                assert(node.data == .resident);
++                self.recycle_node = node;
++            } else {
++                self.destroyNode(node);
+             }
+         }
+ 
+-        // At the end of the reflow, setup our total row cache
+-        // log.warn("total old={} new={}", .{ self.total_rows, reflow_cursor.total_rows });
+         self.total_rows = reflow_cursor.total_rows;
+     }
+ 
++    // Row-wise reflow already put its pins in range. The only adjustment
++    // required for pins in moved pages is an X clamp. Do it in one pass,
++    // without reading any of the pages these pins point into.
++    if (reuse) {
++        for (self.tracked_pins.keys()) |p| p.x = @min(p.x, cols - 1);
++    }
++
+     // If our total rows is less than our active rows, we need to grow.
+     // This can happen if you're growing columns such that enough active
+     // rows unwrap that we no longer have enough.
+@@ -1546,6 +1539,30 @@ fn resizeCols(
+     }
+ }
+ 
++/// Tests compare page moves against reflowing every row.
++pub var test_reuse_pages: if (builtin.is_test) bool else void =
++    if (builtin.is_test) true else {};
++
++fn reflowCapacity(
++    src: *const Page,
++    cols: size.CellCountInt,
++    capacity_cols: size.CellCountInt,
++    max_rows_on_failure: size.CellCountInt,
++) Capacity {
++    // Modest column headroom absorbs subsequent drag steps without expanding
++    // the allocation. Don't carry it forward on a shrink.
++    if (capacity_cols > cols and src.capacity.cols < cols) {
++        if (src.capacity.adjust(.{ .cols = capacity_cols })) |cap| return cap else |_| {}
++    }
++
++    return src.capacity.adjust(.{ .cols = cols }) catch cap: {
++        var cap = src.capacity;
++        cap.cols = cols;
++        cap.rows = @min(src.size.rows, max_rows_on_failure);
++        break :cap cap;
++    };
++}
++
+ // We use a cursor to track where we are in the src/dst. This is very
+ // similar to Screen.Cursor, so see that for docs on individual fields.
+ // We don't use a Screen because we don't need all the same data and we
+@@ -1554,6 +1571,9 @@ const ReflowCursor = struct {
+     x: size.CellCountInt,
+     y: size.CellCountInt,
+     pending_wrap: bool,
++    /// A moved page is a closed destination: page and row pointers are
++    /// unusable until the next write creates a new resident page.
++    sealed: bool = false,
+     node: *List.Node,
+     page: *pagepkg.Page,
+     page_row: *pagepkg.Row,
+@@ -1615,12 +1635,91 @@ const ReflowCursor = struct {
+         };
+     }
+ 
++    /// Move an unchanged history page into the destination list. A later
++    /// cursor guarantees that reflow would eventually emit even the blank
++    /// rows at its end. Without that guarantee, require content on the last
++    /// row or leave blank-row deferral to row-wise reflow.
++    noinline fn reusePage(
++        self: *ReflowCursor,
++        list: *PageList,
++        node: *Node,
++        later_cursor: bool,
++        capacity_cols: size.CellCountInt,
++        waste_so_far: *u64,
++    ) Allocator.Error!bool {
++        const page = node.metadata();
++        const cols = list.cols;
++        if (cols > page.capacity.cols) return false;
++
++        const fresh = !self.sealed and self.total_rows == 1 and
++            self.x == 0 and !self.pending_wrap and self.new_rows == 0 and
++            self.page_row.semantic_prompt == .none;
++        if (!fresh and self.new_rows == 0) return false;
++
++        const summary = (switch (node.data) {
++            .compressed => |*compressed| compressed.reflow_summary,
++            .resident => page.reflowSummary(),
++        }) orelse return false;
++        if (summary.min_cols > cols or
++            (!later_cursor and !summary.last_row_has_content)) return false;
++
++        // Deferred rows ahead of this page become interior blanks. The last
++        // deferred row is the first row of the page we're about to append.
++        if (self.new_rows > 1) {
++            const cap = reflowCapacity(page, cols, capacity_cols, std_capacity.rows);
++            while (self.new_rows > 1) : (self.new_rows -= 1) {
++                try self.cursorScrollOrNewPage(list, cap);
++            }
++        }
++
++        const total = if (fresh) 0 else self.total_rows;
++        const spare_previous = if (fresh or self.sealed) 0 else
++            @as(u64, self.page.capacity.rows) * self.page.capacity.cols -
++                @as(u64, self.page.size.rows) * cols;
++        const spare_current = @as(u64, page.capacity.rows) * page.capacity.cols -
++            @as(u64, page.size.rows) * cols;
++        const waste = waste_so_far.* + spare_previous + spare_current;
++        if (waste > (@as(u64, total) + page.size.rows) * cols / 4) return false;
++        waste_so_far.* = waste;
++
++        list.pages.append(node);
++        if (fresh) {
++            list.pages.remove(self.node);
++            list.destroyNode(self.node);
++        }
++
++        list.invalidateNodeLayout(node);
++        const dst = switch (node.data) {
++            .resident => |*resident| resident,
++            .compressed => |*compressed| &compressed.page,
++        };
++        dst.size.cols = cols;
++        dst.dirty = true;
++
++        self.* = .{
++            .x = 0,
++            .y = undefined,
++            .pending_wrap = false,
++            .sealed = true,
++            .node = node,
++            .page = undefined,
++            .page_row = undefined,
++            .page_cell = undefined,
++            .new_rows = 1,
++            .total_rows = total + node.rows(),
++            .style_cache = .invalid,
++            .cap_memo = null,
++        };
++        return true;
++    }
++
+     /// Reflow the provided row in to this cursor.
+     fn reflowRow(
+         self: *ReflowCursor,
+         list: *PageList,
+         row: Pin,
+         cursor_pin: ?*Pin,
++        capacity_cols: size.CellCountInt,
+     ) Allocator.Error!void {
+         const src_page: *Page = row.node.page();
+         const src_row = row.rowAndCell().row;
+@@ -1659,12 +1758,11 @@ const ReflowCursor = struct {
+ 
+                 if (cursor_pin != null and p == cursor_pin.?) continue;
+ 
+-                // If this pin is in the blanks on the right and past the end
+-                // of the dst col width then we move it to the end of the dst
+-                // col width instead.
++                // A hard break starts at column zero, even when the cursor
++                // still points into the previous row pending a scroll.
+                 if (p.x >= cols_len) p.x = @min(
+                     p.x,
+-                    self.page.size.cols - 1 - self.x,
++                    list.cols - 1 - (if (self.new_rows == 0) self.x else 0),
+                 );
+ 
+                 // We increase our col len to at least include this pin.
+@@ -1702,8 +1800,8 @@ const ReflowCursor = struct {
+         const cap: Capacity = if (self.cap_memo) |memo| cap: {
+             if (memo.src_page == src_page) break :cap memo.cap;
+             // Source page changed, fall through to recompute.
+-            break :cap self.computeAndMemoizeCap(src_page);
+-        } else self.computeAndMemoizeCap(src_page);
++            break :cap self.computeAndMemoizeCap(src_page, list.cols, capacity_cols);
++        } else self.computeAndMemoizeCap(src_page, list.cols, capacity_cols);
+ 
+         // Our row isn't blank, write any new rows we deferred.
+         while (self.new_rows > 0) {
+@@ -1821,19 +1919,10 @@ const ReflowCursor = struct {
+     fn computeAndMemoizeCap(
+         self: *ReflowCursor,
+         src_page: *const Page,
++        cols: size.CellCountInt,
++        capacity_cols: size.CellCountInt,
+     ) Capacity {
+-        const cap = src_page.capacity.adjust(
+-            .{ .cols = self.page.size.cols },
+-        ) catch |err| err: {
+-            comptime assert(@TypeOf(err) == error{OutOfMemory});
+-
+-            var cap = src_page.capacity;
+-            cap.cols = self.page.size.cols;
+-            // We're already a non-standard page. We don't want to
+-            // inherit a massive set of rows, so cap it at our std size.
+-            cap.rows = @min(src_page.size.rows, std_capacity.rows);
+-            break :err cap;
+-        };
++        const cap = reflowCapacity(src_page, cols, capacity_cols, std_capacity.rows);
+ 
+         self.cap_memo = .{ .src_page = src_page, .cap = cap };
+         return cap;
+@@ -2488,11 +2577,9 @@ const ReflowCursor = struct {
+     ///
+     /// Asserts that the cursor is on the final row of the page.
+     ///
+-    /// Expects that the provided capacity is sufficient to copy
+-    /// the row.
+-    ///
+-    /// If this is the only row in the page, the page is removed
+-    /// from the list after cloning the row.
++    /// The source row can contain data gathered from several source pages,
++    /// so the new page must be able to grow beyond the requested capacity.
++    /// The old row remains in place until the clone succeeds.
+     fn moveLastRowToNewPage(
+         self: *ReflowCursor,
+         list: *PageList,
+@@ -2506,40 +2593,53 @@ const ReflowCursor = struct {
+         const old_row = self.page_row;
+         const old_x = self.x;
+ 
+-        // Our total row count never changes, because we're removing one
+-        // row from the last page and moving it into a new page.
+-        const old_total_rows = self.total_rows;
+-        defer self.total_rows = old_total_rows;
++        var new_cap = cap;
++        inline for (comptime std.meta.tags(IncreaseCapacity)) |dim| {
++            const field = @tagName(dim);
++            @field(new_cap, field) = @max(@field(new_cap, field), @field(old_page.capacity, field));
++        }
+ 
+-        try self.cursorNewPage(list, cap);
+-        assert(self.node != old_node);
+-        assert(self.y == 0);
++        const new_node = while (true) {
++            if (Page.layout(new_cap).total_size > size.max_page_size) new_cap.rows = 1;
++            if (Page.layout(new_cap).total_size > size.max_page_size) return error.OutOfMemory;
+ 
+-        // We have no cleanup for our old state from here on out. No failures!
+-        errdefer comptime unreachable;
++            const node = try list.createPage(.{ .cap = new_cap });
++            const page = node.page();
++            page.size = .{ .cols = list.cols, .rows = 1 };
++            page.cloneRowFrom(old_page, &page.rows.ptr(page.memory)[0], old_row) catch |err| {
++                list.destroyNode(node);
+ 
+-        // Restore the x position of the cursor.
+-        self.cursorAbsolute(old_x, 0);
+-
+-        // Copy our old data. This should NOT fail because we have the
+-        // capacity of the old page which already fits the data we requested.
+-        self.page.cloneRowFrom(
+-            old_page,
+-            self.page_row,
+-            old_row,
+-        ) catch |err| {
+-            log.err(
+-                "error cloning single row for moveLastRowToNewPage err={}",
+-                .{err},
+-            );
+-            @panic("unexpected copy row failure");
++                // Bitmap allocator runs cannot span words. The row can pack
++                // differently in isolation even with the old page's capacity.
++                const dim = IncreaseCapacity.forCloneError(err) orelse return error.OutOfMemory;
++                switch (dim) {
++                    inline else => |tag| {
++                        const field = @tagName(tag);
++                        const old = @field(new_cap, field);
++                        const defaults: Capacity = .{ .cols = 0, .rows = 0 };
++                        const grown = if (old == 0) @field(defaults, field) else old *| 2;
++                        if (grown == old) return error.OutOfMemory;
++                        @field(new_cap, field) = grown;
++                    },
++                }
++                continue;
++            };
++            break node;
+         };
+ 
++        const old_total_rows = self.total_rows;
++        const new_rows = self.new_rows;
++        list.pages.insertAfter(old_node, new_node);
++        self.* = .init(new_node);
++        self.total_rows = old_total_rows;
++        self.new_rows = new_rows;
++        self.cursorAbsolute(old_x, 0);
++
+         // Move any tracked pins from that last row into this new node.
+         {
+             const pin_keys = list.tracked_pins.keys();
+             for (pin_keys) |p| {
+-                if (p.node.page() != old_page or
++                if (p.node != old_node or
+                     p.y != old_page.size.rows - 1) continue;
+ 
+                 p.node = self.node;
+@@ -2680,7 +2780,7 @@ const ReflowCursor = struct {
+ 
+         const node = try list.createPage(.{ .cap = cap });
+         errdefer comptime unreachable;
+-        node.page().size.rows = 1;
++        node.page().size = .{ .cols = list.cols, .rows = 1 };
+         list.pages.insertAfter(self.node, node);
+ 
+         self.* = .init(node);
+@@ -2700,7 +2800,7 @@ const ReflowCursor = struct {
+         const new_total_rows: usize = self.total_rows + 1;
+         defer self.total_rows = new_total_rows;
+ 
+-        if (self.bottom()) {
++        if (self.sealed or self.bottom()) {
+             try self.cursorNewPage(list, cap);
+         } else {
+             self.cursorScroll();
+@@ -3004,33 +3104,31 @@ fn resizeWithoutReflowGrowCols(
+             page.size.rows,
+         );
+ 
++        const prev_start = prev_page.size.rows;
+         const src_rows = page.rows.ptr(page.memory)[0..len];
+-        const dst_rows = prev_page.rows.ptr(prev_page.memory)[prev_page.size.rows..];
++        const dst_rows = prev_page.rows.ptr(prev_page.memory)[prev_start..];
+         for (dst_rows, src_rows) |*dst_row, *src_row| {
+             prev_page.size.rows += 1;
+-            copied += 1;
+             prev_page.cloneRowFrom(
+                 page,
+                 dst_row,
+                 src_row,
+             ) catch {
+-                // If an error happens, we undo our row copy and break out
+-                // into creating a new page.
++                // Retire the partially cloned row, but remap pins into all
++                // preceding rows that were copied successfully.
++                prev_page.resetRow(dst_row);
+                 prev_page.size.rows -= 1;
+-                copied -= 1;
+-                break :prev;
++                break;
+             };
++            copied += 1;
+         }
+ 
+-        assert(copied == len);
+         assert(prev_page.size.rows <= prev_page.capacity.rows);
+-
+-        // Remap any tracked pins that pointed to rows we just copied to prev.
+         const pin_keys = self.tracked_pins.keys();
+         for (pin_keys) |p| {
+-            if (p.node != chunk.node or p.y >= len) continue;
++            if (p.node != chunk.node or p.y >= copied) continue;
+             p.node = prev_node;
+-            p.y += prev_page.size.rows - len;
++            p.y += prev_start;
+         }
+     }
+ 
+diff --git a/vendor/libghostty-vt/src/terminal/Terminal.zig b/vendor/libghostty-vt/src/terminal/Terminal.zig
+index d02f7ea..6848d79 100644
+--- a/vendor/libghostty-vt/src/terminal/Terminal.zig
++++ b/vendor/libghostty-vt/src/terminal/Terminal.zig
+@@ -16583,3 +16583,235 @@ test "Terminal: eraseDisplay complete ignores stale prompt on recycled row" {
+ 
+     try testing.expectEqual(t.screens.active.pages.rows, t.screens.active.pages.total_rows);
+ }
++
++test "Terminal: compressed history stays compressed through width drag" {
++    const alloc = testing.allocator;
++    const cols = 192;
++    const rows = 9;
++    var t = try init(testing.io, alloc, .{
++        .cols = cols,
++        .rows = rows,
++        .max_scrollback_bytes = null,
++    });
++    defer t.deinit(alloc);
++
++    const pages = &t.screens.active.pages;
++    {
++        var stream = t.vtStream();
++        defer stream.deinit();
++        const page_rows = pages.pages.first.?.capacity().rows;
++        for (0..@as(usize, page_rows) * 3) |i| {
++            stream.nextSlice(if (i % 2 == 0) "short\r\n" else "\r\n");
++        }
++    }
++    // Exercise accounting with an exact-size mapping adjacent to pooled pages.
++    var oldest = pages.pages.first.?;
++    const pooled_bytes = Page.layout(pagepkg.std_capacity).total_size;
++    while (oldest.page().memory.len <= pooled_bytes) {
++        oldest = try pages.increaseCapacity(oldest, .string_bytes);
++    }
++    const first = (try pages.compact(oldest)) orelse return error.TestExpectedEqual;
++    const pin = try pages.trackPin(.{ .node = first, .x = cols - 1, .y = 1 });
++    defer pages.untrackPin(pin);
++    try testing.expectEqual(.complete, t.compress(.full));
++    try testing.expectEqual(.compressed, first.storage());
++
++    const activity = t.compressionActivity();
++    const total = pages.total_rows;
++    var serial = first.serial;
++    var clamped_col: size.CellCountInt = cols - 1;
++    for ([_]size.CellCountInt{ cols - 6, cols - 4, cols }) |width| {
++        try t.resize(alloc, .{ .cols = width, .rows = rows });
++        try testing.expectEqual(first, pages.pages.first.?);
++        try testing.expectEqual(.compressed, first.storage());
++        try testing.expect(!pages.nodeIsValid(first, serial));
++        serial = first.serial;
++
++        clamped_col = @min(clamped_col, width - 1);
++        try testing.expectEqual(first, pin.node);
++        try testing.expectEqual(clamped_col, pin.x);
++        try testing.expectEqual(@as(size.CellCountInt, 1), pin.y);
++        try testing.expectEqual(total, pages.total_rows);
++        const memory = pages.memoryStats();
++        try testing.expectEqual(
++            pages.page_size,
++            memory.resident_backing_bytes + memory.decommitted_raw_bytes,
++        );
++    }
++
++    const after_resize = t.compressionActivity();
++    try testing.expect(activity != after_resize);
++    try testing.expectEqual(.complete, pages.compress(.drain));
++    try testing.expectEqual(after_resize, t.compressionActivity());
++    try testing.expectEqual(.compressed, first.storage());
++    const page = first.page();
++    try testing.expectEqual('s', page.getCells(page.getRow(0))[0].codepoint());
++
++    pages.setMaxBytes(0);
++    try testing.expect(pin.garbage);
++    try testing.expect(pages.page_size <= pages.limits.max(.bytes));
++}
++
++fn writeResizeHistory(t: *Terminal, count: usize, short_prefix: usize) void {
++    var stream = t.vtStream();
++    defer stream.deinit();
++    const long: [185]u8 = @splat('x');
++    for (0..count) |i| {
++        if (i >= short_prefix and i % 17 == 0) {
++            stream.nextSlice(&long);
++            stream.nextSlice("\r\n");
++        } else if (i % 64 != 1) {
++            stream.nextSlice("plain\r\n");
++        } else {
++            // Debug integrity checks scan the page for every managed cell.
++            stream.nextSlice("\x1b[31mred\x1b[0m e\u{301} \x1b]8;;https://example.com/\x1b\\link\x1b]8;;\x1b\\\r\n");
++        }
++    }
++}
++
++fn expectSameReflowRows(a: *PageList, b: *PageList) !void {
++    try testing.expectEqual(a.total_rows, b.total_rows);
++    try testing.expectEqual(a.scrollbar(), b.scrollbar());
++
++    var a_it = a.rowIterator(.right_down, .{ .screen = .{} }, null);
++    var b_it = b.rowIterator(.right_down, .{ .screen = .{} }, null);
++    while (a_it.next()) |a_pin| {
++        const b_pin = b_it.next() orelse return error.TestExpectedEqual;
++        const a_page = a_pin.node.page();
++        const b_page = b_pin.node.page();
++        const a_row = a_pin.rowAndCell().row;
++        const b_row = b_pin.rowAndCell().row;
++        try testing.expectEqual(a_row.wrap, b_row.wrap);
++        try testing.expectEqual(a_row.wrap_continuation, b_row.wrap_continuation);
++        try testing.expectEqual(a_row.semantic_prompt, b_row.semantic_prompt);
++        try testing.expectEqual(a_row.kitty_virtual_placeholder, b_row.kitty_virtual_placeholder);
++        for (a_page.getCells(a_row), b_page.getCells(b_row)) |*a_cell, *b_cell| {
++            var a_raw = a_cell.*;
++            var b_raw = b_cell.*;
++            a_raw.style_id = 0;
++            b_raw.style_id = 0;
++            try testing.expectEqual(a_raw.cval(), b_raw.cval());
++            try testing.expectEqual(a_cell.hasStyling(), b_cell.hasStyling());
++            if (a_cell.hasStyling()) {
++                const a_style = a_page.styles.get(a_page.memory, a_cell.style_id);
++                const b_style = b_page.styles.get(b_page.memory, b_cell.style_id);
++                try testing.expect(a_style.eql(b_style.*));
++            }
++            if (a_cell.hasGrapheme()) try testing.expectEqualSlices(
++                u21,
++                a_page.lookupGrapheme(a_cell).?,
++                b_page.lookupGrapheme(b_cell).?,
++            );
++            if (a_cell.hyperlink) {
++                const a_link = a_page.hyperlink_set.get(a_page.memory, a_page.lookupHyperlink(a_cell).?);
++                const b_link = b_page.hyperlink_set.get(b_page.memory, b_page.lookupHyperlink(b_cell).?);
++                try testing.expectEqualStrings(a_link.uri.slice(a_page.memory), b_link.uri.slice(b_page.memory));
++            }
++        }
++    }
++    try testing.expect(b_it.next() == null);
++}
++
++test "Terminal: page reuse matches row-wise reflow across width and height changes" {
++    const alloc = testing.allocator;
++    const opts: Options = .{ .cols = 192, .rows = 9, .max_scrollback_bytes = null };
++    var a = try init(testing.io, alloc, opts);
++    defer a.deinit(alloc);
++    var b = try init(testing.io, alloc, opts);
++    defer b.deinit(alloc);
++
++    const a_pages = &a.screens.active.pages;
++    const b_pages = &b.screens.active.pages;
++    const page_rows = a_pages.pages.first.?.capacity().rows;
++    writeResizeHistory(&a, @as(usize, page_rows) * 2, page_rows);
++    writeResizeHistory(&b, @as(usize, page_rows) * 2, page_rows);
++    {
++        var a_stream = a.vtStream();
++        defer a_stream.deinit();
++        var b_stream = b.vtStream();
++        defer b_stream.deinit();
++
++        var prng = std.Random.DefaultPrng.init(0x7265666C6F77);
++        const random = prng.random();
++        for (0..@as(usize, page_rows) * 2) |y| {
++            var buf: [308]u8 = undefined;
++            const input: []const u8 = switch (random.uintLessThan(u8, 9)) {
++                0 => "\r\n",
++                1 => "\x1b[31mstyle\x1b[0m\r\n",
++                2 => "plain\r\n",
++                3 => "\x1b]133;A\x07\r\n",
++                4 => "e\u{301} 漢字\r\n",
++                5 => if (y / page_rows == 1) "\x1b[192G漢\r\n" else "short\r\n",
++                6 => if (build_options.kitty_graphics and y / page_rows == 0) "\u{10EEEE}\r\n" else "plain\r\n",
++                else => generated: {
++                    const max: usize = if (y / page_rows == 1) 300 else 95;
++                    const len = random.uintLessThan(usize, max);
++                    for (buf[0..len]) |*c| c.* = random.intRangeAtMost(u8, 'a', 'z');
++                    @memcpy(buf[len..][0..2], "\r\n");
++                    break :generated buf[0 .. len + 2];
++                },
++            };
++            a_stream.nextSlice(input);
++            b_stream.nextSlice(input);
++        }
++    }
++
++    for ([_]*Terminal{ &a, &b }) |t| {
++        _ = try t.switchScreen(.alternate);
++        t.setCursorPos(2, 191);
++        try t.printString("漢");
++        _ = try t.switchScreen(.primary);
++    }
++
++    // A history viewport crosses at least one page boundary. Test both blank
++    // space and occupied cells in the cold, visible, and active parts.
++    const scroll_to: point.Point = .{ .screen = .{ .y = @as(u32, page_rows) * 2 - 3 } };
++    a_pages.scroll(.{ .pin = a_pages.pin(scroll_to).? });
++    b_pages.scroll(.{ .pin = b_pages.pin(scroll_to).? });
++    const positions = [_]point.Point{
++        .{ .screen = .{ .x = 190, .y = 2 } },
++        .{ .screen = .{ .x = 140, .y = page_rows + 3 } },
++        scroll_to,
++        .{ .active = .{ .x = 7, .y = 4 } },
++    };
++    var pins: [positions.len][2]*PageList.Pin = undefined;
++    for (positions, &pins) |pt, *pair| pair.* = .{
++        try a_pages.trackPin(a_pages.pin(pt).?),
++        try b_pages.trackPin(b_pages.pin(pt).?),
++    };
++
++    // Writing managed cells can replace a page to grow its capacity.
++    const first = a_pages.pages.first.?;
++    defer PageList.test_reuse_pages = true;
++    for ([_]Resize{
++        .{ .cols = 187, .rows = 9 },
++        .{ .cols = 192, .rows = 12 },
++        .{ .cols = 118, .rows = 7 },
++        .{ .cols = 124, .rows = 10 },
++        .{ .cols = 201, .rows = 8 },
++    }, 0..) |resize_opts, step| {
++        try testing.expectEqual(.complete, a.compress(.full));
++        PageList.test_reuse_pages = true;
++        try a.resize(alloc, resize_opts);
++        if (step == 0) {
++            try testing.expectEqual(first, a_pages.pages.first.?);
++            try testing.expectEqual(.compressed, first.storage());
++        }
++        PageList.test_reuse_pages = false;
++        try b.resize(alloc, resize_opts);
++
++        try expectSameReflowRows(a_pages, b_pages);
++        try expectSameReflowRows(
++            &a.screens.get(.alternate).?.pages,
++            &b.screens.get(.alternate).?.pages,
++        );
++        try testing.expectEqual(a.screens.active.cursor.x, b.screens.active.cursor.x);
++        try testing.expectEqual(a.screens.active.cursor.y, b.screens.active.cursor.y);
++        for (pins) |pair| {
++            try testing.expectEqual(
++                a_pages.pointFromPin(.screen, pair[0].*),
++                b_pages.pointFromPin(.screen, pair[1].*),
++            );
++        }
++    }
++}
+diff --git a/vendor/libghostty-vt/src/terminal/c/main.zig b/vendor/libghostty-vt/src/terminal/c/main.zig
+index d2e0ebd..87bfde2 100644
+--- a/vendor/libghostty-vt/src/terminal/c/main.zig
++++ b/vendor/libghostty-vt/src/terminal/c/main.zig
+@@ -186,6 +186,7 @@ pub const terminal_free = terminal.free;
+ pub const terminal_reset = terminal.reset;
+ pub const terminal_clear_screen = terminal.clearScreen;
+ pub const terminal_resize = terminal.resize;
++pub const terminal_resize_preserves_bottom_text = terminal.resize_preserves_bottom_text;
+ pub const terminal_set = terminal.set;
+ pub const terminal_vt_write = terminal.vt_write;
+ pub const terminal_vt_write_until_ground = terminal.vt_write_until_ground;
+diff --git a/vendor/libghostty-vt/src/terminal/c/terminal.zig b/vendor/libghostty-vt/src/terminal/c/terminal.zig
+index e825183..5e131bd 100644
+--- a/vendor/libghostty-vt/src/terminal/c/terminal.zig
++++ b/vendor/libghostty-vt/src/terminal/c/terminal.zig
+@@ -1526,6 +1526,54 @@ pub fn resize(
+     return .success;
+ }
+ 
++/// A sufficient condition to omit the pre-resize recovery snapshot. A
++/// nonblank ASCII cell at the end of the last logical line survives reflow,
++/// close enough to the end of the grid to be included in the bottom read.
++pub fn resize_preserves_bottom_text(
++    terminal_: Terminal,
++    cols: size.CellCountInt,
++    rows: size.CellCountInt,
++) callconv(lib.calling_conv) bool {
++    const t: *ZigTerminal = (terminal_ orelse return false).terminal;
++    const screen = t.screens.active;
++    if (t.screens.active_key != .primary or rows != t.rows or rows < 3 or
++        cols < 4 or screen.cursor.y != t.rows - 1 or
++        (t.flags.shell_redraws_prompt != .false and screen.cursor.semantic_content != .output) or
++        !t.modes.get(.wraparound)) return false;
++
++    const p = screen.cursor.page_pin.*;
++    const last_page = p.node.page();
++    const last_row = last_page.getRow(p.y);
++    if (last_row.wrap) return false;
++    const last_cells = last_page.getCells(last_row);
++    const last_content = lastReflowCell(last_cells);
++    const cells = if (last_content != 0) last_cells else blk: {
++        if (p.x != 0 or last_row.wrap_continuation) return false;
++        const prev = p.up(1) orelse return false;
++        const prev_page = prev.node.page();
++        const prev_row = prev_page.getRow(prev.y);
++        if (prev_row.wrap) return false;
++        break :blk prev_page.getCells(prev_row);
++    };
++    const end = if (last_content != 0) @max(last_content, @as(usize, p.x) + 1) else lastReflowCell(cells);
++    if (end == 0) return false;
++
++    // No trailing content can add a second physical row after the ASCII
++    // cell, even if a wide glyph has to wrap early at the new right edge.
++    for (0..@min(end, cols - 2)) |i| {
++        const c = cells[end - i - 1];
++        const cp = c.codepoint();
++        if (c.wide == .narrow and cp >= '!' and cp <= '~') return true;
++    }
++    return false;
++}
++
++fn lastReflowCell(cells: []const @import("../page.zig").Cell) usize {
++    var end = cells.len;
++    while (end > 0 and cells[end - 1].isEmpty()) end -= 1;
++    return end;
++}
++
+ pub fn reset(terminal_: Terminal) callconv(lib.calling_conv) void {
+     const t: *ZigTerminal = (terminal_ orelse return).terminal;
+     t.fullReset();
+diff --git a/vendor/libghostty-vt/src/terminal/compress/Page.zig b/vendor/libghostty-vt/src/terminal/compress/Page.zig
+index 8eb9caa..bd29bf6 100644
+--- a/vendor/libghostty-vt/src/terminal/compress/Page.zig
++++ b/vendor/libghostty-vt/src/terminal/compress/Page.zig
+@@ -49,6 +49,11 @@ page: TerminalPage,
+ /// Exact raw LZ4 block for `page.memory`.
+ encoded: []u8,
+ 
++/// Computed before decommit. A compressed page can change width only if
++/// both the removed and re-exposed columns are zero, so these facts remain
++/// valid until the backing memory is restored and modified.
++reflow_summary: ?TerminalPage.ReflowSummary,
++
+ /// Allocator which owns `encoded`.
+ ///
+ /// The allocator's backing state must outlive this compressed page. Storing
+@@ -136,6 +141,7 @@ pub fn init(
+     return .{
+         .page = source.*,
+         .encoded = try alloc.dupe(u8, scratch[0..encoded_len]),
++        .reflow_summary = source.reflowSummary(),
+         .alloc = alloc,
+     };
+ }
+diff --git a/vendor/libghostty-vt/src/terminal/page.zig b/vendor/libghostty-vt/src/terminal/page.zig
+index 279e0f9..e2784fc 100644
+--- a/vendor/libghostty-vt/src/terminal/page.zig
++++ b/vendor/libghostty-vt/src/terminal/page.zig
+@@ -1801,6 +1801,41 @@ pub const Page = struct {
+         row.styled = false;
+     }
+ 
++    pub const ReflowSummary = struct {
++        min_cols: size.CellCountInt = 0,
++        last_row_has_content: bool = false,
++    };
++
++    /// Facts needed to move this page without replaying its rows. Capacity
++    /// beyond size.cols is already zero: every truncation either clears the
++    /// discarded cells or proves they are zero.
++    pub fn reflowSummary(self: *const Page) ?ReflowSummary {
++        const rows = self.rows.ptr(self.memory)[0..self.size.rows];
++        for (rows) |row| {
++            if (row.wrap or row.wrap_continuation or row.kitty_virtual_placeholder)
++                return null;
++        }
++
++        var result: ReflowSummary = .{};
++        for (rows) |*row| {
++            const cells = self.getCells(row);
++            const end = Cell.nonZeroEnd(cells);
++            result.last_row_has_content = end != 0 or row.semantic_prompt != .none;
++            if (end == 0) continue;
++
++            const last = cells[end - 1];
++            // Reflow discards trailing cells that are semantically empty even
++            // if their backing bits (style, protection, etc.) are nonzero.
++            if (last.isEmpty() or last.wide == .spacer_head) return null;
++            // A no-reflow truncation can leave a wide head without its tail.
++            // Reflow cannot keep that head in the new last column.
++            const cols = end + @intFromBool(last.wide == .wide);
++            if (cols > std.math.maxInt(size.CellCountInt)) return null;
++            result.min_cols = @max(result.min_cols, @as(size.CellCountInt, @intCast(cols)));
++        }
++        return result;
++    }
++
+     /// Returns true if this page is dirty at all.
+     pub inline fn isDirty(self: *const Page) bool {
+         if (self.dirty) return true;
+@@ -2396,6 +2431,23 @@ pub const Cell = packed struct(u64) {
+         return @as(u64, @bitCast(self)) == 0;
+     }
+ 
++    /// The end of the last nonzero cell, or zero if the row is all zero.
++    fn nonZeroEnd(cells: []const Cell) usize {
++        const lanes = @import("../simd/main.zig").lanes(Backing) orelse 8;
++        const Group = @Vector(lanes, Backing);
++        var end = cells.len;
++        while (end >= lanes) : (end -= lanes) {
++            const group: Group = @bitCast(cells[end - lanes ..][0..lanes].*);
++            if (@reduce(.Or, group) != 0) {
++                while (cells[end - 1].isZero()) end -= 1;
++                return end;
++            }
++        }
++
++        while (end > 0 and cells[end - 1].isZero()) end -= 1;
++        return end;
++    }
++
+     /// Returns true if this cell represents a cell with text to render.
+     ///
+     /// Cases this returns false:

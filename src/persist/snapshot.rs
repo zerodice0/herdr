@@ -402,6 +402,9 @@ fn capture_tab(
     }
 }
 
+// `layout_fingerprint` renders SHA-256 as lowercase hexadecimal without escapes.
+pub(super) const LAYOUT_FINGERPRINT_LEN: usize = 64;
+
 pub(super) fn layout_fingerprint(snapshot: &SessionSnapshot) -> Option<String> {
     use sha2::{Digest, Sha256};
 

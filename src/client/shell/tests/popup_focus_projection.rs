@@ -61,15 +61,7 @@ fn modal_paste_target_requires_a_focused_editable_client_field() {
     assert!(state.modal_paste_target_active());
 
     state.overlay = Some(ClientShellOverlay::WorktreeOpen(
-        ClientWorktreeOpenOverlay {
-            source_workspace_id: "ws_1".into(),
-            entries: Vec::new(),
-            selected: 0,
-            query: TextEditor::default(),
-            search_focused: false,
-            error: None,
-            opening: false,
-        },
+        ClientWorktreeOpenOverlay::new("ws_1".into(), Vec::new()),
     ));
     assert!(!state.modal_paste_target_active());
     if let Some(ClientShellOverlay::WorktreeOpen(open)) = state.overlay.as_mut() {
@@ -83,6 +75,7 @@ fn modal_paste_target_requires_a_focused_editable_client_field() {
         selected: None,
         scroll: 0,
         filter: None,
+        model: Default::default(),
     }));
     assert!(!state.modal_paste_target_active());
     if let Some(ClientShellOverlay::Navigator(navigator)) = state.overlay.as_mut() {

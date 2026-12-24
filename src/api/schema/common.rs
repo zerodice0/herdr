@@ -127,6 +127,8 @@ pub(crate) enum ReadIntent {
     Interactive,
     /// A passive read that arms the caller's output watch before taking the snapshot.
     Watch(crate::pane::OutputWaitSlot),
+    /// The scroll subscriber needs pane metadata, not a formatted terminal read.
+    ScrollWatch(crate::pane::OutputWaitSlot),
 }
 
 #[derive(

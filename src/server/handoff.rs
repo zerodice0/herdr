@@ -1,5 +1,5 @@
 #[cfg(unix)]
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
 #[cfg(unix)]
@@ -166,9 +166,12 @@ pub(crate) fn accept_and_validate_on(
         ));
     }
 
-    serde_json::to_writer(&mut stream, manifest).map_err(io::Error::other)?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
+    {
+        let mut writer = BufWriter::with_capacity(16 * 1024, &mut stream);
+        serde_json::to_writer(&mut writer, manifest).map_err(io::Error::other)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+    }
 
     stream.set_read_timeout(Some(READY_TIMEOUT))?;
     let validated = read_line_unbuffered(&mut stream)?;
@@ -236,6 +239,8 @@ pub(crate) fn receive(socket_path: &Path, token: &str) -> io::Result<ReceivedHan
     stream.write_all(b"\n")?;
     stream.flush()?;
 
+    // The source may still be quiescing panes. It owns the waiting child's
+    // lifetime and kills it on rollback, so do not start a read timeout here.
     let manifest_line = read_line_unbuffered(&mut stream)?;
     let manifest: HandoffManifest =
         serde_json::from_str(&manifest_line).map_err(io::Error::other)?;
@@ -343,13 +348,19 @@ fn accept_with_timeout(
         match listener.accept() {
             Ok(accepted) => return Ok(accepted),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                if std::time::Instant::now() >= deadline {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "timed out waiting for handoff import connection",
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+                match crate::platform::poll_fd_readable(listener.as_raw_fd(), timeout_ms) {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) => return Err(err),
+                }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) => return Err(err),
@@ -360,29 +371,34 @@ fn accept_with_timeout(
 #[cfg(unix)]
 fn read_line_unbuffered(stream: &mut UnixStream) -> io::Result<String> {
     let mut bytes = Vec::new();
-    let mut byte = [0u8; 1];
+    let mut block = [0; 8192];
     loop {
-        let read = match stream.read(&mut byte) {
+        // Reading beyond the newline could discard SCM_RIGHTS for the next read.
+        let read = match crate::platform::peek_unix_stream(stream.as_raw_fd(), &mut block) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "handoff stream closed while reading line",
+                ));
+            }
             Ok(read) => read,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         };
-        if read == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "handoff stream closed while reading line",
-            ));
-        }
-        bytes.push(byte[0]);
-        if byte[0] == b'\n' {
-            return String::from_utf8(bytes)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
-        }
-        if bytes.len() > 16 * 1024 * 1024 {
+        let newline = block[..read].iter().position(|&byte| byte == b'\n');
+        let text_len = newline.unwrap_or(read);
+        if bytes.len() + text_len > 16 * 1024 * 1024 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "handoff line exceeded maximum size",
             ));
+        }
+        let consume = newline.map_or(read, |offset| offset + 1);
+        stream.read_exact(&mut block[..consume])?;
+        bytes.extend_from_slice(&block[..consume]);
+        if newline.is_some() {
+            return String::from_utf8(bytes)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
         }
     }
 }
@@ -545,6 +561,30 @@ pub(crate) fn log_import_result(panes: usize) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_line_read_leaves_following_lines_and_rights_pending() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        let (mut witness, passed) = UnixStream::pair().unwrap();
+        let line = format!("{}\n", "é".repeat(5000));
+        writer.write_all(line.as_bytes()).unwrap();
+        writer.write_all(b"next\n").unwrap();
+        send_fds(&writer, &[passed.as_raw_fd()]).unwrap();
+        writer.write_all(b"committed\n").unwrap();
+        drop(passed);
+
+        assert_eq!(read_line_unbuffered(&mut reader).unwrap(), line);
+        assert_eq!(read_line_unbuffered(&mut reader).unwrap(), "next\n");
+        let fds = recv_fds(&reader, 1).unwrap();
+        let passed = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        UnixStream::from(passed).write_all(b"test").unwrap();
+        let mut evidence = [0; 4];
+        witness.read_exact(&mut evidence).unwrap();
+        assert_eq!(&evidence, b"test");
+        assert_eq!(read_line_unbuffered(&mut reader).unwrap(), "committed\n");
+    }
 
     fn empty_snapshot() -> crate::persist::SessionSnapshot {
         crate::persist::SessionSnapshot {

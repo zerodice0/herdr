@@ -1526,6 +1526,54 @@ pub fn resize(
     return .success;
 }
 
+/// A sufficient condition to omit the pre-resize recovery snapshot. A
+/// nonblank ASCII cell at the end of the last logical line survives reflow,
+/// close enough to the end of the grid to be included in the bottom read.
+pub fn resize_preserves_bottom_text(
+    terminal_: Terminal,
+    cols: size.CellCountInt,
+    rows: size.CellCountInt,
+) callconv(lib.calling_conv) bool {
+    const t: *ZigTerminal = (terminal_ orelse return false).terminal;
+    const screen = t.screens.active;
+    if (t.screens.active_key != .primary or rows != t.rows or rows < 3 or
+        cols < 4 or screen.cursor.y != t.rows - 1 or
+        (t.flags.shell_redraws_prompt != .false and screen.cursor.semantic_content != .output) or
+        !t.modes.get(.wraparound)) return false;
+
+    const p = screen.cursor.page_pin.*;
+    const last_page = p.node.page();
+    const last_row = last_page.getRow(p.y);
+    if (last_row.wrap) return false;
+    const last_cells = last_page.getCells(last_row);
+    const last_content = lastReflowCell(last_cells);
+    const cells = if (last_content != 0) last_cells else blk: {
+        if (p.x != 0 or last_row.wrap_continuation) return false;
+        const prev = p.up(1) orelse return false;
+        const prev_page = prev.node.page();
+        const prev_row = prev_page.getRow(prev.y);
+        if (prev_row.wrap) return false;
+        break :blk prev_page.getCells(prev_row);
+    };
+    const end = if (last_content != 0) @max(last_content, @as(usize, p.x) + 1) else lastReflowCell(cells);
+    if (end == 0) return false;
+
+    // No trailing content can add a second physical row after the ASCII
+    // cell, even if a wide glyph has to wrap early at the new right edge.
+    for (0..@min(end, cols - 2)) |i| {
+        const c = cells[end - i - 1];
+        const cp = c.codepoint();
+        if (c.wide == .narrow and cp >= '!' and cp <= '~') return true;
+    }
+    return false;
+}
+
+fn lastReflowCell(cells: []const @import("../page.zig").Cell) usize {
+    var end = cells.len;
+    while (end > 0 and cells[end - 1].isEmpty()) end -= 1;
+    return end;
+}
+
 pub fn reset(terminal_: Terminal) callconv(lib.calling_conv) void {
     const t: *ZigTerminal = (terminal_ orelse return).terminal;
     t.fullReset();

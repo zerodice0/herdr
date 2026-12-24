@@ -56,6 +56,7 @@ pub(super) fn launch_cwd_for_terminal(
 
 pub(crate) struct PaneProjection<'a> {
     pub(crate) pane_id: String,
+    pub(crate) number: usize,
     pub(crate) pane: &'a PaneState,
     pub(crate) terminal: &'a TerminalState,
     pub(crate) runtime: Option<&'a TerminalRuntime>,
@@ -64,11 +65,15 @@ pub(crate) struct PaneProjection<'a> {
 }
 
 impl<'a> PaneProjection<'a> {
-    pub(crate) fn cwd(&self) -> Cow<'a, Path> {
-        self.runtime
-            .and_then(TerminalRuntime::cwd)
-            .map(Cow::Owned)
-            .unwrap_or_else(|| Cow::Borrowed(self.terminal.cwd.as_path()))
+    pub(super) fn cwds(&self) -> (Cow<'a, Path>, Option<PathBuf>) {
+        let (cwd, foreground) = self
+            .runtime
+            .map(TerminalRuntime::projected_cwds)
+            .unwrap_or_default();
+        (
+            cwd.map_or_else(|| Cow::Borrowed(self.terminal.cwd.as_path()), Cow::Owned),
+            foreground,
+        )
     }
 
     pub(crate) fn agent_status(&self) -> AgentStatus {
@@ -81,6 +86,7 @@ impl<'a> PaneProjection<'a> {
         tab_id: &str,
         focused: bool,
         cwd: &Path,
+        foreground_cwd: Option<PathBuf>,
         include_scroll: bool,
     ) -> PaneInfo {
         let terminal = self.terminal;
@@ -96,10 +102,7 @@ impl<'a> PaneProjection<'a> {
             tab_id: tab_id.to_owned(),
             focused,
             cwd: Some(cwd.display().to_string()),
-            foreground_cwd: self
-                .runtime
-                .and_then(TerminalRuntime::foreground_cwd)
-                .map(|cwd| cwd.display().to_string()),
+            foreground_cwd: foreground_cwd.map(|cwd| cwd.display().to_string()),
             restore_error: terminal.restore_error.clone(),
             label: terminal.manual_label.clone(),
             agent: terminal.effective_agent_label().map(str::to_owned),
@@ -281,12 +284,13 @@ impl App {
                 .into_iter()
                 .filter_map(move |pane_id| {
                     let projected = self.project_pane(ws, tab, pane_id)?;
-                    let cwd = projected.cwd();
+                    let (cwd, foreground) = projected.cwds();
                     Some(projected.into_pane_info(
                         &ws.id,
                         &tab_id,
                         focused_tab && tab.layout.focused() == pane_id,
                         &cwd,
+                        foreground,
                         true,
                     ))
                 })
@@ -413,7 +417,7 @@ impl App {
         pane_id: PaneId,
     ) -> Option<PaneInfo> {
         let projected = self.project_pane(ws, tab, pane_id)?;
-        let cwd = projected.cwd();
+        let (cwd, foreground) = projected.cwds();
         Some(projected.into_pane_info(
             &ws.id,
             &crate::workspace::public_tab_id_for_number(&ws.id, tab.number),
@@ -421,6 +425,7 @@ impl App {
                 && ws.active_tab == tab_idx
                 && tab.layout.focused() == pane_id,
             &cwd,
+            foreground,
             true,
         ))
     }
@@ -433,10 +438,20 @@ impl App {
     ) -> Option<PaneProjection<'a>> {
         let pane = tab.panes.get(&pane_id)?;
         let terminal = self.state.terminals.get(&pane.attached_terminal_id)?;
-        let public_id =
-            crate::workspace::public_pane_id_for_number(&ws.id, ws.public_pane_number(pane_id)?);
+        self.project_pane_state(ws, pane_id, pane, terminal)
+    }
+
+    pub(super) fn project_pane_state<'a>(
+        &'a self,
+        ws: &'a Workspace,
+        pane_id: PaneId,
+        pane: &'a PaneState,
+        terminal: &'a TerminalState,
+    ) -> Option<PaneProjection<'a>> {
+        let number = ws.public_pane_number(pane_id)?;
         Some(PaneProjection {
-            pane_id: public_id,
+            pane_id: crate::workspace::public_pane_id_for_number(&ws.id, number),
+            number,
             pane,
             terminal,
             runtime: self.terminal_runtimes.get(&pane.attached_terminal_id),
@@ -444,7 +459,7 @@ impl App {
             test_scroll_runtime: ws
                 .test_runtimes
                 .get(&pane_id)
-                .or_else(|| tab.runtimes.get(&pane_id)),
+                .or_else(|| ws.tabs.iter().find_map(|tab| tab.runtimes.get(&pane_id))),
         })
     }
 
@@ -521,7 +536,7 @@ impl App {
     }
 }
 
-fn terminal_agent_session_info(
+pub(super) fn terminal_agent_session_info(
     terminal: &crate::terminal::TerminalState,
 ) -> Option<crate::api::schema::AgentSessionInfo> {
     if let Some(authority) = terminal.hook_authority.as_ref() {

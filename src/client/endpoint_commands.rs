@@ -3,7 +3,7 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use crate::api::client::ApiClientError;
-use crate::api::schema::{Request, ResponseResult};
+use crate::api::schema::{Method, Request, ResponseResult};
 use crate::protocol::ClientMessage;
 
 use super::endpoint::{ClientEndpointId, EndpointRegistry, EndpointSendOutcome};
@@ -75,16 +75,35 @@ impl EndpointCommands {
         generation: u64,
         boot_id: String,
         request: Box<Request>,
-    ) {
-        self.lanes
-            .entry(endpoint_id)
-            .or_default()
-            .queued
-            .push_back(QueuedCommand {
-                generation,
-                boot_id,
-                request,
-            });
+    ) -> Option<String> {
+        let queued = &mut self.lanes.entry(endpoint_id).or_default().queued;
+        let superseded = queued.back().is_some_and(|previous| {
+            let (Method::LayoutSetSplitRatio(old), Method::LayoutSetSplitRatio(new)) =
+                (&previous.request.method, &request.method)
+            else {
+                return false;
+            };
+            previous.generation == generation
+                && previous.boot_id == boot_id
+                && old.ratio.is_finite()
+                && new.ratio.is_finite()
+                && old.tab_id.is_some()
+                && old.tab_id == new.tab_id
+                && old.pane_id.is_none()
+                && new.pane_id.is_none()
+                && old.path == new.path
+        });
+        let retired = if superseded {
+            queued.pop_back().map(|command| command.request.id)
+        } else {
+            None
+        };
+        queued.push_back(QueuedCommand {
+            generation,
+            boot_id,
+            request,
+        });
+        retired
     }
 
     pub(super) fn send_next(
@@ -328,6 +347,100 @@ mod tests {
             .lanes
             .get(&endpoint())
             .is_some_and(|lane| lane.in_flight.is_some())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn split_drag_release_supersedes_only_unsent_updates_during_slow_reply() {
+        use crate::api::schema::{LayoutSetSplitRatioParams, Method};
+        use crate::client::endpoint::EndpointTransport;
+
+        struct Capture(std::sync::mpsc::Sender<Request>);
+        impl EndpointTransport for Capture {
+            fn send(&mut self, message: &ClientMessage) -> io::Result<()> {
+                // The registry also reports surface activation on this transport.
+                if let ClientMessage::ClientShellEndpointRequest { request, .. } = message {
+                    self.0.send(serde_json::from_str(request).unwrap()).unwrap();
+                }
+                Ok(())
+            }
+        }
+
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = crate::app::App::new(
+            &crate::config::Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            rx,
+            crate::api::EventHub::default(),
+        );
+        let mut workspace = crate::workspace::Workspace::test_new("drag");
+        workspace.test_split(ratatui::layout::Direction::Horizontal);
+        app.state.workspaces.push(workspace);
+        app.state.active = Some(0);
+        app.state.ensure_test_terminals();
+        let tab_id = app.public_tab_id(0, 0).unwrap();
+
+        let (sent, wire) = std::sync::mpsc::channel();
+        let mut endpoints = EndpointRegistry::new(Capture(sent), 1, Default::default());
+        let mut commands = EndpointCommands::default();
+        let enqueue = |commands: &mut EndpointCommands, id: &str, ratio| {
+            commands.enqueue(
+                endpoint(),
+                1,
+                "boot-a".into(),
+                Box::new(Request {
+                    id: id.into(),
+                    method: Method::LayoutSetSplitRatio(LayoutSetSplitRatioParams {
+                        tab_id: Some(tab_id.clone()),
+                        pane_id: None,
+                        path: Vec::new(),
+                        ratio,
+                    }),
+                }),
+            )
+        };
+        assert_eq!(enqueue(&mut commands, "drag", 0.3), None);
+        assert!(commands.send_next(&endpoint(), &mut endpoints).is_empty());
+        let first = wire.try_recv().unwrap();
+        let first_response = app.handle_api_request(first);
+
+        assert_eq!(enqueue(&mut commands, "drag-queued", 0.4), None);
+        assert_eq!(
+            enqueue(&mut commands, "release", 0.7).as_deref(),
+            Some("drag-queued")
+        );
+        assert!(commands.send_next(&endpoint(), &mut endpoints).is_empty());
+        assert!(wire.try_recv().is_err());
+        let completed = commands
+            .receive_chunk(
+                &endpoint(),
+                1,
+                "boot-a",
+                "drag",
+                true,
+                first_response.into_bytes(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            completed.result,
+            Ok(ResponseResult::LayoutSplitRatioSet { .. })
+        ));
+
+        assert!(commands.send_next(&endpoint(), &mut endpoints).is_empty());
+        let last = wire.try_recv().unwrap();
+        assert_eq!(last.id, "release");
+        let reply = app.handle_api_request(last);
+        assert!(matches!(
+            parse_response("release", reply.as_bytes()),
+            Ok(ResponseResult::LayoutSplitRatioSet { .. })
+        ));
+        let crate::layout::Node::Split { ratio, .. } =
+            app.state.workspaces[0].tabs[0].layout.root()
+        else {
+            panic!("expected split");
+        };
+        assert_eq!(*ratio, 0.7);
     }
 
     #[test]

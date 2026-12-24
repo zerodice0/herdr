@@ -81,6 +81,15 @@ impl MetadataTokens {
         keys.len()
     }
 
+    pub(crate) fn matches_sorted(&self, values: &[(String, String)]) -> bool {
+        self.entries.len() == values.len()
+            && values.iter().all(|(key, value)| {
+                self.entries
+                    .get(key)
+                    .is_some_and(|token| token.value == *value)
+            })
+    }
+
     pub(crate) fn values(&self) -> HashMap<String, String> {
         self.entries
             .iter()

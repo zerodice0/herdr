@@ -444,15 +444,29 @@ pub(crate) fn replace_file(
 }
 
 pub(crate) fn config_file_link_count(path: &std::path::Path) -> std::io::Result<u64> {
+    let info = file_information(&std::fs::File::open(path)?)?;
+    Ok(u64::from(info.nNumberOfLinks))
+}
+
+pub(crate) fn file_identity(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    let info = file_information(file)?;
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((u64::from(info.dwVolumeSerialNumber), index))
+}
+
+fn file_information(
+    file: &std::fs::File,
+) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
     };
-    let file = std::fs::File::open(path)?;
+
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is borrowed and the struct is writable for the call.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(u64::from(info.nNumberOfLinks))
+    Ok(info)
 }
 
 pub(crate) fn create_config_temporary(
@@ -892,6 +906,13 @@ pub(crate) fn create_remote_ssh_config_file(
         .write(true)
         .create_new(true)
         .open(path)
+}
+
+pub(crate) fn try_clone_file(
+    _source: &std::fs::File,
+    _destination: &std::path::Path,
+) -> std::io::Result<Option<std::fs::File>> {
+    Ok(None)
 }
 
 pub(crate) fn create_remote_private_dir(path: &std::path::Path) -> std::io::Result<()> {

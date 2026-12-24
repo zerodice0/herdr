@@ -50,10 +50,7 @@ use crate::protocol::{
 use crate::server::client_accept::{
     accept_pending_client_connections, reject_pending_client_connections, ListenerReadiness,
 };
-use crate::server::client_shell::{
-    render_pane_surface as render_client_shell_pane_surface,
-    snapshot_with_completions as client_shell_snapshot,
-};
+use crate::server::client_shell::snapshot_with_completions as client_shell_snapshot;
 use crate::server::client_transport::ServerEvent;
 use crate::server::clients::{
     latest_shell_client, render_targets, terminal_stream_client_ids, ClientConnection,
@@ -88,6 +85,11 @@ mod surface_interest;
 // Yield to scheduled work and rendering between batches; select! below
 // immediately wakes for any messages left in either external queue.
 const EXTERNAL_EVENT_DRAIN_LIMIT: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    static SUPERSEDED_CLIENT_RESIZES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 pub use bootstrap::run_server;
 use lifecycle::wait_for_live_handoff_response_write;
@@ -150,6 +152,12 @@ enum RenderImpact {
     Full,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SurfaceRenderOutcome {
+    Retained,
+    Full,
+}
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -205,6 +213,7 @@ pub struct HeadlessServer {
     client_socket_path: PathBuf,
     client_socket_identity: SocketFileIdentity,
     clients: HashMap<u64, ClientConnection>,
+    pty_render_targets_dirty: bool,
     native_graphics: native_graphics::NativeGraphics,
     interactive_input_deadlines: HashMap<crate::layout::PaneId, Instant>,
     interactive_render_budget: Option<(Instant, u8)>,
@@ -212,13 +221,17 @@ pub struct HeadlessServer {
     next_client_id: u64,
     /// The client currently driving session-wide host presentation and side effects.
     foreground_client_id: Option<u64>,
+    /// The active tab already acknowledged while the outer terminal was focused.
+    foreground_seen_tab: Option<(crate::layout::PaneId, usize)>,
     /// Ephemeral shell connection controlling PTY geometry for each stable tab id.
     tab_geometry_controllers: HashMap<String, u64>,
     background_pane_resizer: crate::pane::BackgroundPaneResizer,
+    background_tab_layouts: crate::ui::BackgroundTabLayouts,
     /// Stable tab id whose viewers may see and interact with the one terminal popup.
     popup_owner_tab_id: Option<String>,
     /// Process-local identity used to reject shell replacements from an earlier server boot.
     client_shell_boot_id: String,
+    shell_projection: Option<super::client_shell::ShellProjection>,
     /// Outer window title last pushed, paired with the client that received it.
     /// Keying on the client means a newly attached terminal is written to even
     /// when the title itself has not changed, without every code path that
@@ -326,6 +339,40 @@ fn spawn_windows_client_accept_thread(
     })
 }
 
+fn supersede_client_resize(previous: &ServerEvent, next: &mut ServerEvent) -> bool {
+    match (previous, next) {
+        (
+            ServerEvent::ClientResize { client_id: old, .. },
+            ServerEvent::ClientResize { client_id: new, .. },
+        ) => old == new,
+        (
+            ServerEvent::ClientShellResize {
+                client_id: old,
+                cell_width_px: old_width,
+                cell_height_px: old_height,
+                ..
+            },
+            ServerEvent::ClientShellResize {
+                client_id: new,
+                cell_width_px: new_width,
+                cell_height_px: new_height,
+                pixel_mouse,
+                ..
+            },
+        ) if old == new => {
+            if *new_width == 0 || *new_height == 0 {
+                // Shell clients retain the last known pixel size, but an
+                // unknown report stops pixel mouse even when the size is kept.
+                *pixel_mouse = false;
+                *new_width = *old_width;
+                *new_height = *old_height;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 impl HeadlessServer {
     /// Creates and starts the headless server.
     ///
@@ -376,14 +423,17 @@ impl HeadlessServer {
             client_socket_path: client_path,
             client_socket_identity,
             clients: HashMap::new(),
+            pty_render_targets_dirty: false,
             native_graphics: Default::default(),
             interactive_input_deadlines: HashMap::new(),
             interactive_render_budget: None,
             #[cfg(unix)]
             next_client_id: 1,
             foreground_client_id: None,
+            foreground_seen_tab: None,
             tab_geometry_controllers: HashMap::new(),
             background_pane_resizer: Default::default(),
+            background_tab_layouts: Default::default(),
             popup_owner_tab_id: None,
             client_shell_boot_id: format!(
                 "{}-{}",
@@ -393,6 +443,7 @@ impl HeadlessServer {
                     .unwrap_or_default()
                     .as_nanos()
             ),
+            shell_projection: None,
             sent_window_title: None,
             api_window_title: None,
             server_keybindings,
@@ -446,9 +497,8 @@ impl HeadlessServer {
             },
         );
 
-        let mut needs_render = true;
         let mut needs_full_render = true;
-        let mut needs_graphics_render = false;
+        let mut terminal_modes_notified = false;
 
         loop {
             crate::render_prof::event("loop.tick");
@@ -477,32 +527,24 @@ impl HeadlessServer {
                 continue;
             }
 
-            // 1. Check the coalesced render signal from PTY readers and generic runtime work.
-            if self.app.render_dirty.is_pending() {
-                needs_render = true;
-                crate::render_prof::event("render.request.signal");
-            }
-            // 2. Drain a bounded internal-event batch. API handlers perform an
+            // 1. Drain a bounded internal-event batch. API handlers perform an
             // exhaustive forwarding-aware drain before reading pane/runtime state.
             if self.drain_internal_events_with_forwarding() {
-                needs_render = true;
                 needs_full_render = true;
-                needs_graphics_render = false;
                 crate::render_prof::event("full_render_cause.internal_events");
             }
             if self.should_quit.load(Ordering::Acquire) {
                 continue;
             }
-            if self.app.expire_due_metadata(Instant::now()) {
-                needs_render = true;
+            let now = Instant::now();
+            if self.app.expire_due_metadata(now) {
                 needs_full_render = true;
                 crate::render_prof::event("full_render_cause.metadata_expiry");
             }
-            self.app.expire_copy_search_cache(Instant::now());
+            self.app.expire_copy_search_cache(now);
 
-            // 3. Drain API requests.
+            // 2. Drain API requests.
             if self.drain_api_requests_with_shutdown_check() {
-                needs_render = true;
                 needs_full_render = true;
                 crate::render_prof::event("full_render_cause.api_requests");
             }
@@ -513,12 +555,11 @@ impl HeadlessServer {
             self.app.sync_focus_events();
             self.app.sync_session_save_schedule();
 
-            // 4. Accept new client connections.
+            // 3. Accept new client connections.
             self.accept_client_connections()?;
 
-            // 5. Drain server events from client threads.
+            // 4. Drain server events from client threads.
             if self.drain_server_events() {
-                needs_render = true;
                 needs_full_render = true;
                 crate::render_prof::event("full_render_cause.server_events");
             }
@@ -526,52 +567,52 @@ impl HeadlessServer {
                 continue;
             }
 
-            // 6. Handle scheduled tasks.
+            // 5. Handle scheduled tasks.
             let now = Instant::now();
-            if self.handle_scheduled_tasks_headless(now, needs_render) {
-                needs_render = true;
+            let geometry_dirty =
+                needs_full_render || self.app.render_dirty.has_pending_surface_work();
+            if self.handle_scheduled_tasks_headless(now, geometry_dirty) {
                 needs_full_render = true;
-                needs_graphics_render = false;
                 crate::render_prof::event("full_render_cause.scheduled_tasks");
             }
 
             self.poll_pending_alt_screen_reads(now);
-            if self.process_deferred_alt_screen_reads() {
-                needs_render = true;
-                needs_full_render = true;
-                needs_graphics_render = false;
-            }
+            needs_full_render |= self.process_deferred_alt_screen_reads();
 
-            if latest_shell_client(&self.clients).is_some() && self.app.ensure_default_workspace() {
-                needs_render = true;
+            if self.app.state.workspaces.is_empty()
+                && latest_shell_client(&self.clients).is_some()
+                && self.app.ensure_default_workspace()
+            {
                 needs_full_render = true;
-                needs_graphics_render = false;
                 crate::render_prof::event("full_render_cause.default_workspace");
             }
 
-            if self.expire_native_graphics(now) {
-                needs_render = true;
-                needs_full_render = true;
-                needs_graphics_render = false;
+            needs_full_render |= self.expire_native_graphics(now);
+            self.drain_client_config_reload_request();
+            let terminal_modes_pending = self.app.render_dirty.take_terminal_modes_pending();
+            if std::mem::take(&mut terminal_modes_notified)
+                || terminal_modes_pending
+                || needs_full_render
+                || self.app.render_dirty.has_pending_surface_work()
+            {
+                self.stream_host_mouse_capture_mode();
+                self.stream_direct_terminal_keyboard_mode();
             }
 
-            self.drain_client_config_reload_request();
-            self.sync_immediate_pty_sources();
+            // Topology, surface lease, and geometry changes request a full frame.
+            // Control delivery can also remove a broken client without one.
+            if needs_full_render || self.pty_render_targets_dirty {
+                self.sync_immediate_pty_sources();
+                self.pty_render_targets_dirty = false;
+            }
             self.note_popup_first_output(now);
-            self.stream_host_mouse_capture_mode();
-            self.stream_direct_terminal_keyboard_mode();
 
-            // 7. Render virtually and stream frames. Hidden-only PTY work keeps a
-            // bounded classification cadence without delaying presentation work
-            // that joins the same coalesced request.
-            let render_cadence_due = self.app.can_render_now(now);
-            let presentation_due = self.app.can_present_now(now)
-                && self.has_pending_presentation_work(needs_full_render, needs_graphics_render);
-            let interactive_due = needs_render
-                && !render_cadence_due
-                && !presentation_due
-                && self.can_render_interactive(now);
-            if needs_render && (render_cadence_due || presentation_due || interactive_due) {
+            // 6. Present only visible PTY damage, title changes, or a full redraw.
+            let needs_render = self.has_pending_presentation_work(needs_full_render);
+            let render_cadence_due = needs_render && self.app.can_render_now(now);
+            let interactive_due =
+                needs_render && !render_cadence_due && self.can_render_interactive(now);
+            if render_cadence_due || interactive_due {
                 crate::render_prof::event("render.attempt");
                 let render_request = self.app.render_dirty.take();
                 let pty_dirty = !render_request.pty_sources.is_empty();
@@ -587,7 +628,11 @@ impl HeadlessServer {
                     crate::render_prof::event("full_render_cause.generic_dirty");
                 }
                 let (sidebar_title_changed, outer_title_synced) =
-                    self.sync_terminal_title_sources(&render_request.terminal_title_sources);
+                    if render_request.terminal_title_sources.is_empty() {
+                        (false, false)
+                    } else {
+                        self.sync_terminal_title_sources(&render_request.terminal_title_sources)
+                    };
                 if sidebar_title_changed {
                     needs_full_render = true;
                     crate::render_prof::event("full_render_cause.terminal_title_sidebar");
@@ -595,39 +640,28 @@ impl HeadlessServer {
                 if needs_full_render && !outer_title_synced {
                     self.sync_window_title();
                 }
-                if !needs_full_render && !needs_graphics_render && !pty_dirty {
-                    // A synchronized-output OSC title can be the only pending work.
-                    // Its deferred PTY repaint has its own signal; do not manufacture
-                    // a full UI render for this client-local side effect.
-                    needs_render = false;
-                    continue;
+                let metadata_dirty = !render_request.pane_metadata_sources.is_empty();
+                if needs_full_render || pty_dirty || metadata_dirty {
+                    if needs_full_render
+                        || pty_dirty
+                        || !self.stream_pane_metadata(&render_request.pane_metadata_sources)
+                    {
+                        self.stream_render_request(
+                            &render_request.pty_sources,
+                            needs_full_render || metadata_dirty,
+                        );
+                    }
+                    self.app.record_render_attempt(now);
+                    if interactive_due {
+                        self.record_interactive_render(now);
+                    }
+                    needs_full_render = false;
                 }
-                let hidden_only = pty_dirty
-                    && !needs_full_render
-                    && !needs_graphics_render
-                    && !self.pty_sources_visible_to_any_render_target(&render_request.pty_sources);
-                if hidden_only {
-                    crate::render_prof::event("render.skipped.hidden_sources");
-                } else if !needs_full_render
-                    && !needs_graphics_render
-                    && self.render_retained_pane_surface_and_stream(&render_request.pty_sources)
-                {
-                    crate::render_prof::event("retained_surface.invoke");
-                } else {
-                    crate::render_prof::event("full_render.invoke");
-                    self.render_and_stream();
-                }
-                self.app.record_render_attempt(now, !hidden_only);
-                if interactive_due {
-                    self.record_interactive_render(now);
-                }
-                needs_render = false;
-                needs_full_render = false;
-                needs_graphics_render = false;
+                // A title-only side effect does not spend a frame interval.
                 continue;
             }
 
-            // 8. Wait for next event.
+            // 7. Wait for next event.
             let next_deadline = self
                 .app
                 .next_headless_loop_deadline_with_git_refresh(
@@ -644,31 +678,7 @@ impl HeadlessServer {
                 .fold(next_deadline, |deadline, pending| {
                     Some(deadline.map_or(pending, |current| current.min(pending)))
                 });
-            #[cfg(unix)]
-            let client_listener = self
-                .client_listener_readiness
-                .get_or_insert_with(|| ListenerReadiness::new(&self.client_listener));
-            #[cfg(windows)]
-            let client_listener = ListenerReadiness;
-            let event = {
-                tokio::select! {
-                    maybe_api = self.app.api_rx.recv() => match maybe_api {
-                        Some(msg) => LoopEvent::Api(Box::new(msg)),
-                        None => LoopEvent::Timer,
-                    },
-                    maybe_ev = self.app.event_rx.recv() => match maybe_ev {
-                        Some(ev) => LoopEvent::Internal(ev),
-                        None => LoopEvent::Timer,
-                    },
-                    maybe_server_ev = self.server_event_rx.recv() => match maybe_server_ev {
-                        Some(ev) => LoopEvent::ServerEvent(ev),
-                        None => LoopEvent::Timer,
-                    },
-                    _ = sleep_until_or_pending(next_deadline) => LoopEvent::Timer,
-                    _ = self.app.render_notify.notified() => LoopEvent::RenderRequested,
-                    _ = client_listener.ready() => LoopEvent::ClientPending,
-                }
-            };
+            let event = self.wait_for_loop_event(next_deadline).await;
 
             if self.should_quit.load(Ordering::Acquire) || self.host_shutdown_requested() {
                 match event {
@@ -695,29 +705,21 @@ impl HeadlessServer {
             match event {
                 // The next pass accepts every pending connection.
                 LoopEvent::Timer | LoopEvent::ClientPending => {}
+                LoopEvent::RenderRequested => terminal_modes_notified = true,
                 LoopEvent::Internal(ev) => {
-                    if self.handle_internal_event_with_forwarding(ev) {
-                        needs_render = true;
-                        needs_full_render = true;
-                        needs_graphics_render = false;
-                    }
+                    needs_full_render |= self.handle_internal_event_with_forwarding(ev);
                 }
                 LoopEvent::Api(msg) => {
-                    if self.handle_api_request_with_shutdown_check(*msg) {
-                        needs_render = true;
-                        needs_full_render = true;
-                    }
+                    needs_full_render |= self.handle_api_request_with_shutdown_check(*msg);
+                }
+                LoopEvent::ServerEvent(
+                    ev @ (ServerEvent::ClientResize { .. } | ServerEvent::ClientShellResize { .. }),
+                ) => {
+                    needs_full_render |= self.drain_server_event_batch(Some(ev));
                 }
                 LoopEvent::ServerEvent(ev) => {
-                    if self.handle_server_event_with_render_impact(ev) == RenderImpact::Full {
-                        needs_render = true;
-                        needs_full_render = true;
-                    }
-                }
-                LoopEvent::RenderRequested => {
-                    if self.app.render_dirty.is_pending() {
-                        needs_render = true;
-                    }
+                    needs_full_render |=
+                        self.handle_server_event_with_render_impact(ev) == RenderImpact::Full;
                 }
             }
         }
@@ -726,6 +728,23 @@ impl HeadlessServer {
 
         info!("headless server exiting");
         Ok(())
+    }
+
+    async fn wait_for_loop_event(&mut self, next_deadline: Option<Instant>) -> LoopEvent {
+        #[cfg(unix)]
+        let client_listener = self
+            .client_listener_readiness
+            .get_or_insert_with(|| ListenerReadiness::new(&self.client_listener));
+        #[cfg(windows)]
+        let client_listener = ListenerReadiness;
+        tokio::select! {
+            Some(msg) = self.app.api_rx.recv() => LoopEvent::Api(Box::new(msg)),
+            Some(ev) = self.app.event_rx.recv() => LoopEvent::Internal(ev),
+            Some(ev) = self.server_event_rx.recv() => LoopEvent::ServerEvent(ev),
+            _ = sleep_until_or_pending(next_deadline) => LoopEvent::Timer,
+            _ = self.app.render_notify.notified() => LoopEvent::RenderRequested,
+            _ = client_listener.ready() => LoopEvent::ClientPending,
+        }
     }
 
     fn host_shutdown_requested(&self) -> bool {
@@ -830,10 +849,9 @@ impl HeadlessServer {
         let Some(client_id) = self.foreground_client_id else {
             self.effective_size = self.headless_size;
             self.app.state.outer_terminal_focus = None;
+            self.foreground_seen_tab = None;
             self.app.state.host_cell_size = crate::kitty_graphics::HostCellSize::default();
             self.sync_runtime_view_geometry();
-            let server_keybindings = self.server_keybindings.clone();
-            apply_keybindings(&mut self.app, &server_keybindings);
             self.sync_visible_server_config_diagnostic(false);
             return;
         };
@@ -841,10 +859,9 @@ impl HeadlessServer {
             self.foreground_client_id = None;
             self.effective_size = self.headless_size;
             self.app.state.outer_terminal_focus = None;
+            self.foreground_seen_tab = None;
             self.app.state.host_cell_size = crate::kitty_graphics::HostCellSize::default();
             self.sync_runtime_view_geometry();
-            let server_keybindings = self.server_keybindings.clone();
-            apply_keybindings(&mut self.app, &server_keybindings);
             self.sync_visible_server_config_diagnostic(false);
             return;
         };
@@ -859,18 +876,12 @@ impl HeadlessServer {
         let host_terminal_theme = client.host_terminal_theme;
         let host_terminal_appearance = client.host_terminal_appearance;
         let host_terminal_appearance_explicit = client.host_terminal_appearance_explicit;
-        let outer_terminal_focus = client.outer_terminal_focus;
-
         self.effective_size = terminal_size;
         self.sync_runtime_view_geometry();
-        self.app.state.outer_terminal_focus = outer_terminal_focus;
         self.app.state.host_cell_size = host_cell_size;
-        let server_keybindings = self.server_keybindings.clone();
-        apply_keybindings(&mut self.app, &server_keybindings);
         self.sync_visible_server_config_diagnostic(false);
-        if outer_terminal_focus == Some(true) {
-            self.app.state.mark_active_tab_seen();
-        }
+        self.foreground_seen_tab = None;
+        self.sync_foreground_notification_focus();
         self.app.set_host_terminal_state(
             host_terminal_theme,
             host_terminal_appearance,
@@ -910,6 +921,26 @@ impl HeadlessServer {
     fn foreground_client_outer_focus(&self) -> Option<bool> {
         let client_id = self.foreground_client_id?;
         self.clients.get(&client_id)?.outer_terminal_focus
+    }
+
+    fn sync_foreground_notification_focus(&mut self) {
+        let focus = self.foreground_client_outer_focus();
+        self.app.state.outer_terminal_focus = focus;
+        let active_tab = (focus == Some(true))
+            .then(|| {
+                let workspace = self.app.state.workspaces.get(self.app.state.active?)?;
+                let tab = workspace.active_tab()?;
+                Some((tab.root_pane, tab.number))
+            })
+            .flatten();
+        // A completion in this focused tab records seen=true. Only navigation,
+        // foreground changes, or structural work can invalidate the tab-wide check.
+        if active_tab != self.foreground_seen_tab {
+            self.foreground_seen_tab = active_tab;
+            if active_tab.is_some() && self.app.state.mark_active_tab_seen() {
+                self.app.render_dirty.request_generic();
+            }
+        }
     }
 
     fn active_tab_suppresses_notifications(&self, is_active_tab: bool) -> bool {
@@ -992,6 +1023,7 @@ impl HeadlessServer {
         self.tab_geometry_controllers
             .retain(|_, controller_id| *controller_id != client_id);
         if let Some(mut removed) = removed {
+            self.pty_render_targets_dirty = true;
             let held_inputs = removed.drain_shell_held_inputs();
             self.release_client_shell_inputs(client_id, held_inputs);
             crate::server::clipboard_image::remove_files(removed.staged_clipboard_files);
@@ -1087,17 +1119,64 @@ impl HeadlessServer {
         Ok(())
     }
 
+    fn stream_render_request(
+        &mut self,
+        pane_sources: &HashSet<crate::layout::PaneId>,
+        needs_full_render: bool,
+    ) -> SurfaceRenderOutcome {
+        if !needs_full_render
+            && !pane_sources.is_empty()
+            && self.render_retained_pane_surface_and_stream(pane_sources)
+        {
+            crate::render_prof::event("retained_surface.invoke");
+            return SurfaceRenderOutcome::Retained;
+        }
+        crate::render_prof::event("full_render.invoke");
+        self.render_and_stream();
+        SurfaceRenderOutcome::Full
+    }
+
     /// Drains server events from the dedicated channel.
     fn drain_server_events(&mut self) -> bool {
+        self.drain_server_event_batch(None)
+    }
+
+    fn drain_server_event_batch(&mut self, first: Option<ServerEvent>) -> bool {
+        let available = (self.server_event_rx.len() + usize::from(first.is_some()))
+            .min(EXTERNAL_EVENT_DRAIN_LIMIT);
+        let mut first = first;
+        let mut pending_resize = None;
         let mut changed = false;
-        for _ in 0..EXTERNAL_EVENT_DRAIN_LIMIT {
+        for _ in 0..available {
             if self.should_quit.load(Ordering::Acquire) {
                 break;
             }
-            let Ok(ev) = self.server_event_rx.try_recv() else {
+            let Some(mut event) = first
+                .take()
+                .or_else(|| self.server_event_rx.try_recv().ok())
+            else {
                 break;
             };
-            changed |= self.handle_server_event_with_render_impact(ev) == RenderImpact::Full;
+            if let Some(previous) = pending_resize.take() {
+                if supersede_client_resize(&previous, &mut event) {
+                    #[cfg(test)]
+                    SUPERSEDED_CLIENT_RESIZES.with(|count| count.set(count.get() + 1));
+                } else {
+                    changed |=
+                        self.handle_server_event_with_render_impact(previous) == RenderImpact::Full;
+                }
+            }
+            if matches!(
+                event,
+                ServerEvent::ClientResize { .. } | ServerEvent::ClientShellResize { .. }
+            ) {
+                pending_resize = Some(event);
+            } else {
+                changed |= self.handle_server_event_with_render_impact(event) == RenderImpact::Full;
+            }
+        }
+        if let Some(event) = pending_resize.filter(|_| !self.should_quit.load(Ordering::Acquire)) {
+            changed |= self.handle_server_event_with_render_impact(event) == RenderImpact::Full;
         }
         changed
     }
@@ -2072,9 +2151,9 @@ impl HeadlessServer {
                     },
                     None => None,
                 };
-                let snapshot_message =
-                    match crate::protocol::endpoint::snapshot_message(&seed_snapshot) {
-                        Ok(message) => message,
+                let (snapshot_bytes, snapshot_message) =
+                    match super::client_shell::SnapshotBytes::from_seed(&seed_snapshot) {
+                        Ok(prepared) => prepared,
                         Err(err) => {
                             warn!(client_id, err = %err, "failed to encode endpoint snapshot");
                             return false;
@@ -2090,8 +2169,8 @@ impl HeadlessServer {
                     }
                 };
                 connection.shell_location = Some(location);
-                connection.shell_snapshot = Some(seed_snapshot);
-                connection.shell_agent_completions = Some(completion_projection);
+                connection.shell_snapshot = Some(snapshot_bytes);
+                connection.shell_agent_completions = Some(Arc::new(completion_projection));
                 connection.shell_agent_view = agent_view;
                 self.clients.insert(client_id, connection);
                 if self.app.state.popup_pane.is_some() && self.popup_owner_tab_id.is_none() {
@@ -2394,7 +2473,7 @@ impl HeadlessServer {
                     true
                 } else {
                     if self.foreground_client_id == Some(client_id) {
-                        self.app.state.outer_terminal_focus = Some(false);
+                        self.sync_foreground_notification_focus();
                     }
                     if !another_focused_viewer {
                         if let Some(target) = self.shell_focus_target(client_id) {
@@ -2535,7 +2614,10 @@ impl HeadlessServer {
                 if let Err(err) = input_result {
                     warn!(client_id, pane_id, err = %err, "targeted client shell input failed");
                 }
-                foreground_changed | geometry_changed || scroll_changed
+                if scroll_changed && !(foreground_changed || geometry_changed) {
+                    self.app.render_dirty.request_pty(runtime_pane_id);
+                }
+                foreground_changed || geometry_changed
             }
             ServerEvent::ClientShellPopupInput {
                 client_id,
@@ -2746,6 +2828,7 @@ impl HeadlessServer {
 
     fn handle_server_event_with_render_impact(&mut self, ev: ServerEvent) -> RenderImpact {
         if self.handle_server_event(ev) {
+            self.foreground_seen_tab = None;
             RenderImpact::Full
         } else {
             RenderImpact::None
@@ -3060,11 +3143,21 @@ impl HeadlessServer {
             _ => {}
         }
 
-        let mut changed = metadata_expired | api::request_changes_ui(&msg.request);
+        use api::schema::Method;
+        let viewport_only = matches!(&msg.request.method, Method::PaneScroll(_));
+        let metadata_pane_id = match &msg.request.method {
+            Method::PaneReportMetadata(params) => Some(params.pane_id.as_str()),
+            Method::PaneReportAgent(params) => Some(params.pane_id.as_str()),
+            _ => None,
+        };
+        let metadata_only = metadata_pane_id.is_some();
+        let request_changes_ui =
+            !viewport_only && !metadata_only && api::request_changes_ui(&msg.request);
+        let mut changed = metadata_expired || request_changes_ui;
         let skip_default_workspace = skip_default_workspace_for_request
             || matches!(
                 &msg.request.method,
-                api::schema::Method::ServerStop(_) | api::schema::Method::ServerLiveHandoff(_)
+                Method::ServerStop(_) | Method::ServerLiveHandoff(_)
             );
         changed |= self.drain_all_internal_events_with_forwarding();
         if self.host_shutdown_requested() {
@@ -3080,33 +3173,53 @@ impl HeadlessServer {
         let toast_before = self.app.state.toast.clone();
         // Only skip handlers that cannot change effective agent state or pane membership.
         // UI impact is not a read-only contract: agent.get can reconcile managed agent state.
-        use api::schema::Method;
-        let compare_pane_states = !matches!(
-            &msg.request.method,
-            Method::SessionSnapshot(_)
-                | Method::WorkspaceList(_)
-                | Method::WorkspaceGet(_)
-                | Method::TabList(_)
-                | Method::TabGet(_)
-                | Method::AgentList(_)
-                | Method::AgentRead(_)
-                | Method::AgentExplain(_)
-                | Method::PaneList(_)
-                | Method::PaneCurrent(_)
-                | Method::PaneGet(_)
-                | Method::PaneRead(_)
-                | Method::PaneLayout(_)
-                | Method::PaneProcessInfo(_)
-                | Method::PaneNeighbor(_)
-                | Method::PaneEdges(_)
-                | Method::PaneSelectionRead(_)
-                | Method::PaneCopyMotion(_)
-                | Method::PaneCopySearch(_)
-                | Method::PaneLinkResolve(_)
-                | Method::LayoutExport(_)
-                | Method::IntegrationList(_)
-                | Method::PluginLogList(_)
-        );
+        let compare_pane_states = !metadata_only
+            && !matches!(
+                &msg.request.method,
+                Method::SessionSnapshot(_)
+                    | Method::ProductAnnouncementDismiss(_)
+                    | Method::ReleaseNotesDismiss(_)
+                    | Method::WorkspaceList(_)
+                    | Method::WorkspaceGet(_)
+                    | Method::WorkspaceRename(_)
+                    | Method::TabList(_)
+                    | Method::TabGet(_)
+                    | Method::TabRename(_)
+                    | Method::AgentList(_)
+                    | Method::AgentRead(_)
+                    | Method::AgentExplain(_)
+                    | Method::PaneList(_)
+                    | Method::PaneCurrent(_)
+                    | Method::PaneGet(_)
+                    | Method::PaneRead(_)
+                    | Method::PaneLayout(_)
+                    | Method::PaneProcessInfo(_)
+                    | Method::PaneNeighbor(_)
+                    | Method::PaneEdges(_)
+                    | Method::PaneClear(_)
+                    | Method::PaneInputSet(_)
+                    | Method::PaneRename(_)
+                    | Method::PaneScroll(_)
+                    | Method::PaneSelectionRead(_)
+                    | Method::PaneCopyMotion(_)
+                    | Method::PaneCopySearch(_)
+                    | Method::PaneLinkResolve(_)
+                    | Method::LayoutExport(_)
+                    | Method::IntegrationList(_)
+                    | Method::PluginLogList(_)
+            );
+        let metadata_state_before = metadata_pane_id
+            .and_then(|id| self.app.parse_pane_id(id))
+            .and_then(|(ws_idx, pane_id)| {
+                let pane = self.app.state.workspaces[ws_idx].pane_state(pane_id)?;
+                let terminal = self.app.state.terminals.get(&pane.attached_terminal_id)?;
+                Some((
+                    ws_idx,
+                    pane_id,
+                    terminal.state,
+                    terminal.effective_agent_label().map(str::to_owned),
+                ))
+            });
         let pane_states_before: Vec<(
             usize,
             crate::layout::PaneId,
@@ -3138,7 +3251,14 @@ impl HeadlessServer {
             Vec::new()
         };
 
-        self.sync_foreground_client_state();
+        if metadata_only {
+            self.sync_foreground_notification_focus();
+        } else {
+            self.sync_foreground_client_state();
+            if request_changes_ui {
+                self.foreground_seen_tab = None;
+            }
+        }
         if let Some(error) = self.agent_read_not_idle_error(&msg.request) {
             let response = serde_json::to_string(&api::schema::ErrorResponse {
                 id: msg.request.id.clone(),
@@ -3266,7 +3386,9 @@ impl HeadlessServer {
         // Forward notifications for effective pane state changes that occurred
         // during the API request. Hook authority is already folded into
         // pane.state, so raw hook transitions must not produce separate sounds.
-        for (ws_idx, pane_id, prev_state, prev_agent_label) in &pane_states_before {
+        for (ws_idx, pane_id, prev_state, prev_agent_label) in
+            pane_states_before.iter().chain(&metadata_state_before)
+        {
             let pane_after = self
                 .app
                 .state
@@ -3277,9 +3399,12 @@ impl HeadlessServer {
             let Some(pane_after) = pane_after else {
                 continue;
             };
-            let terminal_id = pane_after.attached_terminal_id.clone();
-
-            let Some(terminal_after) = self.app.state.terminals.get(&terminal_id) else {
+            let Some(terminal_after) = self
+                .app
+                .state
+                .terminals
+                .get(&pane_after.attached_terminal_id)
+            else {
                 continue;
             };
 
@@ -3291,6 +3416,7 @@ impl HeadlessServer {
                 continue;
             }
 
+            let terminal_id = pane_after.attached_terminal_id.clone();
             let is_active_tab = self.app.state.pane_is_in_active_tab(*ws_idx, *pane_id);
             let suppress_active_tab_notifications =
                 self.active_tab_suppresses_notifications(is_active_tab);

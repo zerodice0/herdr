@@ -57,11 +57,28 @@ impl App {
         )
     }
 
-    pub(crate) fn parse_workspace_id(&self, id: &str) -> Option<usize> {
+    pub(crate) fn parse_current_workspace_id(&self, id: &str) -> Option<usize> {
+        let workspaces = &self.state.workspaces;
+        // Positions usually match the allocation order, but moves, closes, and
+        // restored sessions can make them diverge from the public number.
+        let matches = |&index: &usize| {
+            workspaces
+                .get(index)
+                .is_some_and(|workspace| workspace.id == id)
+        };
         self.state
-            .workspaces
-            .iter()
-            .position(|workspace| workspace.id == id)
+            .active
+            .filter(matches)
+            .or_else(|| {
+                crate::workspace::public_workspace_number(id)?
+                    .checked_sub(1)
+                    .filter(matches)
+            })
+            .or_else(|| workspaces.iter().position(|workspace| workspace.id == id))
+    }
+
+    pub(crate) fn parse_workspace_id(&self, id: &str) -> Option<usize> {
+        self.parse_current_workspace_id(id)
             .or_else(|| id.strip_prefix("w_")?.parse::<usize>().ok()?.checked_sub(1))
             .or_else(|| id.parse::<usize>().ok()?.checked_sub(1))
             .filter(|&index| index < self.state.workspaces.len())
@@ -80,12 +97,11 @@ impl App {
         let ws_idx = self.parse_workspace_id(ws_raw)?;
         let tab_idx = if let Some(encoded) = tab_raw.strip_prefix('t') {
             let tab_number = crate::workspace::decode_public_number(encoded)?;
-            self.state
-                .workspaces
-                .get(ws_idx)?
-                .tabs
-                .iter()
-                .position(|tab| tab.number == tab_number)?
+            let tabs = &self.state.workspaces.get(ws_idx)?.tabs;
+            tab_number
+                .checked_sub(1)
+                .filter(|&index| tabs.get(index).is_some_and(|tab| tab.number == tab_number))
+                .or_else(|| tabs.iter().position(|tab| tab.number == tab_number))?
         } else {
             tab_raw.parse::<usize>().ok()?.checked_sub(1)?
         };
@@ -124,22 +140,22 @@ impl App {
         if let Some((ws_raw, pane_number_raw)) = id.rsplit_once(":p") {
             let ws_idx = self.parse_workspace_id(ws_raw)?;
             let pane_number = crate::workspace::decode_public_number(pane_number_raw)?;
-            let ws = self.state.workspaces.get(ws_idx)?;
-            let pane_id = ws
-                .public_pane_numbers
-                .iter()
-                .find_map(|(pane_id, number)| (*number == pane_number).then_some(*pane_id))?;
+            let pane_id = self
+                .state
+                .workspaces
+                .get(ws_idx)?
+                .pane_by_public_number(pane_number)?;
             return Some((ws_idx, pane_id));
         }
 
         let (ws_raw, pane_number_raw) = id.rsplit_once('-')?;
         let ws_idx = self.parse_workspace_id(ws_raw)?;
         let pane_number = pane_number_raw.parse::<usize>().ok()?;
-        let ws = self.state.workspaces.get(ws_idx)?;
-        let pane_id = ws
-            .public_pane_numbers
-            .iter()
-            .find_map(|(pane_id, number)| (*number == pane_number).then_some(*pane_id))?;
+        let pane_id = self
+            .state
+            .workspaces
+            .get(ws_idx)?
+            .pane_by_public_number(pane_number)?;
         Some((ws_idx, pane_id))
     }
 
@@ -147,8 +163,15 @@ impl App {
         &self,
         id: &str,
     ) -> Option<(usize, crate::layout::PaneId)> {
+        let (workspace, number) = id.rsplit_once(":p")?;
+        let number = crate::workspace::decode_public_number(number)?;
+        if number == 0 {
+            return None;
+        }
         let (ws_idx, pane_id) = self.parse_pane_id(id)?;
-        (self.public_pane_id(ws_idx, pane_id).as_deref() == Some(id)).then_some((ws_idx, pane_id))
+        let ws = self.state.workspaces.get(ws_idx)?;
+        (ws.id == workspace && ws.public_pane_number(pane_id) == Some(number))
+            .then_some((ws_idx, pane_id))
     }
 }
 
@@ -156,6 +179,68 @@ impl App {
 mod tests {
     use super::App;
     use crate::{config::Config, workspace::Workspace};
+
+    #[test]
+    fn indexed_pane_lookup_preserves_current_legacy_and_alias_resolution() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let mut ws = Workspace::test_new("only");
+        let root = ws.tabs[0].root_pane;
+        let closed = ws.test_split(ratatui::layout::Direction::Horizontal);
+        let tab = ws.test_add_tab(None);
+        let other = ws.tabs[tab].root_pane;
+        let closed_public = crate::workspace::public_pane_id_for_number(
+            &ws.id,
+            ws.public_pane_number(closed).unwrap(),
+        );
+        assert!(!ws.close_pane(closed));
+        ws.assert_invariants_for_test();
+        let workspace_id = ws.id.clone();
+        app.state.workspaces = vec![ws];
+        let current = app.public_pane_id(0, root).unwrap();
+        for id in [
+            current.clone(),
+            "w_1:p1".into(),
+            "1:p1".into(),
+            format!("{workspace_id}-1"),
+            format!("p_{}", root.raw()),
+            format!("p_1_{}", root.raw()),
+        ] {
+            assert_eq!(app.parse_pane_id(&id), Some((0, root)), "{id}");
+            assert_eq!(
+                app.parse_current_public_pane_id(&id),
+                (id == current).then_some((0, root)),
+                "{id}"
+            );
+        }
+        for id in [
+            closed_public,
+            format!("{workspace_id}:p?"),
+            format!("{workspace_id}:p"),
+            "unknown:p1".into(),
+        ] {
+            assert_eq!(app.parse_pane_id(&id), None, "{id}");
+            assert_eq!(app.parse_current_public_pane_id(&id), None, "{id}");
+        }
+        for id in [
+            app.public_tab_id(0, tab).unwrap(),
+            "w_1:2".into(),
+            "t_w_1_2".into(),
+        ] {
+            assert_eq!(app.parse_tab_id(&id), Some((0, tab)), "{id}");
+        }
+        app.state
+            .public_pane_id_aliases
+            .insert(current.clone(), other);
+        assert_eq!(app.parse_pane_id(&current), Some((0, other)));
+        assert_eq!(app.parse_current_public_pane_id(&current), None);
+    }
 
     #[test]
     fn numeric_workspace_ids_beyond_the_last_workspace_are_not_found() {

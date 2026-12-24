@@ -69,6 +69,14 @@ impl Occlusion {
         }
     }
 
+    pub(crate) fn move_cover(&mut self, index: usize, old: Rect, next: Rect) -> bool {
+        let Some(rect) = self.regions.get_mut(index).filter(|rect| **rect == old) else {
+            return false;
+        };
+        *rect = next;
+        true
+    }
+
     pub(crate) fn start_popup(&mut self, rect: Rect) {
         self.cover(rect);
         self.popup_start = self.regions.len();
@@ -654,7 +662,7 @@ pub(crate) fn collect_scene(
     ) {
         if let Some(runtime) = app.terminal_runtimes.get(&popup.terminal_id) {
             let mut requested = HashSet::new();
-            for placement in runtime.kitty_image_placements_with_data_filter(|descriptor| {
+            let pane_placements = runtime.kitty_image_placements_with_data_filter(|descriptor| {
                 let key = asset_key_from_descriptor(
                     SurfaceGraphicsSource::Terminal {
                         target: target.clone(),
@@ -663,7 +671,16 @@ pub(crate) fn collect_scene(
                     descriptor,
                 );
                 !descriptor.source_file && !delivered.assets.contains(&key) && requested.insert(key)
-            }) {
+            });
+            let scrollback_offset = if pane_placements.is_empty() {
+                0
+            } else {
+                runtime
+                    .scroll_metrics()
+                    .map(|metrics| metrics.offset_from_bottom as u32)
+                    .unwrap_or(0)
+            };
+            for placement in pane_placements {
                 host_placements.push(HostPlacement {
                     raw_data: None,
                     pane_id: popup.pane_id,
@@ -675,10 +692,7 @@ pub(crate) fn collect_scene(
                         image_id: placement.image_id,
                     },
                     placement,
-                    scrollback_offset: runtime
-                        .scroll_metrics()
-                        .map(|metrics| metrics.offset_from_bottom as u32)
-                        .unwrap_or(0),
+                    scrollback_offset,
                 });
             }
         }

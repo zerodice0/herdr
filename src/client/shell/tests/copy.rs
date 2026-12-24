@@ -954,7 +954,7 @@ fn navigator_workspace_headings_use_the_active_themes_primary_text() {
             .hits
             .navigator_rows
             .iter()
-            .find(|(_, target)| matches!(target, ClientNavigatorTarget::Workspace { .. }))
+            .find(|(_, target)| matches!(target.as_ref(), ClientNavigatorTarget::Workspace { .. }))
             .expect("workspace heading");
         let position = cell_symbol_position(&frame, *rect, "client-shell");
         let buffer = frame.to_ratatui_buffer().expect("buffer");
@@ -1054,10 +1054,10 @@ fn navigator_renders_every_terminal_in_workspace_sections() {
         panic!("expected navigator");
     };
     navigator.scroll = 2;
-    navigator.selected = Some(ClientNavigatorTarget::Pane {
+    navigator.selected = Some(std::sync::Arc::new(ClientNavigatorTarget::Pane {
         endpoint_id: state.active_endpoint_id.clone(),
         pane_id: "pane_shell".into(),
-    });
+    }));
     let visible = visible_rows(&mut state, 11);
     assert_eq!(visible.len(), 2);
     assert!(visible.iter().any(|row| row.contains("editor · shell · 2")));
@@ -1177,7 +1177,7 @@ fn navigator_searches_ancestor_context_and_keeps_split_agents_individually_actio
             render::client_navigator_rows(&state.endpoints, &state.active_endpoint_id, navigator);
         let pane_ids = rows
             .iter()
-            .filter_map(|row| match &row.target {
+            .filter_map(|row| match row.target.as_ref() {
                 ClientNavigatorTarget::Pane { pane_id, .. } => Some(pane_id.as_str()),
                 _ => None,
             })
@@ -1196,7 +1196,7 @@ fn navigator_searches_ancestor_context_and_keeps_split_agents_individually_actio
                 super::super::aggregate_navigation::navigator_selected_index(&rows, navigator)
                     .expect("search destination");
             assert!(matches!(
-                rows[selected].target,
+                rows[selected].target.as_ref(),
                 ClientNavigatorTarget::Pane { .. }
             ));
         }
@@ -1211,7 +1211,7 @@ fn navigator_searches_ancestor_context_and_keeps_split_agents_individually_actio
         .hits
         .navigator_rows
         .iter()
-        .filter(|(_, target)| matches!(target, ClientNavigatorTarget::Pane { .. }))
+        .filter(|(_, target)| matches!(target.as_ref(), ClientNavigatorTarget::Pane { .. }))
         .collect::<Vec<_>>();
     assert_eq!(pane_rows.len(), 2);
     for ((rect, _), (name, kind, status)) in pane_rows.iter().zip([
@@ -1262,7 +1262,7 @@ fn navigator_distinguishes_unnamed_terminals_on_numbered_tabs() {
         render::client_navigator_rows(&state.endpoints, &state.active_endpoint_id, navigator);
     let labels = rows
         .iter()
-        .filter(|row| matches!(row.target, ClientNavigatorTarget::Pane { .. }))
+        .filter(|row| matches!(row.target.as_ref(), ClientNavigatorTarget::Pane { .. }))
         .map(|row| row.label.as_str())
         .collect::<Vec<_>>();
     assert_eq!(labels, ["terminal · 1", "terminal · 2", "logs"]);
@@ -1359,7 +1359,7 @@ fn navigator_horizontal_arrows_jump_sections_but_edit_the_search_cursor() {
         let Some(ClientShellOverlay::Navigator(navigator)) = &state.overlay else {
             panic!("navigator");
         };
-        navigator.selected.clone()
+        navigator.selected.as_deref().cloned()
     };
     let target = |id: &str| {
         Some(ClientNavigatorTarget::Pane {
@@ -1465,7 +1465,7 @@ fn navigator_scrollbar_click_and_drag_scroll_without_opening_a_destination() {
             .offset_from_bottom,
         0
     );
-    assert!(state.hits.navigator_rows.iter().any(|(_, target)| matches!(target, ClientNavigatorTarget::Pane { pane_id, .. } if pane_id == "pane_60")));
+    assert!(state.hits.navigator_rows.iter().any(|(_, target)| matches!(target.as_ref(), ClientNavigatorTarget::Pane { pane_id, .. } if pane_id == "pane_60")));
     mouse(&mut state, MouseEventKind::Down(MouseButton::Left), track.y);
     state.compose(106, 24).expect("jump back to top");
     assert_eq!(
@@ -1645,7 +1645,7 @@ fn navigator_grouping_keeps_snapshot_order_with_interleaved_tabs_and_panes() {
         render::client_navigator_rows(&state.endpoints, &state.active_endpoint_id, navigator);
     let actual = rows
         .iter()
-        .filter_map(|row| match &row.target {
+        .filter_map(|row| match row.target.as_ref() {
             ClientNavigatorTarget::Pane {
                 endpoint_id,
                 pane_id,
@@ -1665,6 +1665,213 @@ fn navigator_grouping_keeps_snapshot_order_with_interleaved_tabs_and_panes() {
         })
         .collect::<Vec<_>>();
     assert_eq!(actual, expected);
+}
+
+fn assert_navigator_matches_fresh(state: &ClientShellState) -> &ClientNavigatorOverlay {
+    let Some(ClientShellOverlay::Navigator(navigator)) = state.overlay.as_ref() else {
+        panic!("navigator");
+    };
+    let fresh =
+        render::client_navigator_rows(&state.endpoints, &state.active_endpoint_id, navigator);
+    assert!(navigator.model.iter().eq(fresh.iter()));
+    assert_eq!(
+        navigator
+            .model
+            .selected_index(navigator.selected.as_deref()),
+        super::super::aggregate_navigation::navigator_selected_index(&fresh, navigator),
+    );
+    navigator
+}
+
+#[test]
+fn navigator_reuses_one_model_for_arrows_in_a_200_pane_list() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(navigator_scale_snapshot(1, 1, 200)));
+    let mut frame = surface();
+    frame.panes[0].pane_id = "pane_0_0_0".into();
+    state.set_pane_surface(frame);
+    state.open_navigator_overlay();
+
+    for (code, expected) in [
+        (KeyCode::Down, 1),
+        (KeyCode::Down, 2),
+        (KeyCode::Up, 1),
+        (KeyCode::End, 199),
+        (KeyCode::Up, 198),
+    ] {
+        state.handle_raw_events(vec![RawInputEvent::Key(crate::input::TerminalKey::new(
+            code,
+            KeyModifiers::NONE,
+        ))]);
+        state.compose(106, 30).expect("navigator frame");
+
+        let navigator = assert_navigator_matches_fresh(&state);
+        let target = ClientNavigatorTarget::Pane {
+            endpoint_id: ClientEndpointId::Local,
+            pane_id: format!("pane_0_0_{expected}"),
+        };
+        assert_eq!(navigator.selected.as_deref(), Some(&target));
+        assert_eq!(navigator.model.source_builds, 1);
+        assert_eq!(navigator.model.view_builds, 1);
+        assert_eq!(navigator.model.terminal_count, 200);
+        let visible = state
+            .hits
+            .navigator_scroll_metrics
+            .expect("scroll metrics")
+            .viewport_rows;
+        assert!(visible < 200);
+        assert_eq!(state.hits.navigator_rows.len(), visible);
+        assert!(state
+            .hits
+            .navigator_rows
+            .iter()
+            .any(|(_, row)| row.as_ref() == &target));
+    }
+}
+
+#[test]
+fn navigator_refreshes_query_status_and_snapshots_without_losing_identity() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let profile = SavedSshEndpoint::new("Remote", "dev@example.invalid", "test").unwrap();
+    let remote_id = ClientEndpointId::Ssh(profile.id.clone());
+    state.set_endpoint_catalog(std::slice::from_ref(&profile));
+    state.set_endpoint_status(&remote_id, ClientEndpointStatus::Online);
+    state.set_snapshot(Box::new(snapshot()));
+    state.set_pane_surface(surface());
+    let mut projected = navigator_scale_snapshot(1, 2, 2);
+    projected.panes[0].label = Some("ΟΣ".into());
+    projected.panes[0].foreground_cwd = Some("/CaseDir".into());
+    state.set_endpoint_snapshot(&remote_id, Box::new(projected.clone()));
+    state.open_navigator_overlay();
+
+    state.handle_input_bytes(b"/");
+    assert!(state.insert_overlay_text("ΟΣ"));
+    state.compose(106, 30).expect("Unicode query");
+    let navigator = assert_navigator_matches_fresh(&state);
+    assert_eq!(navigator.model.terminal_count, 1);
+    assert_eq!(navigator.model.source_builds, 1);
+    assert_eq!(navigator.model.view_builds, 2);
+    assert!(state.insert_overlay_text(" /casedir"));
+    state
+        .compose(106, 30)
+        .expect("query terms in different fields");
+    let navigator = assert_navigator_matches_fresh(&state);
+    assert_eq!(navigator.model.terminal_count, 0);
+    assert_eq!(navigator.model.source_builds, 1);
+
+    let key = |state: &mut ClientShellState, code| {
+        state.handle_raw_events(vec![RawInputEvent::Key(crate::input::TerminalKey::new(
+            code,
+            KeyModifiers::NONE,
+        ))]);
+    };
+    key(&mut state, KeyCode::Esc);
+    key(&mut state, KeyCode::Char('a'));
+    key(&mut state, KeyCode::End);
+    state.compose(106, 30).expect("all terminals");
+    let navigator = assert_navigator_matches_fresh(&state);
+    let selected = navigator.selected.clone().expect("last pane");
+    let previous_index = navigator.model.selected_index(Some(&selected));
+
+    // A sidebar collapse does not affect Go to or discard its row model.
+    state.collapsed_endpoints.insert(remote_id.clone());
+    state.compose(106, 30).expect("collapsed sidebar machine");
+    let navigator = assert_navigator_matches_fresh(&state);
+    assert_eq!(navigator.model.source_builds, 1);
+    assert_eq!(
+        navigator.model.selected_index(Some(&selected)),
+        previous_index
+    );
+
+    // Even a replacement with the same wire revision can change row order.
+    projected.tabs.reverse();
+    projected.panes.reverse();
+    state.set_endpoint_snapshot(&remote_id, Box::new(projected.clone()));
+    state.compose(106, 30).expect("reordered snapshot");
+    let navigator = assert_navigator_matches_fresh(&state);
+    assert_eq!(navigator.model.source_builds, 2);
+    assert_eq!(navigator.selected.as_ref(), Some(&selected));
+    assert_ne!(
+        navigator.model.selected_index(Some(&selected)),
+        previous_index
+    );
+
+    state.set_endpoint_status(&remote_id, ClientEndpointStatus::Reconnecting);
+    state.compose(106, 30).expect("reconnecting machine");
+    let navigator = assert_navigator_matches_fresh(&state);
+    assert_eq!(navigator.model.source_builds, 3);
+    let position = navigator
+        .model
+        .selected_index(Some(&selected))
+        .expect("selected pane");
+    assert!(navigator.model.get(position).expect("visible pane").stale);
+    assert_eq!(navigator.selected.as_ref(), Some(&selected));
+
+    // Removal and re-addition can occur between frames at the same revision.
+    let ClientNavigatorTarget::Pane { pane_id, .. } = selected.as_ref() else {
+        panic!("selected pane");
+    };
+    projected
+        .panes
+        .iter_mut()
+        .find(|pane| &pane.pane_id == pane_id)
+        .expect("projected pane")
+        .label = Some("restored title".into());
+    state.set_endpoint_catalog(&[]);
+    state.set_endpoint_catalog(&[profile]);
+    state.set_endpoint_status(&remote_id, ClientEndpointStatus::Reconnecting);
+    state.set_endpoint_snapshot(&remote_id, Box::new(projected));
+    state.compose(106, 30).expect("restored machine");
+    let navigator = assert_navigator_matches_fresh(&state);
+    assert_eq!(navigator.model.source_builds, 4);
+    let position = navigator
+        .model
+        .selected_index(Some(&selected))
+        .expect("restored selection");
+    assert!(navigator
+        .model
+        .get(position)
+        .expect("visible pane")
+        .label
+        .contains("restored title"));
+}
+
+#[test]
+fn navigator_refreshes_done_filter_after_same_revision_surface_ack() {
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    let mut projected = snapshot();
+    projected.agents.push(ClientShellAgent {
+        pane_id: "pane_1".into(),
+        workspace_id: "ws_1".into(),
+        tab_id: "tab_1".into(),
+        name: None,
+        display_agent: None,
+        agent: Some("pi".into()),
+        title: None,
+        terminal_title: None,
+        terminal_title_stripped: None,
+        agent_status: AgentStatus::Working,
+        state_change_seq: 1,
+        state_labels: Vec::new(),
+        tokens: Vec::new(),
+        focused: true,
+    });
+    state.set_snapshot(Box::new(projected.clone()));
+    projected.agents[0].agent_status = AgentStatus::Idle;
+    projected.agents[0].state_change_seq = 2;
+    state.set_snapshot(Box::new(projected));
+    state.open_navigator_overlay();
+    state.handle_input_bytes(b"d");
+    state.refresh_navigator_model();
+    let navigator = assert_navigator_matches_fresh(&state);
+    assert_eq!(navigator.filter, Some(ClientNavigatorFilter::Done));
+    assert_eq!(navigator.model.terminal_count, 1);
+
+    assert!(state.acknowledge_active_surface_agents(&surface()));
+    state.refresh_navigator_model();
+    let navigator = assert_navigator_matches_fresh(&state);
+    assert_eq!(navigator.model.source_builds, 2);
+    assert_eq!(navigator.model.terminal_count, 0);
 }
 
 #[test]
@@ -1763,7 +1970,7 @@ fn navigator_owns_search_mouse_selection_and_stable_target_focus() {
         };
         render::client_navigator_rows(&state.endpoints, &state.active_endpoint_id, navigator)
             .iter()
-            .find(|row| matches!(row.target, ClientNavigatorTarget::Pane { .. }))
+            .find(|row| matches!(row.target.as_ref(), ClientNavigatorTarget::Pane { .. }))
             .map(|row| row.target.clone())
             .expect("pane row")
     };

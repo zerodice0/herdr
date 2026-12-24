@@ -18,6 +18,7 @@ pub(super) enum ClientLoopEvent {
         endpoint_id: endpoint::ClientEndpointId,
         generation: u64,
         message: Box<ServerMessage>,
+        retained_grid: Option<protocol::surface_reuse::RetainedGrid>,
     },
     ServerDisconnected {
         endpoint_id: endpoint::ClientEndpointId,

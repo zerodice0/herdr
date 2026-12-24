@@ -28,7 +28,15 @@ pub(super) fn dispatch_client_shell_actions(
                                     crate::api::schema::Method::WorkspaceFocus(_)
                                 )))
                 }) {
-                    endpoint_commands.enqueue(endpoint_id, connection.generation, boot_id, request);
+                    let superseded = endpoint_commands.enqueue(
+                        endpoint_id,
+                        connection.generation,
+                        boot_id,
+                        request,
+                    );
+                    if let (Some(superseded), Some(shell)) = (superseded, shell.as_deref_mut()) {
+                        shell.retire_superseded_endpoint_request(&superseded);
+                    }
                 } else if let Some(shell) = shell.as_deref_mut() {
                     repaint |= shell.cancel_endpoint_request(&request.id);
                 }
@@ -172,6 +180,17 @@ pub(super) fn present_patch_or_compose(
             state.present_frame(frame);
         }
     }
+}
+
+pub(super) fn present_client_shell_decorations(
+    state: &mut ClientState,
+    prefix_input_source: &mut impl crate::platform::PrefixInputSource,
+) {
+    let patch = state
+        .shell
+        .as_mut()
+        .and_then(|shell| shell.decoration_patch(state.reported_size.0, state.reported_size.1));
+    present_patch_or_compose(state, patch, true, prefix_input_source);
 }
 
 pub(super) fn apply_client_shell_input_source_changes(
@@ -716,7 +735,10 @@ pub(super) fn install_client_shell_snapshot(
     let project_snapshot =
         !projection_pending && endpoints.active_id() == endpoint_id && connection.surface_active;
     let pixel_mouse_available = state.pixel_mouse_available();
-    let (composed, resize, graphics_cleanup) = if let Some(shell) = &mut state.shell {
+    let allow_patch = !state.presentation_frozen
+        && !projection_pending
+        && (project_snapshot || endpoints.active_id() != endpoint_id);
+    let (composed, patch, resize, graphics_cleanup) = if let Some(shell) = &mut state.shell {
         let waits_for_selected_surface = projection_pending
             || (endpoints.active_id() == endpoint_id
                 && !project_snapshot
@@ -733,11 +755,24 @@ pub(super) fn install_client_shell_snapshot(
                 generation,
                 snapshot,
             );
+            if allow_patch {
+                shell.plan_inactive_metadata_patch();
+            }
         }
         let graphics_cleanup = shell.take_pending_graphics_cleanup();
         let next_size = shell.surface_size(state.reported_size.0, state.reported_size.1);
+        let patch = allow_patch
+            .then(|| shell.metadata_chrome_patch(state.reported_size.0, state.reported_size.1))
+            .flatten();
         (
-            shell.compose(state.reported_size.0, state.reported_size.1),
+            if patch.is_some() {
+                None
+            } else if allow_patch && project_snapshot {
+                shell.compose_after_snapshot(state.reported_size.0, state.reported_size.1)
+            } else {
+                shell.compose(state.reported_size.0, state.reported_size.1)
+            },
+            patch,
             (previous_size != next_size).then(|| {
                 client_shell_resize_message(
                     shell,
@@ -751,14 +786,18 @@ pub(super) fn install_client_shell_snapshot(
             graphics_cleanup,
         )
     } else {
-        (None, None, Vec::new())
+        (None, None, None, Vec::new())
     };
-    apply_client_shell_input_source_changes(state, prefix_input_source);
+    if patch.is_none() {
+        apply_client_shell_input_source_changes(state, prefix_input_source);
+    }
     state.present_graphics(&graphics_cleanup);
     if let Some(resize) = resize {
         endpoints.send_to(endpoint_id, &resize);
     }
-    if let Some(frame) = composed {
+    if patch.is_some() {
+        present_patch_or_compose(state, patch, true, prefix_input_source);
+    } else if let Some(frame) = composed {
         if projection_pending {
             state.present_frame(frame);
         } else {
@@ -817,7 +856,14 @@ pub(super) fn finish_client_shell_input(
         &mut state.detached_process_children,
         scheduled_activation,
     )?;
-    let frame = if dispatch_repaint {
+    let decorations =
+        outcome.repaint && outcome.decoration_only && !dispatch_repaint && !outcome.resize;
+    let overlay = outcome.repaint && outcome.overlay_only;
+    let frozen_chrome = state.presentation_frozen && pending_activation.is_none();
+    let frame = if dispatch_repaint
+        || (outcome.repaint && outcome.decoration_only && (outcome.resize || frozen_chrome))
+        || (overlay && state.presentation_frozen)
+    {
         state
             .shell
             .as_mut()
@@ -890,6 +936,14 @@ pub(super) fn finish_client_shell_input(
         } else {
             state.present_frozen_chrome(frame);
         }
+    } else if overlay && !state.presentation_frozen {
+        let patch = state
+            .shell
+            .as_mut()
+            .and_then(|shell| shell.overlay_patch(state.reported_size.0, state.reported_size.1));
+        present_patch_or_compose(state, patch, true, prefix_input_source);
+    } else if decorations && !frozen_chrome {
+        present_client_shell_decorations(state, prefix_input_source);
     }
     Ok(false)
 }

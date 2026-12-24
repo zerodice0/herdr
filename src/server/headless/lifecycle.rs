@@ -45,6 +45,20 @@ impl HeadlessServer {
             }
         };
 
+        let mut import_child = match crate::server::handoff::spawn_handoff_import(
+            import_exe.as_deref(),
+            &socket_path,
+            &token,
+        ) {
+            Ok(child) => child,
+            Err(err) => {
+                self.rollback_handoff_before_commit(&socket_path, &[]);
+                return Err(err);
+            }
+        };
+        let child_pid = import_child.id();
+        info!(pid = child_pid, socket = %socket_path.display(), "spawned handoff import server");
+
         let mut pane_by_terminal = HashMap::new();
         for ws in &self.app.state.workspaces {
             for tab in &ws.tabs {
@@ -62,6 +76,7 @@ impl HeadlessServer {
         if let Err(err) =
             self.pause_handoff_runtimes(pane_by_terminal.keys(), &mut paused_terminal_ids)
         {
+            crate::server::handoff::cleanup_failed_import_child(&mut import_child);
             self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
             return Err(err);
         }
@@ -74,33 +89,25 @@ impl HeadlessServer {
             self.app.state.selected,
         );
 
-        let mut handoff_entries = Vec::new();
+        let mut runtimes = Vec::with_capacity(pane_by_terminal.len());
+        let mut panes = Vec::with_capacity(pane_by_terminal.len());
         for (terminal_id, runtime) in self.app.terminal_runtimes.iter() {
             let Some(pane_id) = pane_by_terminal.get(terminal_id).copied() else {
                 continue;
             };
             let mut handoff_runtime = runtime.handoff_runtime_state(pane_id);
-            if let Some(terminal) = self.app.state.terminals.get(terminal_id) {
+            let terminal = self.app.state.terminals.get(terminal_id);
+            if let Some(terminal) = terminal {
                 let latest_report = runtime.latest_program_status_report();
                 handoff_runtime.agent_state = terminal.handoff_agent_state(latest_report);
                 handoff_runtime.program_status = terminal.handoff_program_status(latest_report);
             }
-            let has_agent_session = self
-                .app
-                .state
-                .terminals
-                .get(terminal_id)
-                .is_some_and(|terminal| terminal.persisted_agent_session.is_some());
-            if !has_agent_session {
+            if terminal.is_none_or(|terminal| terminal.persisted_agent_session.is_none()) {
                 handoff_runtime.initial_history_ansi = runtime.handoff_history_ansi();
             }
-            handoff_entries.push((terminal_id.clone(), handoff_runtime));
+            runtimes.push(runtime);
+            panes.push(handoff_runtime);
         }
-
-        let panes = handoff_entries
-            .iter()
-            .map(|(_, runtime)| runtime.clone())
-            .collect();
         let manifest = crate::server::handoff::manifest_for(
             snapshot,
             panes,
@@ -109,26 +116,9 @@ impl HeadlessServer {
             self.api_window_title.clone(),
             self.host_shutdown_intent.get(),
         );
-        let mut import_child = match crate::server::handoff::spawn_handoff_import(
-            import_exe.as_deref(),
-            &socket_path,
-            &token,
-        ) {
-            Ok(child) => child,
-            Err(err) => {
-                self.rollback_handoff_before_commit(&socket_path, &paused_terminal_ids);
-                return Err(err);
-            }
-        };
-        let child_pid = import_child.id();
-        info!(pid = child_pid, socket = %socket_path.display(), "spawned handoff import server");
-
-        let mut fds = Vec::new();
+        let mut fds = Vec::with_capacity(runtimes.len());
         let duplicate_result = (|| {
-            for (terminal_id, _) in &handoff_entries {
-                let Some(runtime) = self.app.terminal_runtimes.get(terminal_id) else {
-                    continue;
-                };
+            for runtime in runtimes {
                 fds.push(runtime.duplicate_handoff_fd()?);
             }
             Ok::<(), io::Error>(())
@@ -339,17 +329,6 @@ impl HeadlessServer {
         info!(%reason, "server shutdown initiated");
         self.shutting_down = true;
 
-        // Clear client-local host graphics, then send ServerShutdown to all connected clients.
-        let shutdown_msg = ServerMessage::ServerShutdown {
-            reason: Some("server is shutting down".to_owned()),
-        };
-        self.send_to_all_clients(shutdown_msg);
-
-        // Give client writer threads a moment to flush the shutdown message.
-        // A short sleep ensures the message is written to the socket before
-        // we close the connections.
-        std::thread::sleep(Duration::from_millis(50));
-
         // Signal the main loop to exit.
         self.should_quit.store(true, Ordering::Release);
         self.app.state.should_quit = true;
@@ -361,15 +340,23 @@ impl HeadlessServer {
         info!("completing server shutdown");
         self.reject_late_client_connections().await;
 
-        // Send ServerShutdown to all remaining clients.
         if !self.clients.is_empty() {
-            let shutdown_msg = ServerMessage::ServerShutdown {
+            self.send_to_all_clients(ServerMessage::ServerShutdown {
                 reason: Some("server is shutting down".to_owned()),
-            };
-            self.send_to_all_clients(shutdown_msg);
-
-            // Give writer threads a moment to flush before closing.
-            std::thread::sleep(Duration::from_millis(50));
+            });
+            let drains = self
+                .clients
+                .values()
+                .filter_map(|client| client.writer.as_ref()?.control.control_drain())
+                .collect::<Vec<_>>();
+            if !drains.is_empty() {
+                let _ = tokio::time::timeout(Duration::from_millis(50), async {
+                    for drain in drains {
+                        let _ = drain.await;
+                    }
+                })
+                .await;
+            }
         }
 
         // Reject only the requests already queued when shutdown reached cleanup.
@@ -419,6 +406,9 @@ pub(super) fn wait_for_old_public_sockets_to_close(timeout: Duration) -> io::Res
     let deadline = Instant::now() + timeout;
     let api_socket = api::socket_path();
     let client_socket = client_socket_path();
+    // After "restored" the source normally unlinks both paths immediately.
+    // Keep the first retry short without busy-waiting on a stalled source.
+    let mut delay = Duration::from_millis(1);
     while Instant::now() < deadline {
         let api_open = api_socket.exists() && crate::ipc::connect_local_stream(&api_socket).is_ok();
         let client_open =
@@ -426,7 +416,8 @@ pub(super) fn wait_for_old_public_sockets_to_close(timeout: Duration) -> io::Res
         if !api_open && !client_open {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
+        delay = (delay * 2).min(Duration::from_millis(50));
     }
     Err(io::Error::new(
         io::ErrorKind::TimedOut,

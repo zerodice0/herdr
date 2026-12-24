@@ -166,10 +166,10 @@ fn cursor_movement_preserves_filter_selection_scroll_and_branch_error() {
             }
             ClientShellOverlay::Navigator(v) => {
                 v.scroll = 3;
-                v.selected = Some(ClientNavigatorTarget::Pane {
+                v.selected = Some(std::sync::Arc::new(ClientNavigatorTarget::Pane {
                     endpoint_id: ClientEndpointId::Local,
                     pane_id: "pane_1".into(),
-                });
+                }));
             }
             ClientShellOverlay::Help(v) => v.scroll = 3,
             ClientShellOverlay::WorktreeOpen(v) => v.selected = 3,
@@ -282,9 +282,14 @@ fn focused_filters_keep_ctrl_n_p_navigation_and_literal_commands() {
             navigator.selected = None;
         }
         if let Some(ClientShellOverlay::WorktreeOpen(open)) = state.overlay.as_mut() {
-            let mut second = open.entries[0].clone();
+            let first = open.entries()[0].clone();
+            let mut second = first.clone();
             second.path = "/second".into();
-            open.entries.push(second);
+            *open = ClientWorktreeOpenOverlay::new(
+                open.source_workspace_id.clone(),
+                vec![first, second],
+            );
+            open.search_focused = true;
         }
         state.compose(106, 30).expect("filter frame");
         let before = match state.overlay.as_ref().expect("overlay") {

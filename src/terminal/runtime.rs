@@ -17,6 +17,10 @@ use crate::layout::PaneId;
 pub struct TerminalRuntime(crate::pane::PaneRuntime);
 
 impl TerminalRuntime {
+    pub(crate) fn source_pane_id(&self) -> PaneId {
+        self.0.source_pane_id()
+    }
+
     pub fn shutdown(self) {
         self.0.shutdown();
     }
@@ -295,6 +299,10 @@ impl TerminalRuntime {
         self.0.set_detection_authority(authority);
     }
 
+    pub(crate) fn notify_agent_report(&self) {
+        self.0.notify_agent_report();
+    }
+
     pub(crate) fn accept_reported_shell_return(&self, observed_at: std::time::Instant) -> bool {
         self.0.accept_reported_shell_return(observed_at)
     }
@@ -344,8 +352,12 @@ impl TerminalRuntime {
         self.0.scroll_metrics()
     }
 
-    pub(crate) fn copy_search_geometry(&self) -> Option<(crate::ghostty::ActiveScreen, u16)> {
-        self.0.copy_search_geometry()
+    pub(crate) fn refresh_copy_search(
+        &self,
+        search: Option<crate::pane::RetainedTextSearch>,
+        changed: bool,
+    ) -> Option<crate::pane::RetainedTextSearch> {
+        self.0.refresh_copy_search(search, changed)
     }
 
     #[cfg(test)]
@@ -483,12 +495,41 @@ impl TerminalRuntime {
         self.0.render(frame, area, show_cursor);
     }
 
+    pub(crate) fn render_surface_cells(
+        &self,
+        area: Rect,
+        marker: (u64, u64),
+    ) -> Option<Arc<crate::pane::PaneSurfaceCells>> {
+        (self.content_seq() == marker.1).then_some(())?;
+        let cells = self.0.render_surface_cells(area, marker)?;
+        (self.content_seq() == marker.1).then_some(cells)
+    }
+
+    pub(crate) fn clean_cell_stamp(
+        &self,
+        height: u16,
+    ) -> Option<(u64, crate::pane::ScrollMetrics)> {
+        self.0.clean_cell_stamp(height)
+    }
+
+    #[cfg(test)]
     pub(crate) fn collect_dirty_patch_snapshot(
         &self,
         area_width: u16,
         area_height: u16,
     ) -> Option<crate::pane::TerminalDirtyPatchSnapshot> {
         self.0.collect_dirty_patch_snapshot(area_width, area_height)
+    }
+
+    pub(crate) fn collect_dirty_patch_for_scroll(
+        &self,
+        area_width: u16,
+        area_height: u16,
+        scroll: Option<(u64, crate::pane::TerminalScrollRequest<'_>)>,
+        committed_viewport: Option<(u64, Option<u64>)>,
+    ) -> Option<crate::pane::TerminalDirtyPatchSnapshot> {
+        self.0
+            .collect_dirty_patch_for_scroll(area_width, area_height, scroll, committed_viewport)
     }
 
     pub fn visible_hyperlinks(&self, area: Rect) -> Vec<((u16, u16), String, String)> {
@@ -569,6 +610,7 @@ impl TerminalRuntime {
         self.0.screen_kind_and_rows()
     }
 
+    #[cfg(test)]
     pub(crate) fn screen_text_snapshot(
         &self,
     ) -> Option<(
@@ -662,6 +704,12 @@ impl TerminalRuntime {
         self.0.cwd()
     }
 
+    pub(crate) fn projected_cwds(
+        &self,
+    ) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+        self.0.projected_cwds()
+    }
+
     pub fn cwd_for_persistence(&self) -> Option<std::path::PathBuf> {
         self.0.cwd_for_persistence()
     }
@@ -670,16 +718,23 @@ impl TerminalRuntime {
         self.0.follow_cwd()
     }
 
-    pub fn foreground_cwd(&self) -> Option<std::path::PathBuf> {
-        self.0.foreground_cwd()
-    }
-
     pub fn child_pid(&self) -> Option<u32> {
         self.0.child_pid()
     }
 
     pub(crate) fn current_size(&self) -> (u16, u16) {
         self.0.current_size()
+    }
+
+    pub(crate) fn geometry_is_applied(
+        &self,
+        rows: u16,
+        cols: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> bool {
+        self.0
+            .geometry_is_applied(rows, cols, cell_width_px, cell_height_px)
     }
 
     pub(crate) fn arm_output_wait(&self, slot: &crate::pane::OutputWaitSlot) {
@@ -692,6 +747,13 @@ impl TerminalRuntime {
 
     pub(crate) fn content_identity(&self) -> std::sync::Weak<std::sync::atomic::AtomicU64> {
         self.0.content_identity()
+    }
+
+    pub(crate) fn matches_content_identity(
+        &self,
+        source: &std::sync::Weak<std::sync::atomic::AtomicU64>,
+    ) -> bool {
+        self.0.matches_content_identity(source)
     }
 }
 

@@ -1,5 +1,5 @@
-use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{atomic::AtomicU64, Arc, OnceLock, Weak};
 
 use ratatui::layout::Rect;
 
@@ -8,6 +8,10 @@ use crate::config::NewTerminalCwdConfig;
 use crate::protocol::{self, endpoint::EndpointAgentCompletions, FrameData};
 use crate::server::clients::ClientShellLocation;
 use crate::terminal::TerminalRuntime;
+
+mod metadata;
+pub(crate) use metadata::SnapshotBytes;
+use metadata::{CachedRows, PaneInputs};
 
 #[cfg(test)]
 pub(super) fn snapshot(
@@ -37,15 +41,23 @@ struct WorkspaceProjection {
     default_tab: Option<usize>,
     default_tab_id: String,
     identity_cwd: String,
+    identity_path: std::path::PathBuf,
+    label_from_cached_identity: bool,
+    status_counts: [usize; 5],
 }
 
 struct TabProjection {
     workspace_idx: usize,
     tab_idx: usize,
+    root_pane: crate::layout::PaneId,
+    focused: crate::layout::PaneId,
+    first_pane: usize,
+    end_pane: usize,
     pane_id: Option<String>,
     pane_row: Option<usize>,
     agent_row: Option<usize>,
-    follow_cwd: OnceCell<Option<String>>,
+    follow_cwd: OnceLock<Option<String>>,
+    status_counts: [usize; 5],
 }
 
 #[cfg(test)]
@@ -70,6 +82,15 @@ pub(super) struct ShellProjection {
     focused_pane_tab: Option<usize>,
     zoomed: bool,
     alternate_tab_bar_right: Vec<protocol::ClientShellTabStatusSegment>,
+    prepared_location: OnceLock<Option<ClientShellLocation>>,
+    inputs: Vec<PaneInputs>,
+    pane_rows: HashMap<crate::layout::PaneId, (usize, usize)>,
+    rows: CachedRows,
+    wires: Vec<metadata::PreparedWire>,
+    agent_view: Option<crate::api::schema::AgentViewSetParams>,
+    agent_panel_sort: crate::app::state::AgentPanelSort,
+    priority_order: Option<BTreeSet<metadata::AgentRank>>,
+    priority_order_dirty: bool,
 }
 
 impl ShellProjection {
@@ -83,6 +104,7 @@ impl ShellProjection {
         let mut shell_workspaces = Vec::with_capacity(app.state.workspaces.len());
         let mut shell_tabs = Vec::new();
         let mut panes = Vec::new();
+        let mut inputs = Vec::new();
         let mut agents = Vec::new();
         let mut completions = BTreeMap::new();
         let fixed_launch_cwd =
@@ -90,9 +112,8 @@ impl ShellProjection {
                 .then(|| app.resolve_new_terminal_cwd(None).display().to_string());
 
         for (workspace_idx, workspace) in app.state.workspaces.iter().enumerate() {
-            let identity_cwd = workspace
-                .resolved_identity_cwd_from(&app.state.terminals, &app.terminal_runtimes)
-                .unwrap_or_else(|| workspace.identity_cwd.clone());
+            let (identity_cwd, mut identity_foreground) = workspace
+                .projected_identity_cwds_from(&app.state.terminals, &app.terminal_runtimes);
             let info = app.workspace_info_with_cwd(workspace_idx, &identity_cwd);
             let first_tab = tabs.len();
             workspaces.push(WorkspaceProjection {
@@ -107,6 +128,10 @@ impl ShellProjection {
                 } else {
                     String::new()
                 },
+                identity_path: identity_cwd.as_ref().to_owned(),
+                label_from_cached_identity: identity_cwd.as_ref()
+                    == workspace.cached_identity_cwd.as_path(),
+                status_counts: [0; 5],
             });
             shell_workspaces.push(protocol::ClientShellWorkspace {
                 workspace_id: info.workspace_id,
@@ -133,12 +158,19 @@ impl ShellProjection {
                 let focused = tab.layout.focused();
                 let mut pane_row = None;
                 let mut agent_row = None;
+                let first_pane = panes.len();
+                let mut status_counts = [0; 5];
                 for pane_id in tab.layout.pane_ids() {
                     let Some(pane) = app.project_pane(workspace, tab, pane_id) else {
                         continue;
                     };
                     let terminal = pane.terminal;
-                    if terminal.is_agent_terminal() {
+                    let pane_status = pane.agent_status();
+                    status_counts[usize::from(metadata::priority(pane_status))] += 1;
+                    let agent = terminal.effective_agent_label();
+                    let mut agent_index = None;
+                    if terminal.agent_name.is_some() || agent.is_some() {
+                        agent_index = Some(agents.len());
                         if pane_id == focused {
                             agent_row = Some(agents.len());
                         }
@@ -152,7 +184,7 @@ impl ShellProjection {
                             tab_id: info.tab_id.clone(),
                             name: terminal.agent_name.clone(),
                             display_agent: presentation.display_agent,
-                            agent: terminal.effective_agent_label().map(str::to_owned),
+                            agent: agent.map(str::to_owned),
                             title: presentation.title,
                             terminal_title: terminal.terminal_title.clone(),
                             terminal_title_stripped: terminal.terminal_title_stripped(),
@@ -166,21 +198,29 @@ impl ShellProjection {
                     if pane_id == focused {
                         pane_row = Some(panes.len());
                     }
-                    let cwd = if tab_idx == 0 && pane_id == tab.root_pane {
-                        identity_cwd.display().to_string()
-                    } else {
-                        pane.cwd().display().to_string()
-                    };
+                    let inputs_row = PaneInputs::new(
+                        pane_id,
+                        pane.number,
+                        pane.pane,
+                        terminal,
+                        pane.runtime,
+                        agent_index,
+                        (tab_idx == 0 && pane_id == tab.root_pane)
+                            .then(|| (identity_cwd.as_ref(), identity_foreground.take())),
+                    );
+                    let cwd = inputs_row.cwd.display().to_string();
+                    let foreground_cwd = inputs_row
+                        .foreground_cwd
+                        .as_ref()
+                        .map(|cwd| cwd.display().to_string());
+                    inputs.push(inputs_row);
                     panes.push(protocol::ClientShellPane {
                         pane_id: pane.pane_id,
                         workspace_id: workspace.id.clone(),
                         tab_id: info.tab_id.clone(),
                         label: terminal.manual_label.clone(),
                         cwd: Some(cwd),
-                        foreground_cwd: pane
-                            .runtime
-                            .and_then(TerminalRuntime::foreground_cwd)
-                            .map(|cwd| cwd.display().to_string()),
+                        foreground_cwd,
                         focused: false,
                         right_click_passthrough: pane.pane.right_click_passthrough,
                     });
@@ -189,13 +229,22 @@ impl ShellProjection {
                 tabs.push(TabProjection {
                     workspace_idx,
                     tab_idx,
-                    pane_id: workspace.public_pane_number(focused).map(|number| {
-                        crate::workspace::public_pane_id_for_number(&workspace.id, number)
+                    root_pane: tab.root_pane,
+                    focused,
+                    first_pane,
+                    end_pane: panes.len(),
+                    pane_id: pane_row.map(|row| panes[row].pane_id.clone()).or_else(|| {
+                        workspace.public_pane_number(focused).map(|number| {
+                            crate::workspace::public_pane_id_for_number(&workspace.id, number)
+                        })
                     }),
                     pane_row,
                     agent_row,
-                    follow_cwd: OnceCell::new(),
+                    follow_cwd: OnceLock::new(),
+                    status_counts,
                 });
+                workspaces[workspace_idx].status_counts
+                    [usize::from(metadata::priority(info.agent_status))] += 1;
                 shell_tabs.push(protocol::ClientShellTab {
                     tab_id: info.tab_id,
                     workspace_id: info.workspace_id,
@@ -255,6 +304,18 @@ impl ShellProjection {
             agents,
             commands: app.client_shell_command_manifest(),
         };
+        let rows = CachedRows::new(&snapshot);
+        let pane_rows = tabs
+            .iter()
+            .enumerate()
+            .flat_map(|(ti, tab)| {
+                let inputs = &inputs;
+                (tab.first_pane..tab.end_pane).map(move |pi| (inputs[pi].id(), (ti, pi)))
+            })
+            .collect();
+        let priority_order = (app.state.agent_view_override.is_none()
+            && app.state.agent_panel_sort == crate::app::state::AgentPanelSort::Priority)
+            .then(|| inputs.iter().filter_map(PaneInputs::rank).collect());
         Self {
             snapshot,
             completions: EndpointAgentCompletions {
@@ -274,6 +335,15 @@ impl ShellProjection {
             focused_pane_tab: None,
             zoomed: false,
             alternate_tab_bar_right: tab_bar_right(app, true),
+            prepared_location: OnceLock::new(),
+            inputs,
+            pane_rows,
+            rows,
+            wires: Vec::new(),
+            agent_view: app.state.agent_view_override.clone(),
+            agent_panel_sort: app.state.agent_panel_sort,
+            priority_order,
+            priority_order_dirty: false,
         }
     }
 
@@ -284,6 +354,16 @@ impl ShellProjection {
         config_diagnostic: Option<&str>,
         location: Option<&ClientShellLocation>,
     ) -> (&protocol::ClientShellSnapshot, &EndpointAgentCompletions) {
+        self.snapshot.revision = revision;
+        self.completions.revision = revision;
+        if self.prepared_location.get().map(Option::as_ref) == Some(location)
+            && self.snapshot.config_diagnostic.as_deref() == config_diagnostic
+        {
+            return (&self.snapshot, &self.completions);
+        }
+        if self.prepared_location.get().map(Option::as_ref) != Some(location) {
+            self.prepared_location = OnceLock::from(location.cloned());
+        }
         let default_tab = self
             .default_workspace
             .and_then(|index| self.workspaces[index].default_tab);
@@ -305,8 +385,6 @@ impl ShellProjection {
             .filter(|&index| self.tabs[index].pane_id.is_some())
             .or(default_tab);
 
-        self.snapshot.revision = revision;
-        self.completions.revision = revision;
         update_optional_text(&mut self.snapshot.config_diagnostic, config_diagnostic);
         update_optional_text(
             &mut self.snapshot.focused_workspace_id,
@@ -321,9 +399,11 @@ impl ShellProjection {
         if self.focused_tab_row != focused_tab_row {
             if let Some(index) = self.focused_tab_row {
                 self.snapshot.tabs[index].focused = false;
+                self.rows.tabs[index] = None;
             }
             if let Some(index) = focused_tab_row {
                 self.snapshot.tabs[index].focused = true;
+                self.rows.tabs[index] = None;
             }
             self.focused_tab_row = focused_tab_row;
         }
@@ -332,9 +412,11 @@ impl ShellProjection {
                 if let Some(tab) = tab.map(|index| &self.tabs[index]) {
                     if let Some(row) = tab.pane_row {
                         self.snapshot.panes[row].focused = focused;
+                        self.rows.panes[row] = None;
                     }
                     if let Some(row) = tab.agent_row {
                         self.snapshot.agents[row].focused = focused;
+                        self.rows.agents[row] = None;
                     }
                 }
             }
@@ -384,9 +466,16 @@ impl ShellProjection {
                     })
                     .unwrap_or(&metadata.identity_cwd)
             });
-            update_text(&mut workspace.active_tab_id, active_tab_id);
-            update_text(&mut workspace.new_workspace_cwd, launch_cwd);
-            workspace.focused = focused_workspace_id == Some(workspace.workspace_id.as_str());
+            let focused = focused_workspace_id == Some(workspace.workspace_id.as_str());
+            if workspace.active_tab_id != active_tab_id
+                || workspace.new_workspace_cwd != launch_cwd
+                || workspace.focused != focused
+            {
+                update_text(&mut workspace.active_tab_id, active_tab_id);
+                update_text(&mut workspace.new_workspace_cwd, launch_cwd);
+                workspace.focused = focused;
+                self.rows.workspaces[workspace_idx] = None;
+            }
         }
 
         (&self.snapshot, &self.completions)
@@ -429,6 +518,8 @@ fn launch_cwd_from_tab(
         if let Some(cwd) = pane_cwd {
             return Some(cwd.to_owned());
         }
+        #[cfg(test)]
+        metadata::CWD_PROBES.with(|count| count.set(count.get() + 1));
         if let Some(cwd) = runtime.follow_cwd() {
             return Some(cwd.display().to_string());
         }
@@ -464,6 +555,7 @@ fn tab_bar_right(app: &app::App, zoomed: bool) -> Vec<protocol::ClientShellTabSt
         .collect()
 }
 
+#[cfg(test)]
 pub(super) struct RenderedPaneSurface {
     pub(super) frame: FrameData,
     pub(super) panes: Vec<protocol::PaneSurfacePane>,
@@ -471,15 +563,387 @@ pub(super) struct RenderedPaneSurface {
     pub(super) popup: Option<Box<protocol::ClientShellPopupSurface>>,
     pub(super) graphics: protocol::SurfaceGraphicsScene,
     pub(super) graphics_delivery: crate::kitty_graphics::surface::DeliveryCache,
-    pub(super) graphics_sources: crate::kitty_graphics::surface::SourceFiles,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(super) enum SurfaceRenderDeferred {
     Synchronized,
     Changed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SurfaceRenderTarget {
+    pub(super) target: Option<crate::ui::TabSurfaceTarget>,
+    pub(super) area: Rect,
+    pub(super) show_popup: bool,
+    pub(super) cell_size: crate::kitty_graphics::HostCellSize,
+}
+
+#[derive(Clone)]
+pub(crate) struct SurfaceCellCache {
+    panes: Vec<PaneCellCache>,
+    popup: Option<CellStamp>,
+    chrome: Option<ChromeKey>,
+}
+
+pub(crate) struct ShiftedPaneStamp {
+    pub(super) id: crate::layout::PaneId,
+    pub(super) scroll: crate::pane::ScrollMetrics,
+    pub(super) generation: u64,
+}
+
+impl SurfaceCellCache {
+    pub(super) fn viewport_baseline(
+        &self,
+        id: crate::layout::PaneId,
+        runtime: &TerminalRuntime,
+        area: protocol::SurfaceRect,
+        revision: u64,
+        epoch: u64,
+    ) -> Option<(u64, crate::pane::ScrollMetrics)> {
+        let pane = self.panes.iter().find(|pane| pane.id == id)?;
+        let stamp = &pane.stamp;
+        (pane.isolated
+            && protocol::SurfaceRect::from(stamp.area) == area
+            && stamp.revision == revision
+            && stamp.source.ptr_eq(&runtime.content_identity())
+            && stamp.synchronized_epoch == epoch
+            && !stamp.alternate_screen
+            && stamp.kitty_placeholders == crate::kitty_graphics::is_enabled())
+        .then_some((stamp.generation, stamp.scroll))
+    }
+
+    pub(super) fn invalidate_patch(
+        &mut self,
+        patch: &protocol::PaneSurfacePatch,
+        shifted: &[ShiftedPaneStamp],
+        frame_width: u16,
+    ) {
+        // Retained rows need not have the full renderer's link ordering or wide
+        // cell normalization. Keep provenance only for untouched interiors.
+        self.chrome = None;
+        self.panes.retain_mut(|pane| {
+            if let Some(next) = shifted.iter().find(|next| next.id == pane.id) {
+                pane.stamp.scroll = next.scroll;
+                pane.stamp.generation = next.generation;
+                return true;
+            }
+            let inner = pane.stamp.area;
+            !patch.rows.iter().any(|row| {
+                let end = usize::from(row.x) + row.cells.len();
+                let same_row = inner.y <= row.y && row.y < inner.bottom();
+                if same_row && row.x < inner.right() && end > usize::from(inner.x) {
+                    return true;
+                }
+                // A new wide neighbor can cover this interior's first cell,
+                // including when it ends the previous physical row.
+                let preceding = (same_row && end == usize::from(inner.x))
+                    || (inner.x == 0
+                        && end == usize::from(frame_width)
+                        && row
+                            .y
+                            .checked_add(1)
+                            .is_some_and(|y| inner.y <= y && y < inner.bottom()));
+                preceding
+                    && row.cells.last().is_some_and(|cell| {
+                        super::render_stream::is_wide_symbol(cell.symbol.as_str())
+                    })
+            })
+        });
+    }
+}
+
+#[derive(Clone)]
+struct PaneCellCache {
+    id: crate::layout::PaneId,
+    stamp: CellStamp,
+    isolated: bool,
+}
+
+#[derive(Clone)]
+struct CellStamp {
+    source: Weak<AtomicU64>,
+    revision: u64,
+    generation: u64,
+    area: Rect,
+    synchronized_epoch: u64,
+    scroll: crate::pane::ScrollMetrics,
+    alternate_screen: bool,
+    kitty_placeholders: bool,
+}
+
+impl CellStamp {
+    fn sample(
+        runtime: &TerminalRuntime,
+        area: Rect,
+        (epoch, revision): (u64, u64),
+    ) -> Option<Self> {
+        if !revision.is_multiple_of(2) || runtime.content_seq() != revision {
+            return None;
+        }
+        let (generation, scroll) = runtime.clean_cell_stamp(area.height)?;
+        let sample = Self {
+            source: runtime.content_identity(),
+            revision,
+            generation,
+            area,
+            synchronized_epoch: epoch,
+            scroll,
+            alternate_screen: runtime.alternate_screen_active(),
+            kitty_placeholders: crate::kitty_graphics::is_enabled(),
+        };
+        (runtime.content_seq() == revision && runtime.synchronized_output_state() == (false, epoch))
+            .then_some(sample)
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.source.ptr_eq(&other.source)
+            && self.revision == other.revision
+            && self.generation == other.generation
+            && self.area == other.area
+            && self.synchronized_epoch == other.synchronized_epoch
+            && self.scroll == other.scroll
+            && self.alternate_screen == other.alternate_screen
+            && self.kitty_placeholders == other.kitty_placeholders
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ChromeKey {
+    gaps: bool,
+    borders: bool,
+    colors: [ratatui::style::Color; 4],
+    panes: Vec<PaneChrome>,
+    splits: Vec<(ratatui::layout::Direction, u16, Rect)>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PaneChrome {
+    id: crate::layout::PaneId,
+    outer: Rect,
+    inner: Rect,
+    scrollbar: Option<Rect>,
+    borders: ratatui::widgets::Borders,
+    focused: bool,
+    title: Option<String>,
+}
+
+impl ChromeKey {
+    fn new(app: &app::App, layout: &crate::ui::TabSurfaceLayout) -> Option<Self> {
+        let target = layout.target?;
+        let state = &app.state;
+        let ws = state.workspaces.get(target.workspace_index)?;
+        let borders = state.pane_borders.draws_borders();
+        let p = &state.palette;
+        let panes = layout
+            .pane_infos
+            .iter()
+            .map(|info| {
+                // A missing runtime can draw a restore error in place of the terminal.
+                state.runtime_for_pane_in_workspace(
+                    &app.terminal_runtimes,
+                    target.workspace_index,
+                    info.id,
+                )?;
+                let title = (borders
+                    && info.borders.contains(ratatui::widgets::Borders::TOP)
+                    && info.rect.width > 4)
+                    .then(|| {
+                        ws.pane_state(info.id)
+                            .and_then(|pane| state.terminals.get(&pane.attached_terminal_id))
+                            .and_then(|terminal| {
+                                terminal.border_label(state.show_agent_labels_on_pane_borders)
+                            })
+                    })
+                    .flatten();
+                Some(PaneChrome {
+                    id: info.id,
+                    outer: info.rect,
+                    inner: info.inner_rect,
+                    scrollbar: info.scrollbar_rect,
+                    borders: info.borders,
+                    focused: info.is_focused,
+                    title,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            gaps: state.pane_gaps,
+            borders,
+            colors: [p.accent, p.overlay0, p.overlay1, p.surface_dim],
+            panes,
+            splits: layout
+                .split_borders
+                .iter()
+                .map(|split| (split.direction, split.pos, split.area))
+                .collect(),
+        })
+    }
+}
+
+pub(super) struct RenderedSurfaceText {
+    frame: FrameData,
+    pub(super) panes: Vec<protocol::PaneSurfacePane>,
+    pub(super) splits: Vec<protocol::PaneSurfaceSplit>,
+    popup: Option<Box<protocol::ClientShellPopupSurface>>,
+    baseline: Option<Arc<protocol::PaneSurfaceFrame>>,
+    frame_reused: bool,
+    popup_reused: bool,
+    pub(super) cells: Arc<SurfaceCellCache>,
+    layout: crate::ui::TabSurfaceLayout,
+    content_revisions: HashMap<crate::layout::PaneId, (u64, u64)>,
+    popup_epoch: Option<u64>,
+}
+
+impl RenderedSurfaceText {
+    pub(super) fn tab_cells_match(
+        &self,
+        last: &protocol::PaneSurfaceFrame,
+        previous: Option<&SurfaceCellCache>,
+    ) -> bool {
+        let grid = self.frame_grid();
+        if grid.width != last.frame.width || grid.height != last.frame.height {
+            return false;
+        }
+        std::ptr::eq(grid, &last.frame)
+            || (self.frame_reused
+                && previous.is_some_and(|old| {
+                    old.chrome == self.cells.chrome
+                        && old.panes.len() == self.cells.panes.len()
+                        && old
+                            .panes
+                            .iter()
+                            .zip(&self.cells.panes)
+                            .all(|(a, b)| a.id == b.id && a.stamp.matches(&b.stamp))
+                }))
+            || grid.cells == last.frame.cells
+    }
+
+    pub(super) fn frame_grid(&self) -> &FrameData {
+        if self.frame_reused {
+            &self.baseline.as_ref().expect("reused tab grid").frame
+        } else {
+            &self.frame
+        }
+    }
+
+    pub(super) fn popup_grid(&self) -> Option<&FrameData> {
+        if self.popup_reused {
+            self.baseline
+                .as_deref()?
+                .popup
+                .as_ref()
+                .map(|popup| &popup.frame)
+        } else {
+            self.popup.as_ref().map(|popup| &popup.frame)
+        }
+    }
+
+    pub(super) fn frame_header(&self) -> &FrameData {
+        &self.frame
+    }
+
+    pub(super) fn popup_header(&self) -> Option<&protocol::ClientShellPopupSurface> {
+        self.popup.as_deref()
+    }
+
+    pub(super) fn materialize_frame(&self) -> FrameData {
+        let mut frame = self.frame_grid().clone();
+        if self.frame_reused {
+            frame.cursor.clone_from(&self.frame.cursor);
+        }
+        frame
+    }
+
+    pub(super) fn materialize_popup(&self) -> Option<Box<protocol::ClientShellPopupSurface>> {
+        let mut popup = self.popup.clone()?;
+        if self.popup_reused {
+            popup.frame.clone_from(self.popup_grid()?);
+        }
+        Some(popup)
+    }
+
+    pub(super) fn take_frame(&mut self) -> FrameData {
+        if self.frame_reused {
+            self.materialize_frame()
+        } else {
+            std::mem::replace(&mut self.frame, grid_header(Rect::default(), None))
+        }
+    }
+
+    pub(super) fn take_popup(&mut self) -> Option<Box<protocol::ClientShellPopupSurface>> {
+        if self.popup_reused {
+            self.materialize_popup()
+        } else {
+            self.popup.take()
+        }
+    }
+
+    pub(super) fn graphics(
+        &self,
+        app: &app::App,
+        cell_size: crate::kitty_graphics::HostCellSize,
+        delivery: &crate::kitty_graphics::surface::DeliveryCache,
+        client_id: u64,
+    ) -> Result<
+        (
+            protocol::SurfaceGraphicsScene,
+            crate::kitty_graphics::surface::DeliveryCache,
+            crate::kitty_graphics::surface::SourceFiles,
+        ),
+        SurfaceRenderDeferred,
+    > {
+        let result = crate::server::client_shell_graphics::collect(
+            app,
+            &self.layout.pane_infos,
+            &self.layout.split_borders,
+            self.popup.as_deref(),
+            self.layout.target,
+            cell_size,
+            delivery,
+            client_id,
+        );
+        self.check_synchronization(app)?;
+        Ok(result)
+    }
+
+    fn check_synchronization(&self, app: &app::App) -> Result<(), SurfaceRenderDeferred> {
+        let check = |runtime: &TerminalRuntime, before| {
+            let (synchronized, epoch) = runtime.synchronized_output_state();
+            if synchronized {
+                Err(SurfaceRenderDeferred::Synchronized)
+            } else if epoch != before {
+                Err(SurfaceRenderDeferred::Changed)
+            } else {
+                Ok(())
+            }
+        };
+        if let Some(target) = self.layout.target {
+            for (&id, &(epoch, _)) in &self.content_revisions {
+                if let Some(runtime) = app.state.runtime_for_pane_in_workspace(
+                    &app.terminal_runtimes,
+                    target.workspace_index,
+                    id,
+                ) {
+                    check(runtime, epoch)?;
+                }
+            }
+        }
+        if let Some(epoch) = self.popup_epoch {
+            if let Some(runtime) = app
+                .state
+                .popup_pane
+                .as_ref()
+                .and_then(|popup| app.terminal_runtimes.get(&popup.terminal_id))
+            {
+                check(runtime, epoch)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 pub(super) fn render_pane_surface(
     app: &mut app::App,
     target: Option<crate::ui::TabSurfaceTarget>,
@@ -490,6 +954,60 @@ pub(super) fn render_pane_surface(
     graphics_delivery: &crate::kitty_graphics::surface::DeliveryCache,
     client_id: u64,
 ) -> Result<RenderedPaneSurface, SurfaceRenderDeferred> {
+    let text = render_surface_text(
+        app,
+        SurfaceRenderTarget {
+            target,
+            area,
+            show_popup,
+            cell_size,
+        },
+        resize_panes,
+        None,
+    )?;
+    let (graphics, graphics_delivery, _) =
+        text.graphics(app, cell_size, graphics_delivery, client_id)?;
+    let frame = text.materialize_frame();
+    let popup = text.materialize_popup();
+    Ok(RenderedPaneSurface {
+        frame,
+        popup,
+        panes: text.panes,
+        splits: text.splits,
+        graphics,
+        graphics_delivery,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SURFACE_TEXT_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn render_surface_text(
+    app: &app::App,
+    request: SurfaceRenderTarget,
+    resize_panes: bool,
+    baseline: Option<(&Arc<protocol::PaneSurfaceFrame>, &SurfaceCellCache)>,
+) -> Result<RenderedSurfaceText, SurfaceRenderDeferred> {
+    render_surface_text_impl(app, request, resize_panes, baseline, true)
+}
+
+fn render_surface_text_impl(
+    app: &app::App,
+    request: SurfaceRenderTarget,
+    resize_panes: bool,
+    baseline: Option<(&Arc<protocol::PaneSurfaceFrame>, &SurfaceCellCache)>,
+    direct: bool,
+) -> Result<RenderedSurfaceText, SurfaceRenderDeferred> {
+    #[cfg(test)]
+    SURFACE_TEXT_RENDERS.with(|count| count.set(count.get() + 1));
+    let SurfaceRenderTarget {
+        target,
+        area,
+        show_popup,
+        cell_size,
+    } = request;
     let layout = crate::ui::compute_tab_surface_for(
         &app.state,
         &app.terminal_runtimes,
@@ -498,7 +1016,10 @@ pub(super) fn render_pane_surface(
         resize_panes,
         cell_size,
     );
-    let mut content_revisions_before = std::collections::HashMap::new();
+    let mut content_revisions_before = HashMap::new();
+    let mut reusable = HashMap::new();
+    let baseline = baseline
+        .filter(|(old, _)| old.frame.width == area.width && old.frame.height == area.height);
     if let Some(target) = target {
         for pane in &layout.pane_infos {
             if let Some(runtime) = app.state.runtime_for_pane_in_workspace(
@@ -511,7 +1032,20 @@ pub(super) fn render_pane_surface(
                     return Err(SurfaceRenderDeferred::Synchronized);
                 }
                 let revision = runtime.content_seq();
-                content_revisions_before.insert(pane.id, (epoch, revision));
+                let marker = (epoch, revision);
+                content_revisions_before.insert(pane.id, marker);
+                // Cursor exposure and reveal settings affect cursor metadata, not cells.
+                if let Some((_, cache)) = baseline {
+                    if let Some(previous) =
+                        cache.panes.iter().find(|previous| previous.id == pane.id)
+                    {
+                        if CellStamp::sample(runtime, pane.inner_rect, marker)
+                            .is_some_and(|current| previous.stamp.matches(&current))
+                        {
+                            reusable.insert(pane.id, previous);
+                        }
+                    }
+                }
             }
         }
     }
@@ -525,19 +1059,56 @@ pub(super) fn render_pane_surface(
                 if synchronized {
                     return Err(SurfaceRenderDeferred::Synchronized);
                 }
-                Ok(epoch)
+                Ok((epoch, runtime.content_seq()))
             })
             .transpose()?
     } else {
         None
     };
-    let (buffer, cursor, hyperlinks, layout) =
-        crate::server::render_stream::render_tab_surface_virtual(
-            &app.state,
-            &app.terminal_runtimes,
-            layout,
-            area,
-        );
+    let chrome = ChromeKey::new(app, &layout);
+    let frame_reused = chrome.is_some()
+        && reusable.len() == layout.pane_infos.len()
+        && baseline.is_some_and(|(_, cache)| cache.chrome == chrome);
+    let view = crate::ui::TabSurfaceView {
+        target,
+        pane_infos: &layout.pane_infos,
+        split_borders: &layout.split_borders,
+    };
+    let cursor = crate::ui::tab_surface_cursor(&app.state, &app.terminal_runtimes, view);
+    let mut isolated = HashMap::new();
+    let frame = if frame_reused {
+        grid_header(area, cursor)
+    } else {
+        reusable.retain(|_, pane| pane.isolated);
+        let direct_frame = direct
+            .then(|| {
+                render_direct_tab_cells(
+                    app,
+                    view,
+                    area,
+                    cursor.clone(),
+                    &content_revisions_before,
+                    &mut isolated,
+                )
+            })
+            .flatten();
+        if let Some(frame) = direct_frame {
+            // The direct compositor used raw local pane caches. Isolation must
+            // be derived from the new neighbors, not the previous surface.
+            reusable.clear();
+            frame
+        } else {
+            render_tab_cells(
+                app,
+                view,
+                area,
+                cursor,
+                baseline.map(|(surface, _)| &surface.frame),
+                &mut reusable,
+                &mut isolated,
+            )
+        }
+    };
     let panes = target
         .map(|target| {
             let workspace_index = target.workspace_index;
@@ -563,6 +1134,14 @@ pub(super) fn render_pane_surface(
                         } else {
                             (0, 0)
                         };
+                        let scroll =
+                            runtime
+                                .and_then(TerminalRuntime::scroll_metrics)
+                                .map(|metrics| protocol::PaneSurfaceScrollMetrics {
+                                    offset_from_bottom: metrics.offset_from_bottom as u64,
+                                    max_offset_from_bottom: metrics.max_offset_from_bottom as u64,
+                                    viewport_rows: metrics.viewport_rows as u64,
+                                });
                         let content_revision = runtime.map_or(0, |runtime| {
                             let after = runtime.content_seq();
                             if content_revisions_before
@@ -581,13 +1160,7 @@ pub(super) fn render_pane_surface(
                             rect: pane.rect.into(),
                             inner_rect: pane.inner_rect.into(),
                             scrollbar_rect: pane.scrollbar_rect.map(Into::into),
-                            scroll: runtime.and_then(|runtime| runtime.scroll_metrics()).map(
-                                |metrics| protocol::PaneSurfaceScrollMetrics {
-                                    offset_from_bottom: metrics.offset_from_bottom as u64,
-                                    max_offset_from_bottom: metrics.max_offset_from_bottom as u64,
-                                    viewport_rows: metrics.viewport_rows as u64,
-                                },
-                            ),
+                            scroll,
                             focused: pane.is_focused,
                             mouse_reporting,
                             sgr_pixel_mouse,
@@ -633,81 +1206,478 @@ pub(super) fn render_pane_surface(
             })
         })
         .collect();
-    let popup = show_popup
-        .then(|| render_popup_surface(app, area, resize_panes, cell_size))
-        .flatten();
-    let (graphics, next_graphics_delivery, graphics_sources) =
-        crate::server::client_shell_graphics::collect(
-            app,
-            &layout.pane_infos,
-            &layout.split_borders,
-            popup.as_deref(),
-            target,
-            cell_size,
-            graphics_delivery,
-            client_id,
-        );
+    let mut pane_cells = Vec::new();
     if let Some(target) = target {
-        for (&pane_id, &(epoch, _)) in &content_revisions_before {
-            if let Some(runtime) = app.state.runtime_for_pane_in_workspace(
-                &app.terminal_runtimes,
-                target.workspace_index,
-                pane_id,
-            ) {
-                let (synchronized, after_epoch) = runtime.synchronized_output_state();
-                if synchronized {
-                    return Err(SurfaceRenderDeferred::Synchronized);
-                }
-                if after_epoch != epoch {
+        for pane in &layout.pane_infos {
+            let Some(&marker) = content_revisions_before.get(&pane.id) else {
+                continue;
+            };
+            let runtime = app
+                .state
+                .runtime_for_pane_in_workspace(
+                    &app.terminal_runtimes,
+                    target.workspace_index,
+                    pane.id,
+                )
+                .expect("visible runtime cannot change during synchronous rendering");
+            let stamp = CellStamp::sample(runtime, pane.inner_rect, marker);
+            let isolated = if let Some(previous) = reusable.get(&pane.id) {
+                if !stamp
+                    .as_ref()
+                    .is_some_and(|stamp| previous.stamp.matches(stamp))
+                {
                     return Err(SurfaceRenderDeferred::Changed);
                 }
+                previous.isolated
+            } else {
+                isolated.get(&pane.id).copied().unwrap_or(false)
+            };
+            if let Some(stamp) = stamp {
+                pane_cells.push(PaneCellCache {
+                    id: pane.id,
+                    stamp,
+                    isolated,
+                });
             }
         }
     }
-    if let Some(before) = popup_revision_before {
-        if let Some(runtime) = app
-            .state
-            .popup_pane
-            .as_ref()
-            .and_then(|popup| app.terminal_runtimes.get(&popup.terminal_id))
-        {
-            let (synchronized, after_epoch) = runtime.synchronized_output_state();
-            if synchronized {
-                return Err(SurfaceRenderDeferred::Synchronized);
-            }
-            if after_epoch != before {
-                return Err(SurfaceRenderDeferred::Changed);
-            }
-        }
-    }
-    Ok(RenderedPaneSurface {
-        frame: FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, cursor, &hyperlinks),
+    let (popup, popup_stamp, popup_reused) = match popup_revision_before {
+        Some(marker) => render_popup_surface(
+            app,
+            area,
+            resize_panes,
+            cell_size,
+            marker,
+            baseline.and_then(|(_, cache)| cache.popup.as_ref()),
+        )?,
+        None => (None, None, false),
+    };
+    let text = RenderedSurfaceText {
+        frame,
         panes,
         splits,
         popup,
-        graphics,
-        graphics_delivery: next_graphics_delivery,
-        graphics_sources,
+        baseline: baseline
+            .filter(|_| frame_reused || popup_reused)
+            .map(|(surface, _)| Arc::clone(surface)),
+        frame_reused,
+        popup_reused,
+        cells: Arc::new(SurfaceCellCache {
+            panes: pane_cells,
+            chrome,
+            popup: popup_stamp,
+        }),
+        layout,
+        content_revisions: content_revisions_before,
+        popup_epoch: popup_revision_before.map(|(epoch, _)| epoch),
+    };
+    text.check_synchronization(app)?;
+    Ok(text)
+}
+
+fn grid_header(area: Rect, cursor: Option<protocol::CursorState>) -> FrameData {
+    FrameData {
+        cells: Vec::new(),
+        width: area.width,
+        height: area.height,
+        cursor,
+        hyperlinks: Vec::new(),
+        graphics: Vec::new(),
+    }
+}
+
+fn render_direct_tab_cells(
+    app: &app::App,
+    view: crate::ui::TabSurfaceView<'_>,
+    area: Rect,
+    cursor: Option<protocol::CursorState>,
+    markers: &HashMap<crate::layout::PaneId, (u64, u64)>,
+    isolated: &mut HashMap<crate::layout::PaneId, bool>,
+) -> Option<FrameData> {
+    use crate::server::render_stream::is_wide_symbol;
+
+    // Chrome must not overlap a cell written by a terminal or another pane.
+    // The ordinary compositor remains authoritative for those layouts.
+    let workspace = view.target?.workspace_index;
+    if area.x != 0
+        || area.y != 0
+        || markers.len() != view.pane_infos.len()
+        || view.pane_infos.iter().any(|pane| {
+            let inner = pane.inner_rect;
+            inner.is_empty()
+                || area.intersection(inner) != inner
+                || view
+                    .pane_infos
+                    .iter()
+                    .any(|other| other.id != pane.id && inner.intersects(other.rect))
+        })
+    {
+        return None;
+    }
+    let chrome = crate::ui::tab_surface_chrome(&app.state, &app.terminal_runtimes, view, area);
+    if chrome.iter().any(|&((y, x), _)| {
+        x >= area.width
+            || y >= area.height
+            || view.pane_infos.iter().any(|pane| {
+                let rect = pane.inner_rect;
+                x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom()
+            })
+    }) {
+        return None;
+    }
+    let mut chrome = chrome.into_iter().peekable();
+
+    let mut panes = Vec::with_capacity(view.pane_infos.len());
+    for pane in view.pane_infos {
+        let runtime =
+            app.state
+                .runtime_for_pane_in_workspace(&app.terminal_runtimes, workspace, pane.id)?;
+        let cells = runtime.render_surface_cells(pane.inner_rect, *markers.get(&pane.id)?)?;
+        panes.push((pane, cells));
+    }
+    panes.sort_unstable_by_key(|(pane, _)| pane.inner_rect.x);
+
+    let mut frame = grid_header(area, cursor);
+    frame
+        .cells
+        .reserve_exact(usize::from(area.width) * usize::from(area.height));
+    let blank = protocol::CellData::from_ratatui_cell(&ratatui::buffer::Cell::EMPTY);
+    let mut grid = DirectGrid {
+        frame,
+        link_indices: HashMap::new(),
+        blank,
+        covered: false,
+        emoji_spacer: false,
+    };
+    for y in 0..area.height {
+        let mut x = 0;
+        for (pane, rendered) in panes
+            .iter()
+            .filter(|(pane, _)| y >= pane.inner_rect.y && y < pane.inner_rect.bottom())
+        {
+            let inner = pane.inner_rect;
+            grid.append_chrome(&mut chrome, y, x..inner.x);
+            let pane_width = usize::from(inner.width);
+            let start = usize::from(y - inner.y) * pane_width;
+            let row = &rendered.cells[start..start + pane_width];
+            if grid.covered
+                || (rendered.has_wide
+                    && row
+                        .last()
+                        .is_some_and(|cell| is_wide_symbol(cell.symbol.as_str())))
+            {
+                isolated.insert(pane.id, false);
+            }
+            if !rendered.has_wide && rendered.links.is_empty() && !grid.covered {
+                grid.frame.cells.extend_from_slice(row);
+            } else {
+                let mut next_link = rendered.links.partition_point(|(pos, _, _)| pos.1 < y);
+                for (x, cell) in (inner.x..inner.right()).zip(row) {
+                    let link = rendered
+                        .links
+                        .get(next_link)
+                        .and_then(|(pos, symbol, uri)| {
+                            (*pos == (x, y)).then_some((symbol.as_str(), uri.as_str()))
+                        });
+                    next_link += usize::from(link.is_some());
+                    grid.append(cell, link);
+                }
+            }
+            x = inner.right();
+        }
+        grid.append_chrome(&mut chrome, y, x..area.width);
+    }
+    for (pane, _) in &panes {
+        isolated.entry(pane.id).or_insert(true);
+    }
+    Some(grid.frame)
+}
+
+struct DirectGrid<'a> {
+    frame: FrameData,
+    link_indices: HashMap<&'a str, u32>,
+    blank: protocol::CellData,
+    covered: bool,
+    emoji_spacer: bool,
+}
+
+impl<'a> DirectGrid<'a> {
+    fn append_chrome(
+        &mut self,
+        chrome: &mut std::iter::Peekable<impl Iterator<Item = ((u16, u16), protocol::CellData)>>,
+        y: u16,
+        columns: std::ops::Range<u16>,
+    ) {
+        let mut x = columns.start;
+        while let Some(((_, col), cell)) =
+            chrome.next_if(|&((row, col), _)| row == y && col < columns.end)
+        {
+            self.append_blank(usize::from(col - x));
+            self.append(&cell, None);
+            x = col + 1;
+        }
+        self.append_blank(usize::from(columns.end - x));
+    }
+
+    fn append_blank(&mut self, count: usize) {
+        if count != 0 {
+            self.frame
+                .cells
+                .resize(self.frame.cells.len() + count, self.blank.clone());
+            self.covered = false;
+            self.emoji_spacer = false;
+        }
+    }
+
+    fn append(&mut self, raw: &protocol::CellData, link: Option<(&str, &'a str)>) {
+        // Preserve the presentation rules of drop_unpresented_cells, including
+        // a wide symbol covering the first cell of the next physical row.
+        let symbol = raw.symbol.as_str();
+        let wide = crate::server::render_stream::is_wide_symbol(symbol);
+        let presented = !raw.skip && !self.covered;
+        let cell = if raw.skip || (self.covered && !self.emoji_spacer) {
+            &self.blank
+        } else {
+            raw
+        };
+        self.covered = wide;
+        self.emoji_spacer = presented && wide && symbol.contains('\u{fe0f}');
+        let uri = link.and_then(|(symbol, uri)| (symbol == cell.symbol.as_str()).then_some(uri));
+        push_linked_cell(&mut self.frame, &mut self.link_indices, cell.clone(), uri);
+    }
+}
+
+fn render_tab_cells(
+    app: &app::App,
+    view: crate::ui::TabSurfaceView<'_>,
+    area: Rect,
+    cursor: Option<protocol::CursorState>,
+    previous: Option<&FrameData>,
+    reusable: &mut HashMap<crate::layout::PaneId, &PaneCellCache>,
+    isolated: &mut HashMap<crate::layout::PaneId, bool>,
+) -> FrameData {
+    use crate::server::render_stream::{draw_to_buffer, drop_unpresented_cells};
+
+    let draw = |reusable: &HashMap<_, _>| {
+        let links = if reusable.is_empty() {
+            crate::ui::tab_surface_hyperlinks(&app.state, &app.terminal_runtimes, view)
+        } else {
+            let mut links = Vec::new();
+            if let Some(target) = view.target {
+                for pane in view.pane_infos {
+                    if !reusable.contains_key(&pane.id) {
+                        if let Some(runtime) = app.state.runtime_for_pane_in_workspace(
+                            &app.terminal_runtimes,
+                            target.workspace_index,
+                            pane.id,
+                        ) {
+                            links.extend(runtime.visible_hyperlinks(pane.inner_rect));
+                        }
+                    }
+                }
+            }
+            links
+        };
+        let buffer = draw_to_buffer(area, |frame| {
+            crate::ui::render_tab_surface(&app.state, &app.terminal_runtimes, view, frame, |id| {
+                reusable.contains_key(&id)
+            });
+        });
+        (buffer, links)
+    };
+
+    // A normalized cell can depend on the previous raw cell, even across a row
+    // boundary. Only splice isolated interiors, and reject a new wide neighbor.
+    reusable.retain(|_, pane| {
+        let inner = pane.stamp.area;
+        inner.width != 0
+            && inner.height != 0
+            && view
+                .pane_infos
+                .iter()
+                .all(|other| other.id == pane.id || !inner.intersects(other.rect))
+    });
+    let (mut buffer, mut links) = draw(reusable);
+    if reusable.values().any(|pane| {
+        !isolated_rows(&buffer, pane.stamp.area)
+            || interior_rows(area.width, pane.stamp.area).any(|row| {
+                buffer.content[row]
+                    .iter()
+                    .any(|cell| cell != &ratatui::buffer::Cell::EMPTY)
+            })
+    }) {
+        reusable.clear();
+        (buffer, links) = draw(reusable);
+    }
+    for pane in view.pane_infos {
+        if !reusable.contains_key(&pane.id) {
+            isolated.insert(
+                pane.id,
+                isolated_rows(&buffer, pane.inner_rect)
+                    && view.pane_infos.iter().all(|other| {
+                        other.id == pane.id || !pane.inner_rect.intersects(other.rect)
+                    }),
+            );
+        }
+    }
+
+    drop_unpresented_cells(&mut buffer);
+    if reusable.is_empty() {
+        return FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, cursor, &links);
+    }
+    let previous = previous.expect("retained pane cells require a baseline");
+    let mut interiors = reusable
+        .values()
+        .map(|pane| pane.stamp.area)
+        .collect::<Vec<_>>();
+    interiors.sort_unstable_by_key(|rect| rect.x);
+    stitch_tab_cells(&buffer, cursor, &links, previous, &interiors)
+}
+
+fn interior_rows(width: u16, inner: Rect) -> impl Iterator<Item = std::ops::Range<usize>> {
+    (inner.y..inner.bottom()).map(move |y| {
+        let start = usize::from(y) * usize::from(width) + usize::from(inner.x);
+        start..start + usize::from(inner.width)
     })
 }
+
+fn isolated_rows(buffer: &ratatui::buffer::Buffer, inner: Rect) -> bool {
+    use crate::server::render_stream::is_wide_symbol;
+
+    if inner.width == 0 || inner.height == 0 {
+        return false;
+    }
+    interior_rows(buffer.area.width, inner).all(|row| {
+        let wide_at = |i: usize| is_wide_symbol(buffer.content[i].symbol());
+        (row.start == 0 || !wide_at(row.start - 1)) && !wide_at(row.end - 1)
+    })
+}
+
+fn push_linked_cell<'a>(
+    frame: &mut FrameData,
+    indices: &mut HashMap<&'a str, u32>,
+    mut cell: protocol::CellData,
+    uri: Option<&'a str>,
+) {
+    cell.hyperlink = uri.map(|uri| {
+        *indices.entry(uri).or_insert_with(|| {
+            let index = frame.hyperlinks.len() as u32;
+            frame.hyperlinks.push(uri.to_owned());
+            index
+        })
+    });
+    frame.cells.push(cell);
+}
+
+fn stitch_tab_cells(
+    buffer: &ratatui::buffer::Buffer,
+    cursor: Option<protocol::CursorState>,
+    links: &[((u16, u16), String, String)],
+    previous: &FrameData,
+    interiors: &[Rect],
+) -> FrameData {
+    let mut frame = grid_header(buffer.area, cursor);
+    frame.cells.reserve_exact(buffer.content.len());
+    let links = links
+        .iter()
+        .map(|(pos, symbol, uri)| (*pos, (symbol.as_str(), uri.as_str())))
+        .collect::<HashMap<_, _>>();
+    let mut indices = HashMap::new();
+    let width = usize::from(buffer.area.width);
+    // Both grids use local link indices. Intern again in screen order, as
+    // FrameData's full conversion does, including links spanning panes.
+    for y in 0..buffer.area.height {
+        let base = usize::from(y) * width;
+        let mut x = 0;
+        for inner in interiors
+            .iter()
+            .filter(|inner| y >= inner.y && y < inner.bottom())
+            .map(Some)
+            .chain(std::iter::once(None))
+        {
+            for col in x..inner.map_or(buffer.area.width, |inner| inner.x) {
+                let cell = &buffer.content[base + usize::from(col)];
+                let uri = links
+                    .get(&(col, y))
+                    .and_then(|&(symbol, uri)| (symbol == cell.symbol()).then_some(uri));
+                push_linked_cell(
+                    &mut frame,
+                    &mut indices,
+                    protocol::CellData::from_ratatui_cell(cell),
+                    uri,
+                );
+            }
+            if let Some(inner) = inner {
+                for cell in
+                    &previous.cells[base + usize::from(inner.x)..base + usize::from(inner.right())]
+                {
+                    let uri = cell
+                        .hyperlink
+                        .and_then(|index| previous.hyperlinks.get(index as usize))
+                        .map(String::as_str);
+                    push_linked_cell(&mut frame, &mut indices, cell.clone(), uri);
+                }
+                x = inner.right();
+            }
+        }
+    }
+    frame
+}
+
+type PopupText = (
+    Option<Box<protocol::ClientShellPopupSurface>>,
+    Option<CellStamp>,
+    bool,
+);
 
 fn render_popup_surface(
     app: &app::App,
     area: Rect,
     resize_runtime: bool,
     cell_size: crate::kitty_graphics::HostCellSize,
-) -> Option<Box<protocol::ClientShellPopupSurface>> {
-    let popup = app.state.popup_pane.as_ref()?;
+    mut marker: (u64, u64),
+    previous: Option<&CellStamp>,
+) -> Result<PopupText, SurfaceRenderDeferred> {
+    let popup = app
+        .state
+        .popup_pane
+        .as_ref()
+        .expect("popup recorded before draw");
     let geometry = if resize_runtime {
-        resize_popup_runtime(app, area, cell_size)?
+        resize_popup_runtime(app, area, cell_size)
     } else {
-        crate::popup_size::resolve_popup_geometry(popup.width, popup.height, area)?
+        crate::popup_size::resolve_popup_geometry(popup.width, popup.height, area)
     };
-    let runtime = app.terminal_runtimes.get(&popup.terminal_id)?;
+    let Some(geometry) = geometry else {
+        return Ok((None, None, false));
+    };
+    let runtime = app
+        .terminal_runtimes
+        .get(&popup.terminal_id)
+        .expect("popup runtime recorded");
+    if resize_runtime {
+        marker.1 = runtime.content_seq();
+    }
     let content_area = Rect::new(0, 0, geometry.inner.width, geometry.inner.height);
-    let (buffer, cursor) =
-        crate::server::render_stream::render_terminal_virtual(runtime, content_area);
-    let hyperlinks = runtime.visible_hyperlinks(content_area);
+    let reused = previous.is_some_and(|previous| {
+        CellStamp::sample(runtime, content_area, marker).is_some_and(|now| previous.matches(&now))
+    });
+    let frame = if reused {
+        grid_header(content_area, None)
+    } else {
+        let (buffer, cursor) =
+            crate::server::render_stream::render_terminal_virtual(runtime, content_area);
+        let hyperlinks = runtime.visible_hyperlinks(content_area);
+        FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, cursor, &hyperlinks)
+    };
+    let stamp = CellStamp::sample(runtime, content_area, marker);
+    if reused
+        && !previous
+            .zip(stamp.as_ref())
+            .is_some_and(|(old, now)| old.matches(now))
+    {
+        return Err(SurfaceRenderDeferred::Changed);
+    }
     let title = app
         .state
         .terminals
@@ -722,17 +1692,21 @@ fn render_popup_surface(
     } else {
         (0, 0)
     };
-    Some(Box::new(protocol::ClientShellPopupSurface {
-        terminal_id: popup.terminal_id.to_string(),
-        title,
-        width: popup.width.map(client_popup_size),
-        height: popup.height.map(client_popup_size),
-        frame: FrameData::from_ratatui_buffer_with_hyperlinks(&buffer, cursor, &hyperlinks),
-        mouse_reporting: runtime.mouse_reporting_enabled(),
-        sgr_pixel_mouse: runtime.sgr_pixel_mouse_enabled(),
-        pixel_width,
-        pixel_height,
-    }))
+    Ok((
+        Some(Box::new(protocol::ClientShellPopupSurface {
+            terminal_id: popup.terminal_id.to_string(),
+            title,
+            width: popup.width.map(client_popup_size),
+            height: popup.height.map(client_popup_size),
+            frame,
+            mouse_reporting: runtime.mouse_reporting_enabled(),
+            sgr_pixel_mouse: runtime.sgr_pixel_mouse_enabled(),
+            pixel_width,
+            pixel_height,
+        })),
+        stamp,
+        reused,
+    ))
 }
 
 pub(super) fn resize_popup_runtime(
@@ -827,6 +1801,282 @@ mod tests {
     use super::*;
 
     #[tokio::test(flavor = "current_thread")]
+    async fn sparse_chrome_directly_composes_split_and_zoom_like_full_render() {
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = app::App::new(
+            &crate::config::Config::default(),
+            app::AppPolicy::TEST,
+            None,
+            rx,
+            crate::api::EventHub::default(),
+        );
+        let mut ws = crate::workspace::Workspace::test_new("chrome");
+        let left = ws.tabs[0].root_pane;
+        let right = ws.test_split(ratatui::layout::Direction::Horizontal);
+        let mut history = "history\r\n".repeat(22);
+        history.push_str("\x1b]8;;https://example.com\x1b\\界️x\x1b]8;;\x1b\\");
+        ws.insert_test_runtime(
+            left,
+            TerminalRuntime::test_with_scrollback_bytes(38, 10, 10_000, history.as_bytes()),
+        );
+        ws.insert_test_runtime(
+            right,
+            TerminalRuntime::test_with_screen_bytes(38, 10, "\x1b[10;37H界".as_bytes()),
+        );
+        app.state.workspaces.push(ws);
+        app.state.active = Some(0);
+        app.state.ensure_test_terminals();
+        app.state.pane_borders = crate::config::PaneBordersConfig::Always;
+        app.state.pane_scrollbars = true;
+        for pane in [left, right] {
+            let id = app.state.workspaces[0].terminal_id(pane).unwrap().clone();
+            app.state.terminals.get_mut(&id).unwrap().manual_label = Some("pane 界 👩‍💻".into());
+        }
+        let area = Rect::new(0, 0, 80, 12);
+        let target = Some(crate::ui::TabSurfaceTarget {
+            workspace_index: 0,
+            tab_index: 0,
+        });
+        for (gaps, zoomed) in [(false, false), (true, false), (false, true)] {
+            app.state.pane_gaps = gaps;
+            let ws = &mut app.state.workspaces[0];
+            ws.tabs[0].zoomed = zoomed;
+            ws.tabs[0].layout.focus_pane(left);
+            let request = SurfaceRenderTarget {
+                target,
+                area,
+                show_popup: false,
+                cell_size: Default::default(),
+            };
+            let full = render_surface_text_impl(&app, request, true, None, false).unwrap();
+            let view = crate::ui::TabSurfaceView {
+                target,
+                pane_infos: &full.layout.pane_infos,
+                split_borders: &full.layout.split_borders,
+            };
+            let cursor = full.frame_header().cursor.clone();
+            let direct = render_direct_tab_cells(
+                &app,
+                view,
+                area,
+                cursor,
+                &full.content_revisions,
+                &mut HashMap::new(),
+            )
+            .expect("ordinary split and zoom layouts should not use the scratch buffer");
+            assert_eq!(direct, *full.frame_grid());
+            assert!(!direct.hyperlinks.is_empty());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn revisited_tab_reuses_cells_without_reading_the_terminal() {
+        use crate::pane::RENDER_CELL_READS;
+
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = app::App::new(
+            &crate::config::Config::default(),
+            app::AppPolicy::TEST,
+            None,
+            rx,
+            crate::api::EventHub::default(),
+        );
+        let mut workspace = crate::workspace::Workspace::test_new("surf");
+        let second = workspace.test_add_tab(None);
+        for (tab, text) in [
+            (
+                0,
+                "\x1b[31mfirst\u{301}\x1b[0m \x1b]8;id=a;https://a.test\x1b\\界\x1b]8;;\x1b\\",
+            ),
+            (second, "second"),
+        ] {
+            workspace.insert_test_runtime(
+                workspace.tabs[tab].root_pane,
+                TerminalRuntime::test_with_screen_bytes(47, 13, text.as_bytes()),
+            );
+        }
+        app.state.workspaces = vec![workspace];
+        app.state.active = Some(0);
+        app.state.ensure_test_terminals();
+
+        let request = |tab_index| SurfaceRenderTarget {
+            target: Some(crate::ui::TabSurfaceTarget {
+                workspace_index: 0,
+                tab_index,
+            }),
+            area: Rect::new(0, 0, 48, 13),
+            show_popup: false,
+            cell_size: Default::default(),
+        };
+        RENDER_CELL_READS.set(0);
+        let first = render_surface_text(&app, request(0), false, None).unwrap();
+        assert!(RENDER_CELL_READS.get() > 0);
+        let other = render_surface_text(&app, request(second), false, None).unwrap();
+        let other_frame = Arc::new(protocol::PaneSurfaceFrame {
+            boot_id: "boot".into(),
+            projection_revision: 1,
+            surface_revision: 1,
+            frame: other.materialize_frame(),
+            panes: other.panes,
+            splits: other.splits,
+            popup: None,
+            graphics: Default::default(),
+        });
+
+        RENDER_CELL_READS.set(0);
+        let revisit = render_surface_text(
+            &app,
+            request(0),
+            false,
+            Some((&other_frame, other.cells.as_ref())),
+        )
+        .unwrap();
+        assert_eq!(RENDER_CELL_READS.get(), 0);
+        assert_eq!(revisit.frame_grid(), first.frame_grid());
+        let scratch = render_surface_text_impl(&app, request(0), false, None, false).unwrap();
+        assert_eq!(revisit.frame_grid(), scratch.frame_grid());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn reused_pane_and_popup_cells_match_scripted_scratch_rendering() {
+        use crate::pane::RENDER_CELL_READS;
+
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = app::App::new(
+            &crate::config::Config::default(),
+            app::AppPolicy::TEST,
+            None,
+            rx,
+            crate::api::EventHub::default(),
+        );
+        let mut workspace = crate::workspace::Workspace::test_new("surface");
+        let left = workspace.focused_pane_id().unwrap();
+        let right = workspace.test_split(ratatui::layout::Direction::Horizontal);
+        let history = (0..25)
+            .map(|n| format!("history {n}\r\n"))
+            .collect::<String>();
+        workspace.insert_test_runtime(
+            left,
+            TerminalRuntime::test_with_scrollback_bytes(40, 12, 1000, history.as_bytes()),
+        );
+        workspace.insert_test_runtime(
+            right,
+            TerminalRuntime::test_with_screen_bytes(
+                40,
+                12,
+                "\x1b]8;;https://right.example\x1b\\界 right\x1b]8;;\x1b\\".as_bytes(),
+            ),
+        );
+        app.state.workspaces = vec![workspace];
+        app.state.active = Some(0);
+        app.state.ensure_test_terminals();
+
+        let mut request = SurfaceRenderTarget {
+            target: Some(crate::ui::TabSurfaceTarget {
+                workspace_index: 0,
+                tab_index: 0,
+            }),
+            area: Rect::new(0, 0, 80, 12),
+            show_popup: true,
+            cell_size: crate::kitty_graphics::HostCellSize::default(),
+        };
+        let mut primary = None;
+        let mut observer = None;
+        fn runtime(app: &app::App, id: crate::layout::PaneId) -> &TerminalRuntime {
+            &app.state.workspaces[0].test_runtimes[&id]
+        }
+
+        let compare =
+            |app: &app::App,
+             request,
+             resize,
+             baseline: &mut Option<(Arc<_>, Arc<SurfaceCellCache>)>| {
+                RENDER_CELL_READS.set(0);
+                let text = render_surface_text(
+                    app,
+                    request,
+                    resize,
+                    baseline
+                        .as_ref()
+                        .map(|(frame, cache)| (frame, cache.as_ref())),
+                )
+                .unwrap();
+                let reads = RENDER_CELL_READS.replace(0);
+                let scratch = render_surface_text_impl(app, request, false, None, false).unwrap();
+                let retained = protocol::PaneSurfaceFrame {
+                    boot_id: "boot".into(),
+                    projection_revision: 1,
+                    surface_revision: 1,
+                    frame: text.materialize_frame(),
+                    popup: text.materialize_popup(),
+                    panes: text.panes,
+                    splits: text.splits,
+                    graphics: Default::default(),
+                };
+                assert_eq!(retained.frame, scratch.materialize_frame());
+                assert_eq!(retained.popup, scratch.materialize_popup());
+                assert_eq!(retained.panes, scratch.panes);
+                assert_eq!(retained.splits, scratch.splits);
+                *baseline = Some((Arc::new(retained), text.cells));
+                (reads, RENDER_CELL_READS.get())
+            };
+
+        compare(&app, request, true, &mut primary);
+        let _ = runtime(&app, left).test_process_pty_bytes(
+            "\x1b]8;;https://left.example\x1b\\語 left\x1b]8;;\x1b\\".as_bytes(),
+        );
+        let (reads, full) = compare(&app, request, false, &mut primary);
+        assert!(reads < full, "unchanged split was read from the VT");
+
+        runtime(&app, left).scroll_up(3);
+        compare(&app, request, false, &mut primary);
+        runtime(&app, left).scroll_reset();
+        request.area = Rect::new(0, 0, 74, 14);
+        compare(&app, request, true, &mut primary);
+        let other = SurfaceRenderTarget {
+            area: Rect::new(0, 0, 70, 12),
+            ..request
+        };
+        compare(&app, other, false, &mut observer);
+
+        runtime(&app, left).apply_host_terminal_theme(crate::terminal_theme::TerminalTheme {
+            foreground: Some(crate::terminal_theme::RgbColor {
+                r: 21,
+                g: 52,
+                b: 83,
+            }),
+            ..Default::default()
+        });
+        app.state.workspaces[0].tabs[0].layout.focus_pane(left);
+        compare(&app, request, false, &mut primary);
+        compare(&app, other, false, &mut observer);
+
+        let (_, popup) = app
+            .install_test_popup_runtime(TerminalRuntime::test_with_screen_bytes(20, 4, b"popup"));
+        compare(&app, request, true, &mut primary);
+        let _ = app
+            .terminal_runtimes
+            .get(&popup)
+            .unwrap()
+            .test_process_pty_bytes(b"\rtyped");
+        let (reads, full) = compare(&app, request, false, &mut primary);
+        assert!(
+            reads > 0 && reads < full,
+            "typing should read only the popup"
+        );
+        app.state.popup_pane = None;
+        compare(&app, request, false, &mut primary);
+
+        let _ = runtime(&app, left).test_process_pty_bytes(b"\x1b[?1049h\x1b[?25lALT");
+        compare(&app, request, true, &mut primary);
+        compare(&app, other, false, &mut observer);
+        let _ = runtime(&app, left).test_process_pty_bytes(b"\x1b[?1049l\x1b[?25h");
+        compare(&app, request, true, &mut primary);
+        compare(&app, other, false, &mut observer);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn snapshot_metadata_skips_scroll_reads_and_preserves_public_session_data() {
         let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = crate::app::App::new(
@@ -913,6 +2163,254 @@ mod tests {
             .terminal_runtimes
             .values()
             .all(|runtime| runtime.test_scroll_metrics_reads() == 1));
+    }
+
+    #[tokio::test]
+    async fn one_status_mutation_visits_one_of_two_hundred_panes_without_cwd_probes() {
+        use crate::detect::{Agent, AgentState};
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = app::App::new(
+            &crate::config::Config::default(),
+            app::AppPolicy::TEST,
+            None,
+            rx,
+            crate::api::EventHub::default(),
+        );
+        let mut workspace = crate::workspace::Workspace::test_new("status");
+        let root = workspace.tabs[0].root_pane;
+        for _ in 1..200 {
+            workspace.test_split(ratatui::layout::Direction::Horizontal);
+        }
+        app.state.workspaces.push(workspace);
+        app.state.active = Some(0);
+        app.state.outer_terminal_focus = Some(true);
+        app.state.ensure_test_terminals();
+        for terminal in app.state.terminals.values_mut() {
+            terminal.set_detected_state(Some(Agent::Pi), AgentState::Working);
+        }
+        let terminal = app.state.workspaces[0].pane_state(root).unwrap();
+        app.terminal_runtimes.insert(
+            terminal.attached_terminal_id.clone(),
+            TerminalRuntime::test_with_screen_bytes(20, 5, b"tty"),
+        );
+        app.state.agent_panel_sort = crate::app::state::AgentPanelSort::Priority;
+        let mut projection = ShellProjection::new(&app, "status-boot");
+        projection.wire(&app, None, None).unwrap();
+        metadata::DIRTY_PANES_VISITED.with(|count| count.set(0));
+        metadata::AGENT_ROWS_REBUILT.with(|count| count.set(0));
+        metadata::CWD_PROBES.with(|count| count.set(0));
+        app.handle_internal_event(crate::events::AppEvent::StateChanged {
+            pane_id: root,
+            agent: Some(Agent::Pi),
+            state: AgentState::Idle,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+        let request = app.render_dirty.take();
+        assert!(!request.generic);
+        assert_eq!(
+            request.pane_metadata_sources,
+            std::collections::HashSet::from([root])
+        );
+        assert!(projection.refresh_dirty_pane(&app, root));
+        assert!(projection.has_prepared_location(None));
+        let wire = projection.wire(&app, None, None).unwrap();
+        assert_eq!(metadata::DIRTY_PANES_VISITED.with(std::cell::Cell::get), 1);
+        assert_eq!(metadata::AGENT_ROWS_REBUILT.with(std::cell::Cell::get), 1);
+        assert_eq!(metadata::CWD_PROBES.with(std::cell::Cell::get), 0);
+        let mut fresh = ShellProjection::new(&app, "status-boot");
+        assert!(wire.same(&fresh.wire(&app, None, None).unwrap()));
+        assert_eq!(projection.completions(), fresh.completions());
+    }
+
+    #[test]
+    fn incremental_metadata_matches_fresh_projection_and_wire_bytes() {
+        use crate::app::state::{AgentPanelSort, TabBarStatusSegment};
+        use crate::detect::{Agent, AgentState};
+        use crate::workspace::Workspace;
+        use std::time::{Duration, Instant};
+
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = app::App::new(
+            &crate::config::Config::default(),
+            app::AppPolicy::TEST,
+            None,
+            rx,
+            crate::api::EventHub::default(),
+        );
+        for _ in 0..3 {
+            let mut workspace = Workspace::test_new("initial");
+            workspace.test_split(ratatui::layout::Direction::Horizontal);
+            workspace.test_add_tab(None);
+            app.state.workspaces.push(workspace);
+        }
+        app.state.active = Some(0);
+        app.state.ensure_test_terminals();
+        let mut terminal_ids: Vec<_> = app.state.terminals.keys().cloned().collect();
+        terminal_ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        for terminal in app.state.terminals.values_mut() {
+            terminal.set_detected_state(Some(Agent::Pi), AgentState::Working);
+        }
+        let boot = "boot\"\\界";
+        let mut incremental = ShellProjection::new(&app, boot);
+        let initial = incremental.wire(&app, None, None).unwrap();
+        let terminal = app.state.terminals.get_mut(&terminal_ids[0]).unwrap();
+        terminal.set_detected_state(Some(Agent::Pi), AgentState::Blocked);
+        metadata::AGENT_ROWS_REBUILT.with(|count| count.set(0));
+        incremental.refresh(&app);
+        assert_eq!(metadata::AGENT_ROWS_REBUILT.with(std::cell::Cell::get), 1);
+        assert!(!initial.same(&incremental.wire(&app, None, None).unwrap()));
+
+        let mut random = 0x75a1d235_u32;
+        for step in 1..=240 {
+            random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+            let wi = (random >> 16) as usize % app.state.workspaces.len();
+            let ti = (random >> 8) as usize % app.state.workspaces[wi].tabs.len();
+            let terminal = app
+                .state
+                .terminals
+                .get_mut(&terminal_ids[(random >> 12) as usize % terminal_ids.len()])
+                .unwrap();
+            match random % 16 {
+                0 => {
+                    terminal.set_detected_state(Some(Agent::Pi), AgentState::Idle);
+                }
+                1 => {
+                    terminal.set_detected_state(Some(Agent::Pi), AgentState::Working);
+                }
+                2 => {
+                    terminal.set_terminal_title(Some(format!("tab {step} \n\t界\\\"")));
+                }
+                3 => {
+                    terminal.last_agent_state_change_seq = Some(step);
+                    terminal.last_agent_completion_seq = Some(step);
+                    terminal.agent_name = Some(format!("agent-{step}"));
+                }
+                4 => terminal.cwd = format!("/new/{step}").into(),
+                5 => app.state.workspaces[wi].tabs[ti].zoomed ^= true,
+                6 => app.state.workspaces[wi].tabs[ti].custom_name = Some(format!("Tab {step}")),
+                7 => app.state.workspaces[wi].custom_name = Some(format!("workspace {step}")),
+                8 => {
+                    app.state.workspaces[wi].cached_git_branch = Some(format!("branch-{step}"));
+                    app.state.workspaces[wi].cached_git_ahead_behind = Some((wi + 1, ti));
+                }
+                9 => {
+                    app.state.workspaces[wi].active_tab = ti;
+                    app.state.active = Some(wi);
+                }
+                10 => app.state.workspaces[wi].tabs.swap(0, 1),
+                11 => {
+                    app.state.agent_panel_sort =
+                        if app.state.agent_panel_sort == AgentPanelSort::Priority {
+                            AgentPanelSort::Spaces
+                        } else {
+                            AgentPanelSort::Priority
+                        };
+                }
+                12 => {
+                    let pane = app.state.workspaces[wi].tabs[ti].layout.focused();
+                    app.state.workspaces[wi].tabs[ti]
+                        .panes
+                        .get_mut(&pane)
+                        .unwrap()
+                        .seen ^= true;
+                }
+                13 => {
+                    app.state.tab_bar_right = vec![
+                        TabBarStatusSegment::Zoom,
+                        TabBarStatusSegment::Text(Some(format!("note {step}"))),
+                    ];
+                    app.state.new_terminal_cwd = if step % 3 == 0 {
+                        NewTerminalCwdConfig::Path("/a dir".into())
+                    } else {
+                        NewTerminalCwdConfig::Follow
+                    };
+                }
+                14 => {
+                    app.state.agent_view_override = if app.state.agent_view_override.is_some() {
+                        None
+                    } else {
+                        Some(crate::api::schema::AgentViewSetParams {
+                            source: "test.view".into(),
+                            label: None,
+                            filter: Some(crate::api::schema::AgentViewFilter::Eq {
+                                field: crate::api::schema::AgentViewField::Builtin(
+                                    crate::api::schema::AgentViewBuiltinField::WorkspaceId,
+                                ),
+                                value: crate::api::schema::AgentViewValue::Context {
+                                    context:
+                                        crate::api::schema::AgentViewContext::CurrentWorkspaceId,
+                                },
+                            }),
+                            sort: Vec::new(),
+                        })
+                    };
+                }
+                _ => {
+                    terminal.metadata_tokens.patch(
+                        HashMap::from([("summary".into(), Some(format!("working {step}")))]),
+                        Some(Duration::from_secs(1)),
+                        Instant::now(),
+                    );
+                    if step % 3 == 0 {
+                        terminal
+                            .metadata_tokens
+                            .expire_at(Instant::now() + Duration::from_secs(2));
+                    }
+                    terminal.set_agent_metadata(crate::terminal::AgentMetadataReport {
+                        source: "test.metadata".into(),
+                        agent_label: None,
+                        applies_to_source: None,
+                        title: Some(format!("title {step}")),
+                        display_agent: None,
+                        state_labels: HashMap::from([("working".into(), "busy".into())]),
+                        clear_title: false,
+                        clear_display_agent: false,
+                        clear_state_labels: false,
+                        ttl: Some(Duration::from_secs(30)),
+                        seq: None,
+                    });
+                    if let Some(metadata) = terminal
+                        .agent_metadata
+                        .get_mut("test.metadata")
+                        .filter(|_| step % 3 == 1)
+                    {
+                        metadata.ttl = Some(Duration::ZERO);
+                    }
+                }
+            }
+            incremental.refresh(&app);
+            let mut observer = ClientShellLocation {
+                focused_workspace_id: None,
+                active_tab_ids: HashMap::new(),
+            };
+            let workspace_id = app.state.workspaces[wi].id.clone();
+            observer.focus_tab(workspace_id, app.public_tab_id(wi, ti).unwrap());
+            for (diagnostic, view) in [
+                (None, None),
+                (Some("config \\\"warning"), Some(&observer)),
+                (None, None),
+            ] {
+                let wire = incremental.wire(&app, diagnostic, view).unwrap();
+                let (expected, expected_completions) =
+                    snapshot_with_completions(&app, boot, step, diagnostic, view);
+                let (actual, actual_completions) =
+                    incremental.prepare(&app, step, diagnostic, view);
+                assert_eq!(actual, &expected, "step {step}");
+                assert_eq!(actual_completions, &expected_completions, "step {step}");
+                let protocol::ServerMessage::EndpointControl { data, .. } = wire.message(step)
+                else {
+                    panic!("expected snapshot control");
+                };
+                assert_eq!(
+                    data,
+                    serde_json::to_string(&expected).unwrap(),
+                    "step {step}"
+                );
+            }
+        }
     }
 
     #[test]

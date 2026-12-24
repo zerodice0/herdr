@@ -44,9 +44,8 @@ impl App {
         let mut panes = Vec::new();
         let mut agents = Vec::new();
         for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
-            let identity_cwd = ws
-                .resolved_identity_cwd_from(&self.state.terminals, &self.terminal_runtimes)
-                .unwrap_or_else(|| ws.identity_cwd.clone());
+            let (identity_cwd, mut identity_foreground) =
+                ws.projected_identity_cwds_from(&self.state.terminals, &self.terminal_runtimes);
             workspaces.push(self.workspace_info_with_cwd(ws_idx, &identity_cwd));
             for (tab_idx, tab) in ws.tabs.iter().enumerate() {
                 let Some(info) = self.tab_info(ws_idx, tab_idx) else {
@@ -59,10 +58,13 @@ impl App {
                     let Some(projected) = self.project_pane(ws, tab, pane_id) else {
                         continue;
                     };
-                    let cwd = if tab_idx == 0 && pane_id == tab.root_pane {
-                        Cow::Borrowed(identity_cwd.as_path())
+                    let (cwd, foreground) = if tab_idx == 0 && pane_id == tab.root_pane {
+                        (
+                            Cow::Borrowed(identity_cwd.as_ref()),
+                            identity_foreground.take(),
+                        )
                     } else {
-                        projected.cwd()
+                        projected.cwds()
                     };
                     let terminal = projected.terminal;
                     let pane = projected.into_pane_info(
@@ -70,6 +72,7 @@ impl App {
                         &info.tab_id,
                         info.focused && tab.layout.focused() == pane_id,
                         &cwd,
+                        foreground,
                         include_scroll,
                     );
                     if terminal.is_agent_terminal() {

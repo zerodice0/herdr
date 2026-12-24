@@ -402,16 +402,35 @@ impl App {
         if !terminal.is_agent_terminal() {
             return None;
         }
-        let projected = self.project_pane(ws, tab, pane_id)?;
-        let cwd = projected.cwd();
-        let pane = projected.into_pane_info(
-            &ws.id,
-            tab_id,
-            focused_tab && tab.layout.focused() == pane_id,
-            &cwd,
-            false,
-        );
-        Some(agent_info_from_pane(terminal, &pane))
+        let projected = self.project_pane_state(ws, pane_id, state, terminal)?;
+        let (cwd, foreground) = projected.cwds();
+        let presentation = terminal.effective_presentation();
+        let agent_status = projected.agent_status();
+        Some(AgentInfo {
+            terminal_id: terminal.id.as_str().to_owned(),
+            name: terminal.agent_name.clone(),
+            agent: terminal.effective_agent_label().map(str::to_owned),
+            title: presentation.title,
+            terminal_title: terminal.terminal_title.clone(),
+            terminal_title_stripped: terminal.terminal_title_stripped(),
+            display_agent: presentation.display_agent,
+            agent_status,
+            screen_detection_skipped: terminal.full_lifecycle_hook_authority_active(),
+            state_labels: presentation.state_labels,
+            tokens: terminal.metadata_tokens.values(),
+            agent_session: super::creation::terminal_agent_session_info(terminal),
+            workspace_id: ws.id.clone(),
+            tab_id: tab_id.to_owned(),
+            pane_id: projected.pane_id,
+            focused: focused_tab && tab.layout.focused() == pane_id,
+            launch_pending: terminal.managed_agent_launch_pending(),
+            interactive_ready: terminal.managed_agent_interactive_ready(),
+            state_change_seq: terminal.last_agent_state_change_seq.unwrap_or(0),
+            completion_seq: terminal.last_agent_completion_seq,
+            cwd: Some(cwd.display().to_string()),
+            foreground_cwd: foreground.map(|cwd| cwd.display().to_string()),
+            revision: terminal.revision,
+        })
     }
 
     fn agent_name_conflicts(

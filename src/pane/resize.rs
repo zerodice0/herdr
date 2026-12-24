@@ -6,6 +6,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use super::detection_schedule::DetectionActivity;
 use super::{
     mark_detection_content_changed, OutputWatch, PaneRuntime, PaneRuntimeIo, PaneTerminal,
     TerminalCompressionWake, MIN_PANE_COLS, MIN_PANE_ROWS,
@@ -35,7 +36,7 @@ pub(super) struct ResizeEffects<'a> {
     compression: &'a TerminalCompressionWake,
     output_watch: &'a OutputWatch,
     content_seq: &'a AtomicU64,
-    detection_content_seq: &'a AtomicU64,
+    detection_content_seq: &'a DetectionActivity,
 }
 
 impl<'a> ResizeEffects<'a> {
@@ -78,7 +79,7 @@ pub(super) struct ResizeTarget {
     output_watch: Arc<OutputWatch>,
     content_write_lock: Arc<Mutex<()>>,
     content_seq: Arc<AtomicU64>,
-    detection_content_seq: Arc<AtomicU64>,
+    detection_content_seq: Arc<DetectionActivity>,
 }
 
 impl ResizeTarget {

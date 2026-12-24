@@ -925,7 +925,7 @@ async fn run_client_loop(
                         let shell = state.shell.as_mut().expect("checked shell mode");
                         let outcome = shell.handle_raw_events(events);
                         let frame = outcome
-                            .repaint
+                            .needs_full_compose()
                             .then(|| shell.compose(state.reported_size.0, state.reported_size.1))
                             .flatten();
                         (outcome, frame)
@@ -1118,7 +1118,7 @@ async fn run_client_loop(
                         let shell = state.shell.as_mut().expect("checked shell mode");
                         let outcome = shell.handle_pixel_mouse(&data, geometry);
                         let frame = outcome
-                            .repaint
+                            .needs_full_compose()
                             .then(|| shell.compose(state.reported_size.0, state.reported_size.1))
                             .flatten();
                         (outcome, frame)
@@ -1227,7 +1227,7 @@ async fn run_client_loop(
                         let shell = state.shell.as_mut().expect("checked shell mode");
                         let outcome = shell.handle_client_events(&events);
                         let frame = outcome
-                            .repaint
+                            .needs_full_compose()
                             .then(|| shell.compose(state.reported_size.0, state.reported_size.1))
                             .flatten();
                         (outcome, frame)
@@ -1450,6 +1450,7 @@ async fn run_client_loop(
                 endpoint_id,
                 generation,
                 message,
+                retained_grid,
             } => {
                 if !write_stream.accepts(&endpoint_id, generation) {
                     continue;
@@ -1544,8 +1545,11 @@ async fn run_client_loop(
                             io::Error::new(io::ErrorKind::InvalidData, message),
                         )));
                     }
-                    ServerMessage::PaneSurface(surface) => {
+                    ServerMessage::PaneSurface(mut surface) => {
                         if activation_message {
+                            if let Some(grid) = retained_grid {
+                                grid.expand(&mut surface);
+                            }
                             let progress = pending_activation.as_mut().map(|pending| {
                                 pending.receive_surface(&endpoint_id, generation, surface)
                             });
@@ -1565,7 +1569,31 @@ async fn run_client_loop(
                         if !endpoint_active {
                             continue;
                         }
-                        let mut surface = surface;
+                        if let Some(grid) = retained_grid {
+                            if !state.presentation_frozen {
+                                if let Some(shell) = state.shell.as_mut() {
+                                    let mut retained_surface = Some(surface);
+                                    if let Some(patch) = shell.install_retained_metadata_surface(
+                                        &mut retained_surface,
+                                        &grid,
+                                        state.reported_size.0,
+                                        state.reported_size.1,
+                                    ) {
+                                        present_patch_or_compose(
+                                            &mut state,
+                                            patch,
+                                            true,
+                                            &mut prefix_input_source,
+                                        );
+                                        crate::render_prof::flush_if_due();
+                                        continue;
+                                    }
+                                    surface = retained_surface
+                                        .expect("rejected retained surface remains available");
+                                }
+                            }
+                            grid.expand(&mut surface);
+                        }
                         let updated = state
                             .shell
                             .as_mut()
@@ -1580,19 +1608,19 @@ async fn run_client_loop(
                             crate::render_prof::flush_if_due();
                             continue;
                         }
-                        let composed = if let Some(shell) = &mut state.shell {
-                            shell.set_pane_surface(surface);
-                            shell.compose(state.reported_size.0, state.reported_size.1)
-                        } else {
-                            None
-                        };
-                        apply_client_shell_input_source_changes(
+                        let chrome_patch = state.shell.as_mut().and_then(|shell| {
+                            shell.install_surface_with_chrome_patch(
+                                surface,
+                                state.reported_size.0,
+                                state.reported_size.1,
+                            )
+                        });
+                        present_patch_or_compose(
                             &mut state,
+                            chrome_patch,
+                            true,
                             &mut prefix_input_source,
                         );
-                        if let Some(frame) = composed {
-                            state.present_frame(frame);
-                        }
                     }
                     ServerMessage::PaneSurfacePatch(patch) => {
                         let patch_started = crate::render_prof::timer();
@@ -1939,20 +1967,26 @@ async fn run_client_loop(
                         let Some(completed) = completed else {
                             continue;
                         };
-                        let (repaint, actions) = state.shell.as_mut().map_or_else(
-                            || (false, Vec::new()),
+                        let (repaint, decorations, actions) = state.shell.as_mut().map_or_else(
+                            || (false, false, Vec::new()),
                             |shell| {
                                 if completed.generation == generation
                                     && shell.endpoint_is_active(&completed.endpoint_id)
                                 {
-                                    shell.handle_endpoint_result(
+                                    let decorations = shell.is_copy_decoration_result(
+                                        &completed.request_id,
+                                        &completed.result,
+                                    );
+                                    let (repaint, actions) = shell.handle_endpoint_result(
                                         &completed.boot_id,
                                         &completed.request_id,
                                         completed.result,
-                                    )
+                                    );
+                                    (repaint, decorations, actions)
                                 } else {
                                     (
                                         shell.cancel_endpoint_request(&completed.request_id),
+                                        false,
                                         Vec::new(),
                                     )
                                 }
@@ -1975,7 +2009,12 @@ async fn run_client_loop(
                         )?;
                         let repaint = repaint || dispatch_repaint;
                         if replay_mouse.is_empty() {
-                            if repaint {
+                            if repaint && decorations && !dispatch_repaint {
+                                shell_runtime::present_client_shell_decorations(
+                                    &mut state,
+                                    &mut prefix_input_source,
+                                );
+                            } else if repaint {
                                 if let Some(frame) = state.shell.as_mut().and_then(|shell| {
                                     shell.compose(state.reported_size.0, state.reported_size.1)
                                 }) {
@@ -1987,8 +2026,8 @@ async fn run_client_loop(
                                 let shell = state.shell.as_mut().expect("shell endpoint response");
                                 let mut outcome = shell.replay_mouse_events(replay_mouse);
                                 outcome.repaint |= repaint;
-                                let frame = outcome
-                                    .repaint
+                                outcome.decoration_only &= !repaint;
+                                let frame = (outcome.repaint && !outcome.decoration_only)
                                     .then(|| {
                                         shell.compose(state.reported_size.0, state.reported_size.1)
                                     })
@@ -2386,15 +2425,17 @@ async fn run_client_loop(
                                 expired.result,
                             );
                             outcome.repaint |= repaint;
+                            outcome.decoration_only &= !repaint;
                             outcome.actions.extend(actions);
                         }
                         let (effects, notification_repaint) = shell.tick_notifications(now);
-                        outcome.repaint |= notification_repaint
+                        let chrome_repaint = notification_repaint
                             | shell.tick_copy_feedback(now)
                             | shell.tick_workspace_highlight(now)
                             | shell.tick_endpoint_error(now);
-                        let frame = outcome
-                            .repaint
+                        outcome.repaint |= chrome_repaint;
+                        outcome.decoration_only &= !chrome_repaint;
+                        let frame = (outcome.repaint && !outcome.decoration_only)
                             .then(|| shell.compose(state.reported_size.0, state.reported_size.1))
                             .flatten();
                         (effects, outcome, frame)

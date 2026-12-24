@@ -2,10 +2,10 @@ use super::*;
 
 pub(super) fn render_worktree_create_overlay(
     b: &mut Buffer,
+    popup: Rect,
     create: &ClientWorktreeCreateOverlay,
     p: &Palette,
 ) -> Option<OverlayRender> {
-    let popup = popup(b.area, 68, 12)?;
     let inner = panel(b, popup, p.accent, p.panel_bg)?;
     put_text(
         b,
@@ -108,11 +108,11 @@ pub(super) fn render_worktree_create_overlay(
 
 pub(super) fn render_worktree_open_overlay(
     b: &mut Buffer,
+    popup: Rect,
     open: &ClientWorktreeOpenOverlay,
     p: &Palette,
 ) -> Option<OverlayRender> {
-    let popup_height = (open.entries.len().saturating_mul(2) + 7).clamp(12, 26) as u16;
-    let popup = popup(b.area, 96, popup_height)?;
+    let entries = open.entries();
     let inner = panel(b, popup, p.accent, p.panel_bg)?;
     put_text(
         b,
@@ -147,10 +147,10 @@ pub(super) fn render_worktree_open_overlay(
             })
             .bg(p.panel_bg),
     );
-    let count = if filtered.len() == open.entries.len() {
-        format!("{} checkouts", open.entries.len())
+    let count = if filtered.len() == entries.len() {
+        format!("{} checkouts", entries.len())
     } else {
-        format!("{}/{} checkouts", filtered.len(), open.entries.len())
+        format!("{}/{} checkouts", filtered.len(), entries.len())
     };
     let cursor = if open.search_focused {
         text_editor::render(
@@ -189,10 +189,7 @@ pub(super) fn render_worktree_open_overlay(
         inner.height.saturating_sub(6),
     );
     let visible_count = (body.height / 2).max(1) as usize;
-    let selected_position = filtered
-        .iter()
-        .position(|index| *index == open.selected)
-        .unwrap_or(0);
+    let selected_position = filtered.binary_search(&open.selected).unwrap_or(0);
     let start = selected_position
         .saturating_sub(visible_count.saturating_sub(1))
         .min(filtered.len().saturating_sub(visible_count));
@@ -204,7 +201,7 @@ pub(super) fn render_worktree_open_overlay(
         .take(visible_count)
         .enumerate()
     {
-        let entry = &open.entries[entry_index];
+        let entry = &entries[entry_index];
         let rect = Rect::new(body.x, body.y + visible as u16 * 2, body.width, 2);
         row_hits.push((rect, entry_index));
         let selected = entry_index == open.selected;
@@ -307,10 +304,10 @@ pub(super) fn render_worktree_open_overlay(
 
 pub(super) fn render_worktree_remove_overlay(
     b: &mut Buffer,
+    popup: Rect,
     remove: &ClientWorktreeRemoveOverlay,
     p: &Palette,
 ) -> Option<OverlayRender> {
-    let popup = popup(b.area, 72, 10)?;
     let inner = panel(b, popup, p.red, p.panel_bg)?;
     put_text(
         b,

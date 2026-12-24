@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <ghostty/vt/allocator.h>
 #include <ghostty/vt/color.h>
+#include <ghostty/vt/style.h>
 #include <ghostty/vt/terminal.h>
 #include <ghostty/vt/types.h>
 
@@ -871,6 +872,19 @@ GHOSTTY_API GhosttyResult ghostty_render_state_row_cells_get_multi(
     const GhosttyRenderStateRowCellsData* keys,
     void** values,
     size_t* out_written);
+
+/**
+ * Read styles at the given columns of a populated row, without advancing
+ * the cell iterator. The caller provides room for count GhosttyStyle values.
+ * On failure the output array can be partially written.
+ *
+ * @ingroup render
+ */
+GHOSTTY_API GhosttyResult ghostty_render_state_row_cells_styles_at(
+    GhosttyRenderStateRowCells cells,
+    size_t count,
+    const uint16_t* columns,
+    GhosttyStyle* out);
 
 /**
  * Free a row cells instance.

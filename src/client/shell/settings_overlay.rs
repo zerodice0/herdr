@@ -33,21 +33,20 @@ fn draw_choice(
     );
 }
 
+pub(super) fn integration_height(settings: &ClientSettingsOverlay) -> u16 {
+    14u16
+        .saturating_add(settings.integrations.len().max(1) as u16)
+        .saturating_add(settings.integration_messages.len().min(6) as u16)
+        .max(22)
+}
+
 pub(super) fn render_settings_overlay(
     buffer: &mut Buffer,
+    popup: Rect,
     settings: &ClientSettingsOverlay,
     integration_updates_available: bool,
     palette: &Palette,
 ) -> Option<OverlayRender> {
-    let integration_height = 14u16
-        .saturating_add(settings.integrations.len().max(1) as u16)
-        .saturating_add(settings.integration_messages.len().min(6) as u16);
-    let height = if settings.section == ClientSettingsSection::Integrations {
-        integration_height.max(22)
-    } else {
-        22
-    };
-    let popup = popup(buffer.area, 76, height)?;
     let inner = panel(buffer, popup, palette.accent, palette.panel_bg)?;
     if inner.width < 20 || inner.height < 8 {
         return None;

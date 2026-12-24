@@ -3339,6 +3339,14 @@ unsafe extern "C" {
     ) -> GhosttyResult;
 }
 unsafe extern "C" {
+    #[doc = " A conservative check that the resize cannot empty the bottom text."]
+    pub fn ghostty_terminal_resize_preserves_bottom_text(
+        terminal: GhosttyTerminal,
+        cols: u16,
+        rows: u16,
+    ) -> bool;
+}
+unsafe extern "C" {
     #[doc = " Set an option on the terminal.\n\n Configures terminal callbacks and associated state such as the\n write_pty callback and userdata pointer. The value is passed\n directly for pointer types (callbacks, userdata) or as a pointer\n to the value for non-pointer types (e.g. GhosttyString*).\n The behavior of a NULL value is specific to each option and is\n documented by the corresponding GhosttyTerminalOption value.\n\n Callbacks are invoked synchronously during VT writes. Callbacks must not\n call ghostty_terminal_vt_write() or\n ghostty_terminal_vt_write_until_ground() on the same terminal\n (no reentrancy).\n\n @param terminal The terminal handle (may be NULL, in which case this is a no-op)\n @param option The option to set\n @param value Pointer to the value to set (type depends on the option),\n              or NULL to clear the option\n\n @ingroup terminal"]
     pub fn ghostty_terminal_set(
         terminal: GhosttyTerminal,
@@ -4040,6 +4048,15 @@ unsafe extern "C" {
         keys: *const GhosttyRenderStateRowCellsData,
         values: *mut *mut ::std::os::raw::c_void,
         out_written: *mut usize,
+    ) -> GhosttyResult;
+}
+unsafe extern "C" {
+    #[doc = " Read styles at the given columns of a populated row, without advancing\n the cell iterator. The caller provides room for count GhosttyStyle values.\n On failure the output array can be partially written.\n\n @ingroup render"]
+    pub fn ghostty_render_state_row_cells_styles_at(
+        cells: GhosttyRenderStateRowCells,
+        count: usize,
+        columns: *const u16,
+        out: *mut GhosttyStyle,
     ) -> GhosttyResult;
 }
 unsafe extern "C" {

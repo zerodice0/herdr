@@ -110,16 +110,20 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
         client_socket_path: socket_path,
         client_socket_identity,
         clients: HashMap::new(),
+        pty_render_targets_dirty: false,
         native_graphics: Default::default(),
         interactive_input_deadlines: HashMap::new(),
         interactive_render_budget: None,
         #[cfg(unix)]
         next_client_id: 1,
         foreground_client_id: None,
+        foreground_seen_tab: None,
         tab_geometry_controllers: HashMap::new(),
         background_pane_resizer: Default::default(),
+        background_tab_layouts: Default::default(),
         popup_owner_tab_id: None,
         client_shell_boot_id: "test-boot".into(),
+        shell_projection: None,
         sent_window_title: None,
         api_window_title: None,
         server_keybindings,
@@ -291,6 +295,37 @@ fn server_stop_interrupts_server_event_backlog() {
 
     assert!(!server.drain_server_events());
     assert!(server.server_event_rx.try_recv().is_ok());
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
+async fn queued_shell_resize_keeps_known_pixels_but_not_pixel_mouse() {
+    let mut server = test_headless_server();
+    let (_control, _render) = connect_test_shell(&mut server, 17, 80, 24);
+    let resize = |cols, width, height| ServerEvent::ClientShellResize {
+        client_id: 17,
+        surface_cols: cols,
+        surface_rows: 22,
+        cell_width_px: width,
+        cell_height_px: height,
+        pixel_mouse: true,
+    };
+    let first = resize(90, 9, 18);
+    server
+        .server_event_tx
+        .try_send(resize(100, 11, 20))
+        .unwrap();
+    server.server_event_tx.try_send(resize(105, 0, 0)).unwrap();
+    SUPERSEDED_CLIENT_RESIZES.set(0);
+    assert!(server.drain_server_event_batch(Some(first)));
+    assert_eq!(SUPERSEDED_CLIENT_RESIZES.get(), 2);
+    let client = &server.clients[&17];
+    assert_eq!(client.terminal_size, (105, 22));
+    assert_eq!(
+        (client.cell_size.width_px, client.cell_size.height_px),
+        (11, 20)
+    );
+    assert!(!client.pixel_mouse);
     shutdown_test_runtimes(&mut server);
 }
 
@@ -1367,6 +1402,72 @@ fn install_shared_view_test_runtime(server: &mut HeadlessServer) -> crate::layou
     pane_id
 }
 
+#[tokio::test]
+async fn full_surface_shares_equal_clients_and_status_reads_no_terminal_cells() {
+    use crate::detect::{Agent, AgentState};
+    use crate::pane::RENDER_CELL_READS;
+    use crate::server::client_shell::SURFACE_TEXT_RENDERS;
+
+    let mut server = test_headless_server();
+    let pane = install_shared_view_test_runtime(&mut server);
+    server.app.state.ensure_test_terminals();
+    let terminal_id = server.app.state.workspaces[0]
+        .terminal_id(pane)
+        .unwrap()
+        .clone();
+    server
+        .app
+        .state
+        .terminals
+        .get_mut(&terminal_id)
+        .unwrap()
+        .set_detected_state(Some(Agent::Pi), AgentState::Working);
+    let (control_a, render_a) = connect_matching_test_shell(&mut server, 7);
+    let (control_b, render_b) = connect_matching_test_shell(&mut server, 8);
+    let _ = client_shell_snapshot(&control_a);
+    let _ = client_shell_snapshot(&control_b);
+
+    SURFACE_TEXT_RENDERS.set(0);
+    RENDER_CELL_READS.set(0);
+    server.render_and_stream();
+    let first = recv_pane_surface(&render_a, "first client baseline");
+    assert_eq!(
+        recv_pane_surface(&render_b, "second client baseline"),
+        first
+    );
+    assert_eq!(SURFACE_TEXT_RENDERS.get(), 1);
+    assert!(RENDER_CELL_READS.get() > 0);
+
+    server
+        .app
+        .state
+        .terminals
+        .get_mut(&terminal_id)
+        .unwrap()
+        .set_detected_state(Some(Agent::Pi), AgentState::Idle);
+    SURFACE_TEXT_RENDERS.set(0);
+    RENDER_CELL_READS.set(0);
+    server.render_and_stream();
+
+    let updated = recv_pane_surface(&render_a, "first client projection update");
+    assert_eq!(
+        recv_pane_surface(&render_b, "second client projection update"),
+        updated
+    );
+    assert!(updated.projection_revision > first.projection_revision);
+    assert_eq!(updated.frame, first.frame);
+    assert_eq!(SURFACE_TEXT_RENDERS.get(), 1);
+    assert_eq!(RENDER_CELL_READS.get(), 0);
+
+    let (_control_c, render_c) = connect_test_shell(&mut server, 9, 63, 14);
+    SURFACE_TEXT_RENDERS.set(0);
+    server.render_and_stream();
+    let observer = recv_pane_surface(&render_c, "different-size observer");
+    assert_eq!((observer.frame.width, observer.frame.height), (63, 14));
+    assert_eq!(SURFACE_TEXT_RENDERS.get(), 2);
+    shutdown_test_runtimes(&mut server);
+}
+
 fn connect_test_shell(
     server: &mut HeadlessServer,
     client_id: u64,
@@ -1908,7 +2009,8 @@ async fn late_retained_fallback_leaves_all_client_baselines_unchanged() {
     else {
         panic!("semantic client");
     };
-    last_surface.as_mut().unwrap().panes[0].alternate_screen_active = true;
+    std::sync::Arc::make_mut(last_surface.as_mut().unwrap()).panes[0].alternate_screen_active =
+        true;
     let before = [7, 8].map(|id| {
         server.clients[&id]
             .render_state
@@ -3666,15 +3768,11 @@ async fn client_shell_release_under_popup_renders_when_it_resets_scrollback() {
     let (runtime, mut input_rx) =
         crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
             80,
-            2,
+            24,
             10_000,
-            b"one\r\ntwo\r\nthree\r\n\x1b[>3u",
+            format!("{}\x1b[>3u", "line\r\n".repeat(60)).as_bytes(),
             4,
         );
-    runtime.scroll_up(1);
-    assert!(runtime
-        .scroll_metrics()
-        .is_some_and(|metrics| metrics.offset_from_bottom > 0));
     workspace.insert_test_runtime(pane_id, runtime);
     server.app.state.workspaces = vec![workspace];
     server.app.state.active = Some(0);
@@ -3682,18 +3780,28 @@ async fn client_shell_release_under_popup_renders_when_it_resets_scrollback() {
     let public_pane_id = server.app.public_pane_id(0, pane_id).unwrap();
     let popup_runtime = crate::terminal::TerminalRuntime::test_with_screen_bytes(20, 5, b"");
     server.app.install_test_popup_runtime(popup_runtime);
-    server.clients.insert(
-        11,
-        ClientConnection::new_with_mode(
-            ClientConnectionMode::ClientShell,
-            (80, 24),
-            crate::kitty_graphics::HostCellSize::default(),
-            1,
-            RenderEncoding::SemanticFrame,
-            None,
-        ),
-    );
-    server.foreground_client_id = Some(11);
+    server.app.state.mode = crate::app::Mode::Terminal;
+    server.app.state.ensure_test_terminals();
+    let (_control, render) = connect_test_shell(&mut server, 11, 80, 24);
+    server
+        .app
+        .state
+        .runtime_for_pane_in_workspace(&server.app.terminal_runtimes, 0, pane_id)
+        .expect("pane runtime")
+        .scroll_up(1);
+    server.render_and_stream();
+    let _ = render
+        .recv_timeout(Duration::from_secs(1))
+        .expect("scrolled baseline");
+    let offset = |server: &HeadlessServer| {
+        let surface = server.clients[&11].render_state.last_pane_surface();
+        surface.unwrap().panes[0]
+            .scroll
+            .as_ref()
+            .unwrap()
+            .offset_from_bottom
+    };
+    assert!(offset(&server) > 0);
 
     let render_impact =
         server.handle_server_event_with_render_impact(ServerEvent::ClientShellPaneInput {
@@ -3713,6 +3821,9 @@ async fn client_shell_release_under_popup_renders_when_it_resets_scrollback() {
         });
 
     assert_eq!(render_impact, RenderImpact::Full);
+    server.render_and_stream();
+    assert!(render.recv_timeout(Duration::from_secs(1)).is_ok());
+    assert_eq!(offset(&server), 0);
     assert!(!input_rx.recv().await.expect("encoded release").is_empty());
     shutdown_test_runtimes(&mut server);
 }
@@ -4098,7 +4209,7 @@ async fn client_shell_split_echo_bypasses_cadence_with_bounded_visible_burst() {
 
     let start = Instant::now();
     server.note_interactive_input(pane_id, start);
-    server.app.record_render_attempt(start, true);
+    server.app.record_render_attempt(start);
     // Escape-only PTY updates must not use the whole allowance before the glyph.
     for index in 0..12 {
         let now = start + Duration::from_micros(index * 50 + 50);
@@ -4113,7 +4224,7 @@ async fn client_shell_split_echo_bypasses_cadence_with_bounded_visible_burst() {
             };
             assert!(patch.rows.is_empty());
         }
-        server.app.record_render_attempt(now, true);
+        server.app.record_render_attempt(now);
         server.record_interactive_render(now);
     }
     for (index, bytes) in [b"\rPS>    \rPS> ".as_slice(), b"Z", b"\r\n", b"PS> "]
@@ -4124,7 +4235,6 @@ async fn client_shell_split_echo_bypasses_cadence_with_bounded_visible_burst() {
         write_shared_test_pane(&mut server, pane_id, bytes);
         server.app.render_dirty.request_pty(pane_id);
         assert!(!server.app.can_render_now(now));
-        assert!(!server.app.can_present_now(now));
         assert!(server.can_render_interactive(now));
         let request = server.app.render_dirty.take();
         assert!(server.render_retained_pane_surface_and_stream(&request.pty_sources));
@@ -4139,7 +4249,7 @@ async fn client_shell_split_echo_bypasses_cadence_with_bounded_visible_burst() {
             )
             .contains("PS> Z"));
         }
-        server.app.record_render_attempt(now, true);
+        server.app.record_render_attempt(now);
         server.record_interactive_render(now);
     }
 
@@ -4172,12 +4282,15 @@ async fn client_shell_split_echo_bypasses_cadence_with_bounded_visible_burst() {
         .set_immediate_pty_sources(HashSet::from([unrelated]));
     assert!(
         !server.can_render_interactive(next_epoch),
-        "hidden input target stays coalesced"
+        "hidden input target cannot trigger a frame"
     );
     server
         .app
         .render_dirty
         .set_immediate_pty_sources(HashSet::from([pane_id]));
+    // Revealing the pane schedules a full frame rather than replaying old damage.
+    assert!(server.app.render_dirty.take().generic);
+    assert!(server.app.render_dirty.request_pty(pane_id));
     assert!(server.can_render_interactive(start + Duration::from_millis(33)));
     assert!(!server.can_render_interactive(start + Duration::from_millis(38)));
     shutdown_test_runtimes(&mut server);
@@ -4972,13 +5085,181 @@ fn terminal_observe_allows_multiple_clients_without_attach_ownership() {
     });
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn hidden_pty_only_wakes_for_side_effects_until_any_viewer_shows_it() {
+    use std::io::{Read, Write};
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::net::UnixStream;
+
+    use crate::handoff_runtime::ImportedHandoffRuntime;
+    use crate::terminal::TerminalRuntime;
+
+    let mut server = test_headless_server();
+    let mut workspace = crate::workspace::Workspace::test_new("quiet-hidden-output");
+    let first_pane = workspace.tabs[0].root_pane;
+    workspace.insert_test_runtime(
+        first_pane,
+        TerminalRuntime::test_with_screen_bytes(80, 23, b"foreground"),
+    );
+    let background_tab = workspace.test_add_tab(Some("background"));
+    let pane_id = workspace.tabs[background_tab].root_pane;
+    let terminal_id = workspace.terminal_id(pane_id).unwrap().clone();
+    server.app.state.workspaces.push(workspace);
+    server.app.state.active = Some(0);
+    server.app.state.mode = crate::app::Mode::Terminal;
+    server.app.state.ensure_test_terminals();
+    let first_tab = server.app.public_tab_id(0, 0).unwrap();
+    let second_tab = server.app.public_tab_id(0, background_tab).unwrap();
+
+    let (actor, mut peer) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let state =
+        TerminalRuntime::test_with_screen_bytes(80, 23, b"").handoff_runtime_state(pane_id.raw());
+    let runtime = TerminalRuntime::from_handoff_fd(
+        ImportedHandoffRuntime {
+            master_fd: actor.into_raw_fd(),
+            state,
+        },
+        0,
+        Default::default(),
+        None,
+        server.app.event_tx.clone(),
+        server.app.render_notify.clone(),
+        server.app.render_dirty.clone(),
+    )
+    .unwrap();
+    server.app.terminal_runtimes.insert(terminal_id, runtime);
+    server.app.assume_handoff_ownership();
+    server.app.unpause_handoff_readers();
+
+    let (control, first_render) = connect_matching_test_shell(&mut server, 1);
+    server.sync_immediate_pty_sources();
+    server.app.render_dirty.take();
+    server.render_and_stream();
+    assert!(first_render.try_recv().is_ok());
+    while control.try_recv().is_ok() {}
+
+    // A terminal cursor-position query fences the writer without needing a
+    // presentation wake: once its reply is readable, the callback has returned.
+    let mut write_with_query = |bytes: &[u8]| {
+        peer.write_all(bytes).unwrap();
+        let mut byte = [0u8; 1];
+        for _ in 0..32 {
+            peer.read_exact(&mut byte).unwrap();
+            if byte == *b"R" {
+                return;
+            }
+        }
+        panic!("cursor-position response missing");
+    };
+    let mut loop_wakes = 0;
+    for bytes in [b"\rold\x1b[6n".as_slice(), b"\rlatest\x1b[6n"] {
+        write_with_query(bytes);
+        loop_wakes += usize::from(tokio::select! {
+            biased;
+            _ = server.wait_for_loop_event(None) => true,
+            _ = std::future::ready(()) => false,
+        });
+    }
+    assert_eq!(
+        loop_wakes, 0,
+        "ordinary hidden output must not start a loop tick"
+    );
+    assert!(!server.has_pending_presentation_work(false));
+
+    write_with_query(b"\x1b]2;hidden title\x1b\\\x07\x1b]52;c;aGk=\x1b\\\x1b[6n");
+    let mut side_effect_wakes = 0;
+    for _ in 0..3 {
+        let event = tokio::select! {
+            biased;
+            event = server.wait_for_loop_event(None) => event,
+            _ = std::future::ready(()) => panic!("hidden side effect must be ready now"),
+        };
+        match event {
+            LoopEvent::Internal(
+                event @ (AppEvent::TerminalBell { .. } | AppEvent::ClipboardWrite { .. }),
+            ) => {
+                server.handle_internal_event_with_forwarding(event);
+            }
+            LoopEvent::RenderRequested => {
+                let request = server.app.render_dirty.take();
+                assert!(request.pty_sources.is_empty());
+                assert_eq!(request.terminal_title_sources, HashSet::from([pane_id]));
+                server.sync_terminal_title_sources(&request.terminal_title_sources);
+            }
+            _ => panic!("unexpected event from hidden output"),
+        }
+        side_effect_wakes += 1;
+    }
+    assert_eq!(side_effect_wakes, 3);
+    assert!(headless_pane_list(&mut server)
+        .iter()
+        .any(|pane| pane.terminal_title.as_deref() == Some("hidden title")));
+    let controls: Vec<_> = control.try_iter().map(read_server_message).collect();
+    assert!(controls
+        .iter()
+        .any(|message| matches!(message, ServerMessage::TerminalBell { count: 1 })));
+    assert!(controls
+        .iter()
+        .any(|message| matches!(message, ServerMessage::Clipboard { data } if data == "aGk=")));
+
+    write_with_query(b"\x1b]7501;state=working:app=claude-code\x1b\\\x1b[6n");
+    let report = tokio::time::timeout(Duration::from_secs(1), server.wait_for_loop_event(None))
+        .await
+        .expect("hidden program status wakes through its own event");
+    assert!(matches!(
+        report,
+        LoopEvent::Internal(AppEvent::ProgramStatusChanged { pane_id: source, status: Some(_), .. })
+            if source == pane_id
+    ));
+    assert!(!server.has_pending_presentation_work(false));
+
+    let (_second_control, second_render) = connect_matching_test_shell(&mut server, 2);
+    assert!(server.focus_shell_client_on_tab(2, &second_tab));
+    assert!(server.focus_shell_client_on_tab(1, &first_tab));
+    server.claim_shell_tab_geometry(2, false);
+    server.sync_immediate_pty_sources();
+    let reveal = server.app.render_dirty.take();
+    assert!(reveal.generic);
+    server.stream_render_request(&reveal.pty_sources, reveal.generic);
+    while first_render.try_recv().is_ok() {}
+    let ServerMessage::PaneSurface(surface) =
+        read_server_message(second_render.try_recv().expect("revealed surface"))
+    else {
+        panic!("revealing a tab must send a full surface");
+    };
+    assert!(frame_text(&surface.frame).contains("latest"));
+
+    write_with_query(b"\rupdate\x1b[6n");
+    let event = tokio::select! {
+        biased;
+        event = server.wait_for_loop_event(None) => event,
+        _ = std::future::ready(()) => panic!("second viewer must receive PTY updates"),
+    };
+    assert!(matches!(event, LoopEvent::RenderRequested));
+    let update = server.app.render_dirty.take();
+    assert_eq!(update.pty_sources, HashSet::from([pane_id]));
+    server.stream_render_request(&update.pty_sources, update.generic);
+    assert!(second_render.try_recv().is_ok());
+    assert!(first_render.try_recv().is_err());
+    assert!(frame_text(
+        &server.clients[&2]
+            .render_state
+            .last_pane_surface()
+            .unwrap()
+            .frame
+    )
+    .contains("update"));
+    shutdown_test_runtimes(&mut server);
+}
+
 #[test]
 fn direct_terminal_observer_keeps_hidden_pty_source_renderable_with_client_shell() {
     let mut server = test_headless_server();
     let mut workspace = crate::workspace::Workspace::test_new("test");
     let background_tab = workspace.test_add_tab(Some("background"));
     let background_pane = workspace.tabs[background_tab].root_pane;
-    let hidden_pane = workspace.tabs[0].root_pane;
     let terminal_id = workspace
         .terminal_id(background_pane)
         .expect("background terminal id")
@@ -5017,8 +5298,7 @@ fn direct_terminal_observer_keeps_hidden_pty_source_renderable_with_client_shell
     assert!(server.pty_sources_visible_to_any_render_target(&HashSet::from([background_pane])));
     server.sync_immediate_pty_sources();
     assert!(server.app.render_dirty.request_pty(background_pane));
-    assert!(server.has_pending_presentation_work(false, false));
-    assert!(server.app.render_dirty.request_pty(hidden_pane));
+    assert!(server.has_pending_presentation_work(false));
 }
 
 #[test]
@@ -5578,6 +5858,25 @@ async fn workspace_close_signals_panes_together_and_kills_background_jobs() {
     server.finalize_shutdown();
     assert!(slow_processes.iter().all(|process| !process.is_alive()));
     assert!(fast_processes.iter().all(|process| !process.is_alive()));
+}
+
+#[tokio::test]
+async fn server_shutdown_without_clients_completes_on_first_poll() {
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+
+    let mut server = test_headless_server();
+    server.initiate_shutdown();
+    assert!(server.shutting_down);
+    let mut shutdown = std::pin::pin!(server.complete_shutdown());
+    poll_fn(|cx| {
+        let Poll::Ready(result) = shutdown.as_mut().poll(cx) else {
+            panic!("shutdown without clients must not wait for writer drains");
+        };
+        Poll::Ready(result)
+    })
+    .await
+    .expect("complete shutdown");
 }
 
 #[cfg(unix)]
@@ -6824,9 +7123,12 @@ fn headless_scheduled_tasks_expire_agent_metadata() {
     let pane_id = workspace.tabs[0].root_pane;
     server.app.state.workspaces = vec![workspace];
     server.app.state.ensure_test_terminals();
+    server.app.state.pane_borders = crate::config::PaneBordersConfig::Always;
+    server.app.state.show_agent_labels_on_pane_borders = false;
+    server.app.render_dirty.take();
 
     assert!(
-        server.handle_internal_event_with_forwarding(AppEvent::HookStateReported {
+        !server.handle_internal_event_with_forwarding(AppEvent::HookStateReported {
             pane_id,
             source: "custom:pi".into(),
             agent_label: "pi".into(),
@@ -6836,8 +7138,11 @@ fn headless_scheduled_tasks_expire_agent_metadata() {
             session_ref: None,
         })
     );
+    let request = server.app.render_dirty.take();
+    assert_eq!(request.pane_metadata_sources, HashSet::from([pane_id]));
+    assert!(!request.generic);
     assert!(
-        server.handle_internal_event_with_forwarding(AppEvent::HookMetadataReported {
+        !server.handle_internal_event_with_forwarding(AppEvent::HookMetadataReported {
             pane_id,
             source: "user:pi-display".into(),
             agent_label: Some("pi".into()),
@@ -6854,6 +7159,7 @@ fn headless_scheduled_tasks_expire_agent_metadata() {
             ttl: Some(Duration::from_secs(60)),
         })
     );
+    assert!(server.app.render_dirty.take().generic);
 
     let deadline = server
         .app
@@ -8897,8 +9203,9 @@ fn startup_idle_does_not_forward_completion() {
         .is_ok()
     {}
 
+    server.app.render_dirty.take();
     assert!(
-        server.handle_internal_event_with_forwarding(AppEvent::StateChanged {
+        !server.handle_internal_event_with_forwarding(AppEvent::StateChanged {
             pane_id,
             agent: Some(crate::detect::Agent::Pi),
             state: crate::detect::AgentState::Idle,
@@ -8908,12 +9215,129 @@ fn startup_idle_does_not_forward_completion() {
             observed_at: Instant::now(),
         })
     );
+    assert_eq!(
+        server.app.render_dirty.take().pane_metadata_sources,
+        HashSet::from([pane_id])
+    );
     assert!(
         client_control_rx
             .recv_timeout(Duration::from_millis(50))
             .is_err(),
         "startup readiness should not forward a completion notification"
     );
+}
+
+#[tokio::test]
+async fn focused_api_tab_switch_keeps_completion_seen_and_suppresses_local_notifications() {
+    use crate::{api::schema::AgentStatus, detect::AgentState};
+
+    let mut server = test_headless_server();
+    let mut workspace = crate::workspace::Workspace::test_new("focused-tab");
+    let second_tab = workspace.test_add_tab(None);
+    let first_pane = workspace.tabs[0].root_pane;
+    let second_pane = workspace.tabs[second_tab].root_pane;
+    server.app.state.workspaces = vec![workspace];
+    server.app.state.ensure_test_terminals();
+    server.app.state.active = Some(0);
+    server.app.state.toast_config.delivery = crate::config::ToastDelivery::System;
+    server.app.state.toast_config.delay_seconds = 0;
+    server.app.state.sound.enabled = true;
+
+    let (writer, control_rx, _render_rx) = test_client_writer();
+    server.clients.insert(
+        1,
+        ClientConnection::new(
+            (80, 24),
+            Default::default(),
+            1,
+            RenderEncoding::SemanticFrame,
+            Some(writer),
+        ),
+    );
+    assert!(server.handle_server_event(ServerEvent::ClientShellFocus {
+        client_id: 1,
+        focused: true,
+    }));
+    let second_tab_id = server
+        .app
+        .public_tab_id(0, second_tab)
+        .expect("second tab ID");
+    completion_guard_api_report(
+        &mut server,
+        api::schema::Method::TabFocus(api::schema::TabTarget {
+            tab_id: second_tab_id.clone(),
+        }),
+    );
+
+    let report = |pane_id, state| AppEvent::HookStateReported {
+        pane_id,
+        source: "custom:pi".into(),
+        agent_label: "pi".into(),
+        state,
+        message: None,
+        seq: None,
+        session_ref: None,
+    };
+    server.handle_internal_event_with_forwarding(report(second_pane, AgentState::Working));
+    server.app.render_dirty.take();
+    server.handle_internal_event_with_forwarding(report(second_pane, AgentState::Idle));
+    let request = server.app.render_dirty.take();
+    assert_eq!(request.pane_metadata_sources, HashSet::from([second_pane]));
+    assert!(!request.generic);
+    assert!(server.app.state.workspaces[0].tabs[second_tab].panes[&second_pane].seen);
+    let snapshot = crate::server::client_shell::snapshot(&server.app, "test", 1, None, None);
+    assert_eq!(
+        snapshot.focused_tab_id.as_deref(),
+        Some(second_tab_id.as_str())
+    );
+    assert_eq!(snapshot.tabs[second_tab].agent_status, AgentStatus::Idle);
+
+    // Shells still receive the semantic transition for per-client policy, but
+    // the foreground client must not receive a direct sound or system toast.
+    assert!(server.send_to_client(
+        1,
+        ServerMessage::EndpointControl {
+            kind: "test.focused-tab-barrier".into(),
+            data: String::new(),
+        },
+    ));
+    let mut semantic_finished = 0;
+    loop {
+        let message = read_server_message(
+            control_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("notification barrier"),
+        );
+        match message {
+            ServerMessage::EndpointControl { kind, .. } if kind == "test.focused-tab-barrier" => {
+                break;
+            }
+            ServerMessage::Notify { .. } => panic!("unexpected foreground completion notification"),
+            ServerMessage::SemanticNotification(notification)
+                if notification.kind == protocol::SemanticNotificationKind::Finished =>
+            {
+                semantic_finished += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(semantic_finished, 1);
+
+    // Closing the active tab does not acknowledge the newly revealed tab.
+    // The next status report must clear its existing badge, even if it is a no-op.
+    server.handle_internal_event_with_forwarding(report(first_pane, AgentState::Working));
+    server.handle_internal_event_with_forwarding(report(first_pane, AgentState::Idle));
+    completion_guard_api_report(
+        &mut server,
+        api::schema::Method::TabClose(api::schema::TabTarget {
+            tab_id: second_tab_id,
+        }),
+    );
+    assert!(!server.app.state.workspaces[0].tabs[0].panes[&first_pane].seen);
+    server.app.render_dirty.take();
+    server.handle_internal_event_with_forwarding(report(first_pane, AgentState::Idle));
+    assert!(server.app.state.workspaces[0].tabs[0].panes[&first_pane].seen);
+    assert!(server.app.render_dirty.take().generic);
 }
 
 #[test]
@@ -9009,7 +9433,7 @@ fn stale_api_agent_report_does_not_forward_done_sound() {
         response_write_complete: None,
     });
 
-    assert!(changed);
+    assert!(!changed, "a stale report must not request a full render");
     assert!(response_rx.recv_timeout(Duration::from_millis(100)).is_ok());
     assert_eq!(
         server.app.state.terminals.get(&terminal_id).unwrap().state,

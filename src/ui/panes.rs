@@ -1,5 +1,5 @@
+use ratatui::buffer::{Buffer, Cell};
 use ratatui::{
-    buffer::Buffer,
     layout::{Direction, Rect},
     style::{Color, Modifier, Style},
     widgets::{Block, Borders, Paragraph, Wrap},
@@ -287,27 +287,13 @@ fn runtime_for_tab_pane<'a>(
         .map(|runtime| (terminal_id, runtime))
 }
 
-fn stable_scrollbar_gutter(
-    rt: &TerminalRuntime,
-    pane_inner: Rect,
-    pane_scrollbars: bool,
-) -> (Rect, Option<Rect>) {
-    let inner_rect = terminal_inner_rect(rt, pane_inner, pane_scrollbars);
+fn scrollbar_rect(rt: &TerminalRuntime, pane_inner: Rect, inner_rect: Rect) -> Option<Rect> {
     if inner_rect == pane_inner {
-        return (inner_rect, None);
+        return None;
     }
-    let gutter = Rect::new(
-        pane_inner.x + pane_inner.width.saturating_sub(1),
-        pane_inner.y,
-        1,
-        pane_inner.height,
-    );
-    let scrollbar_rect = rt
-        .scroll_metrics()
+    rt.scroll_metrics()
         .filter(|metrics| should_show_scrollbar(*metrics))
-        .map(|_| gutter);
-
-    (inner_rect, scrollbar_rect)
+        .map(|_| Rect::new(inner_rect.right(), pane_inner.y, 1, pane_inner.height))
 }
 
 /// Resize every visible runtime in a tab to the geometry it would receive if the tab were selected.
@@ -320,51 +306,222 @@ pub(super) fn resize_tab_panes(
     cell_size: crate::kitty_graphics::HostCellSize,
     worker: Option<&BackgroundPaneResizer>,
 ) {
-    let resize_pane = |pane_id, pane_inner| {
-        let Some((terminal_id, rt)) =
-            runtime_for_tab_pane(app, terminal_runtimes, workspace_index, tab, pane_id)
-        else {
-            return;
-        };
-        if app.direct_attach_resize_locks.contains(terminal_id) {
-            return;
-        }
-        if let Some(worker) = worker {
-            let inner_rect = terminal_inner_rect_for(
-                pane_inner,
-                app.pane_scrollbars && !rt.alternate_screen_active_for_resize(),
-            );
-            rt.schedule_background_resize(
-                worker,
-                inner_rect.height,
-                inner_rect.width,
-                cell_size.width_px,
-                cell_size.height_px,
-            );
-        } else {
-            let inner_rect = terminal_inner_rect(rt, pane_inner, app.pane_scrollbars);
-            rt.resize(
-                inner_rect.height,
-                inner_rect.width,
-                cell_size.width_px,
-                cell_size.height_px,
-            );
-        }
-    };
+    visit_tab_resize_rects(app, tab, area, |pane| {
+        resize_tab_pane(
+            app,
+            terminal_runtimes,
+            workspace_index,
+            tab,
+            pane,
+            cell_size,
+            worker,
+        );
+    });
+}
 
+fn visit_tab_resize_rects(
+    app: &AppState,
+    tab: &crate::workspace::Tab,
+    area: Rect,
+    mut visit: impl FnMut((PaneId, Rect)),
+) {
     if tab.zoomed {
         let borders = zoomed_pane_borders(app, tab.layout.pane_count() > 1);
-        resize_pane(tab.layout.focused(), pane_inner_rect(area, borders));
+        visit((tab.layout.focused(), pane_inner_rect(area, borders)));
+    } else {
+        for info in apply_pane_chrome(
+            tab.layout.panes(area),
+            app.pane_borders,
+            app.pane_gaps,
+            app.pane_outer_borders,
+        ) {
+            visit((info.id, pane_inner_rect(info.rect, info.borders)));
+        }
+    }
+}
+
+fn resize_tab_pane(
+    app: &AppState,
+    terminal_runtimes: &TerminalRuntimeRegistry,
+    workspace_index: usize,
+    tab: &crate::workspace::Tab,
+    (pane_id, pane_inner): (PaneId, Rect),
+    cell_size: crate::kitty_graphics::HostCellSize,
+    worker: Option<&BackgroundPaneResizer>,
+) {
+    let Some((terminal_id, rt)) =
+        runtime_for_tab_pane(app, terminal_runtimes, workspace_index, tab, pane_id)
+    else {
+        return;
+    };
+    if app.direct_attach_resize_locks.contains(terminal_id) {
         return;
     }
+    if let Some(worker) = worker {
+        let inner = terminal_inner_rect_for(
+            pane_inner,
+            app.pane_scrollbars && !rt.alternate_screen_active_for_resize(),
+        );
+        rt.schedule_background_resize(
+            worker,
+            inner.height,
+            inner.width,
+            cell_size.width_px,
+            cell_size.height_px,
+        );
+    } else {
+        let inner = terminal_inner_rect(rt, pane_inner, app.pane_scrollbars);
+        rt.resize(
+            inner.height,
+            inner.width,
+            cell_size.width_px,
+            cell_size.height_px,
+        );
+    }
+}
 
-    for info in apply_pane_chrome(
-        tab.layout.panes(area),
-        app.pane_borders,
-        app.pane_gaps,
-        app.pane_outer_borders,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TabGeometryKey {
+    area: Rect,
+    borders: crate::config::PaneBordersConfig,
+    gaps: bool,
+    outer_borders: bool,
+    zoomed: Option<PaneId>,
+}
+
+#[derive(PartialEq, Eq)]
+enum GeometryNode {
+    Pane(PaneId),
+    Split(Direction, u32),
+}
+
+fn remember_geometry(node: &crate::layout::Node, output: &mut Vec<GeometryNode>) {
+    use crate::layout::Node;
+    match node {
+        Node::Pane(id) => output.push(GeometryNode::Pane(*id)),
+        Node::Split {
+            direction,
+            ratio,
+            first,
+            second,
+        } => {
+            output.push(GeometryNode::Split(*direction, ratio.to_bits()));
+            remember_geometry(first, output);
+            remember_geometry(second, output);
+        }
+    }
+}
+
+fn same_geometry(
+    node: &crate::layout::Node,
+    previous: &mut std::slice::Iter<'_, GeometryNode>,
+) -> bool {
+    use crate::layout::Node;
+    match (node, previous.next()) {
+        (Node::Pane(id), Some(GeometryNode::Pane(old))) => id == old,
+        (
+            Node::Split {
+                direction,
+                ratio,
+                first,
+                second,
+            },
+            Some(GeometryNode::Split(old_dir, old_ratio)),
+        ) => {
+            direction == old_dir
+                && ratio.to_bits() == *old_ratio
+                && same_geometry(first, previous)
+                && same_geometry(second, previous)
+        }
+        _ => false,
+    }
+}
+
+struct CachedTabGeometry {
+    key: TabGeometryKey,
+    tree: Vec<GeometryNode>,
+    panes: Vec<(PaneId, Rect)>,
+    visited: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct BackgroundTabLayouts {
+    layouts: std::collections::HashMap<PaneId, CachedTabGeometry>,
+    visit: u64,
+    #[cfg(test)]
+    computations: usize,
+}
+
+impl BackgroundTabLayouts {
+    pub(crate) fn resize(
+        &mut self,
+        app: &AppState,
+        runtimes: &TerminalRuntimeRegistry,
+        visible: Option<super::tab_surface::TabSurfaceTarget>,
+        area: Rect,
+        cell_size: crate::kitty_graphics::HostCellSize,
+        worker: &BackgroundPaneResizer,
     ) {
-        resize_pane(info.id, pane_inner_rect(info.rect, info.borders));
+        self.visit = self.visit.wrapping_add(1);
+        for (workspace_index, ws) in app.workspaces.iter().enumerate() {
+            for (tab_index, tab) in ws.tabs.iter().enumerate() {
+                if visible.is_some_and(|target| {
+                    target.workspace_index == workspace_index && target.tab_index == tab_index
+                }) {
+                    if let Some(cached) = self.layouts.get_mut(&tab.root_pane) {
+                        cached.visited = self.visit;
+                    }
+                    continue;
+                }
+                let key = TabGeometryKey {
+                    area,
+                    borders: app.pane_borders,
+                    gaps: app.pane_gaps,
+                    outer_borders: app.pane_outer_borders,
+                    zoomed: tab.zoomed.then(|| tab.layout.focused()),
+                };
+                let cached =
+                    self.layouts
+                        .entry(tab.root_pane)
+                        .or_insert_with(|| CachedTabGeometry {
+                            key,
+                            tree: Vec::new(),
+                            panes: Vec::new(),
+                            visited: self.visit,
+                        });
+                let mut old = cached.tree.iter();
+                if cached.key != key
+                    || !same_geometry(tab.layout.root(), &mut old)
+                    || old.next().is_some()
+                {
+                    cached.key = key;
+                    cached.tree.clear();
+                    cached.panes.clear();
+                    remember_geometry(tab.layout.root(), &mut cached.tree);
+                    visit_tab_resize_rects(app, tab, area, |pane| cached.panes.push(pane));
+                    #[cfg(test)]
+                    {
+                        self.computations += 1;
+                    }
+                }
+                cached.visited = self.visit;
+                for &pane in &cached.panes {
+                    // Resolve runtime, lock, alternate screen, and pixel size on
+                    // every call. The resize queue still owns pending work.
+                    resize_tab_pane(
+                        app,
+                        runtimes,
+                        workspace_index,
+                        tab,
+                        pane,
+                        cell_size,
+                        Some(worker),
+                    );
+                }
+            }
+        }
+        self.layouts
+            .retain(|_, cached| cached.visited == self.visit);
     }
 }
 
@@ -393,10 +550,9 @@ pub(super) fn compute_pane_infos_for_tab(
         let borders = zoomed_pane_borders(app, multi_pane);
         let pane_inner = pane_inner_rect(area, borders);
         let mut inner_rect = pane_inner;
-        let mut scrollbar_rect = None;
+        let mut track = None;
         if let Some(rt) = app.runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, focused_id) {
-            (inner_rect, scrollbar_rect) =
-                stable_scrollbar_gutter(rt, pane_inner, app.pane_scrollbars);
+            inner_rect = terminal_inner_rect(rt, pane_inner, app.pane_scrollbars);
             if resize_panes
                 && tab.terminal_id(focused_id).is_some_and(|terminal_id| {
                     !app.direct_attach_resize_locks.contains(terminal_id)
@@ -409,12 +565,13 @@ pub(super) fn compute_pane_infos_for_tab(
                     cell_size.height_px,
                 );
             }
+            track = scrollbar_rect(rt, pane_inner, inner_rect);
         }
         return vec![PaneInfo {
             id: focused_id,
             rect: area,
             inner_rect,
-            scrollbar_rect,
+            scrollbar_rect: track,
             borders,
             is_focused: true,
         }];
@@ -431,10 +588,9 @@ pub(super) fn compute_pane_infos_for_tab(
         let pane_inner = pane_inner_rect(info.rect, info.borders);
 
         let mut inner_rect = pane_inner;
-        let mut scrollbar_rect = None;
+        let mut track = None;
         if let Some(rt) = app.runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, info.id) {
-            (inner_rect, scrollbar_rect) =
-                stable_scrollbar_gutter(rt, pane_inner, app.pane_scrollbars);
+            inner_rect = terminal_inner_rect(rt, pane_inner, app.pane_scrollbars);
             if resize_panes
                 && tab.terminal_id(info.id).is_some_and(|terminal_id| {
                     !app.direct_attach_resize_locks.contains(terminal_id)
@@ -447,10 +603,11 @@ pub(super) fn compute_pane_infos_for_tab(
                     cell_size.height_px,
                 );
             }
+            track = scrollbar_rect(rt, pane_inner, inner_rect);
         }
 
         info.inner_rect = inner_rect;
-        info.scrollbar_rect = scrollbar_rect;
+        info.scrollbar_rect = track;
     }
 
     pane_infos
@@ -489,10 +646,14 @@ pub(super) fn render_panes(
     app: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
     frame: &mut Frame,
-    target: Option<super::tab_surface::TabSurfaceTarget>,
-    pane_infos: &[PaneInfo],
-    split_borders: &[crate::layout::SplitBorder],
+    surface: super::tab_surface::TabSurfaceView<'_>,
+    reuse_cells: impl Fn(crate::layout::PaneId) -> bool,
 ) {
+    let super::tab_surface::TabSurfaceView {
+        target,
+        pane_infos,
+        split_borders,
+    } = surface;
     let Some(target) = target else {
         return;
     };
@@ -503,10 +664,9 @@ pub(super) fn render_panes(
 
     for info in pane_infos {
         if let Some(rt) = app.runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, info.id) {
-            let show_cursor = info.is_focused
-                && !pane_is_scrolled_back(rt)
-                && app.pane_exposes_host_cursor(ws_idx, info.id);
-            rt.render(frame, info.inner_rect, show_cursor);
+            if !reuse_cells(info.id) {
+                rt.render(frame, info.inner_rect, false);
+            }
             render_pane_scrollbar(app, frame, info, rt);
         } else if let Some(reason) = ws
             .tabs
@@ -575,14 +735,42 @@ fn render_pane_borders(
         return;
     }
 
+    let buf = frame.buffer_mut();
+    visit_pane_border_lines(
+        app,
+        pane_infos,
+        split_borders,
+        buf.area,
+        |x, y, symbol, style| {
+            let cell = &mut buf[(x, y)];
+            cell.set_symbol(symbol);
+            cell.set_style(style);
+        },
+    );
+    visit_pane_border_titles(
+        app,
+        ws,
+        pane_infos,
+        buf.area,
+        |x, y, title, max_width, style| {
+            buf.set_stringn(x, y, title, max_width, style);
+        },
+    );
+}
+
+fn visit_pane_border_lines(
+    app: &AppState,
+    pane_infos: &[PaneInfo],
+    split_borders: &[crate::layout::SplitBorder],
+    area: Rect,
+    mut visit: impl FnMut(u16, u16, &'static str, Style),
+) {
     let mut cells = std::collections::HashMap::<(u16, u16), LineCell>::new();
     for info in pane_infos {
         add_pane_border_cells(&mut cells, info);
     }
     add_split_border_cells(app.pane_gaps, split_borders, &mut cells);
 
-    let buf = frame.buffer_mut();
-    let area = buf.area;
     for ((x, y), line) in cells {
         if x < area.x
             || x >= area.x.saturating_add(area.width)
@@ -598,17 +786,87 @@ fn render_pane_borders(
         if symbol.is_empty() {
             continue;
         }
-        let cell = &mut buf[(x, y)];
-        cell.set_symbol(symbol);
         let color = if focused {
             app.palette.accent
         } else {
             app.palette.overlay0
         };
-        cell.set_style(Style::default().fg(color));
+        visit(x, y, symbol, Style::default().fg(color));
     }
+}
 
-    render_pane_border_titles(app, ws, pane_infos, frame);
+pub(crate) fn tab_surface_chrome(
+    app: &AppState,
+    terminal_runtimes: &TerminalRuntimeRegistry,
+    view: super::tab_surface::TabSurfaceView<'_>,
+    area: Rect,
+) -> Vec<((u16, u16), crate::protocol::CellData)> {
+    let Some(ws_idx) = view.target.map(|target| target.workspace_index) else {
+        return Vec::new();
+    };
+    let mut cells = std::collections::BTreeMap::<(u16, u16), Cell>::new();
+    for info in view.pane_infos {
+        let Some(track) = super::scrollbar::pane_scrollbar_rect(info) else {
+            continue;
+        };
+        let Some(metrics) = app
+            .runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, info.id)
+            .and_then(TerminalRuntime::scroll_metrics)
+        else {
+            continue;
+        };
+        let mut buffer = Buffer::empty(track);
+        super::scrollbar::render_pane_scrollbar_buffer(
+            &mut buffer,
+            metrics,
+            track,
+            &app.palette,
+            info.is_focused,
+        );
+        for (y, cell) in (track.y..track.bottom()).zip(buffer.content) {
+            if cell != Cell::EMPTY {
+                cells.insert((y, track.x), cell);
+            }
+        }
+    }
+    if app.pane_borders.draws_borders()
+        && view.pane_infos.iter().any(|info| !info.borders.is_empty())
+    {
+        visit_pane_border_lines(
+            app,
+            view.pane_infos,
+            view.split_borders,
+            area,
+            |x, y, symbol, style| {
+                let cell = cells.entry((y, x)).or_insert(Cell::EMPTY);
+                cell.set_symbol(symbol);
+                cell.set_style(style);
+            },
+        );
+        let mut scratch = Buffer::empty(Rect::default());
+        visit_pane_border_titles(
+            app,
+            &app.workspaces[ws_idx],
+            view.pane_infos,
+            area,
+            |x, y, title, max_width, style| {
+                let end = x + max_width as u16;
+                scratch.area = Rect::new(x, y, max_width as u16, 1);
+                scratch.content.clear();
+                scratch.content.extend(
+                    (x..end).map(|col| cells.get(&(y, col)).cloned().unwrap_or(Cell::EMPTY)),
+                );
+                let (written, _) = scratch.set_stringn(x, y, title, max_width, style);
+                for (col, cell) in (x..written).zip(scratch.content.drain(..)) {
+                    cells.insert((y, col), cell);
+                }
+            },
+        );
+    }
+    cells
+        .into_iter()
+        .map(|(pos, cell)| (pos, crate::protocol::CellData::from_ratatui_cell(&cell)))
+        .collect()
 }
 
 fn add_split_border_cells(
@@ -733,14 +991,13 @@ fn line_touches_pane(x: u16, y: u16, info: &PaneInfo, pane_gaps: bool) -> bool {
         || (x == shared_right && y == shared_bottom)
 }
 
-fn render_pane_border_titles(
+fn visit_pane_border_titles(
     app: &AppState,
     ws: &crate::workspace::Workspace,
     pane_infos: &[PaneInfo],
-    frame: &mut Frame,
+    area: Rect,
+    mut visit: impl FnMut(u16, u16, String, usize, Style),
 ) {
-    let buf = frame.buffer_mut();
-    let area = buf.area;
     for info in pane_infos {
         if !info.borders.contains(Borders::TOP) || info.rect.width <= 4 {
             continue;
@@ -776,13 +1033,7 @@ fn render_pane_border_titles(
         if info.is_focused {
             style = style.add_modifier(Modifier::BOLD);
         }
-        buf.set_stringn(
-            start_x,
-            y,
-            title,
-            end_x.saturating_sub(start_x) as usize,
-            style,
-        );
+        visit(start_x, y, title, usize::from(end_x - start_x), style);
     }
 }
 
@@ -807,6 +1058,7 @@ fn line_cell_symbol(line: LineCell) -> &'static str {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn render_selection_highlight<P: PartialEq>(
     selection: Option<&crate::selection::Selection<P>>,
     buffer: &mut Buffer,
@@ -833,7 +1085,7 @@ pub(crate) fn render_selection_highlight<P: PartialEq>(
 
 type Rgb = (u8, u8, u8);
 
-fn automatic_selection_style(
+pub(crate) fn automatic_selection_style(
     p: &Palette,
     host_theme: crate::terminal_theme::TerminalTheme,
 ) -> Style {
@@ -958,6 +1210,79 @@ mod tests {
         frame: &mut Frame,
     ) {
         render_pane_borders(app, ws, &app.view.pane_infos, split_borders, frame);
+    }
+
+    #[tokio::test]
+    async fn background_layout_cache_reuses_rects_and_rechecks_runtime_geometry() {
+        let mut app = AppState::test_new();
+        let mut ws = Workspace::test_new("background");
+        let left = ws.tabs[0].root_pane;
+        let right = ws.test_split(Direction::Horizontal);
+        ws.insert_test_runtime(
+            left,
+            TerminalRuntime::test_with_screen_bytes(30, 12, b"left"),
+        );
+        app.workspaces.push(ws);
+        app.ensure_test_terminals();
+        let runtimes = TerminalRuntimeRegistry::new();
+        let worker = BackgroundPaneResizer::default();
+        let mut cache = BackgroundTabLayouts::default();
+        let mut area = Rect::new(0, 0, 80, 20);
+        let mut cell_size = crate::kitty_graphics::HostCellSize::default();
+        let resize = |cache: &mut BackgroundTabLayouts, app: &AppState, area, cell_size| {
+            cache.resize(app, &runtimes, None, area, cell_size, &worker);
+        };
+        resize(&mut cache, &app, area, cell_size);
+        let before = app.workspaces[0].test_runtimes[&left].current_size();
+        assert_eq!(cache.computations, 1);
+
+        let left_terminal = app.workspaces[0].terminal_id(left).unwrap().clone();
+        app.direct_attach_resize_locks.insert(left_terminal.clone());
+        app.workspaces[0].test_runtimes[&left].resize(8, 20, 0, 0);
+        app.workspaces[0].insert_test_runtime(
+            right,
+            TerminalRuntime::test_with_screen_bytes(8, 20, b"right"),
+        );
+        cell_size.width_px = 9;
+        cell_size.height_px = 16;
+        resize(&mut cache, &app, area, cell_size);
+        assert_eq!(cache.computations, 1);
+        assert_eq!(
+            app.workspaces[0].test_runtimes[&left].current_size(),
+            (8, 20)
+        );
+        assert!(app.workspaces[0].test_runtimes[&right]
+            .pixel_size()
+            .is_some());
+
+        app.direct_attach_resize_locks.remove(&left_terminal);
+        resize(&mut cache, &app, area, cell_size);
+        let runtime = &app.workspaces[0].test_runtimes[&left];
+        assert_eq!(runtime.current_size(), before);
+        assert_eq!(cache.computations, 1);
+        let _ = runtime.test_process_pty_bytes(b"\x1b[?1049h");
+        resize(&mut cache, &app, area, cell_size);
+        assert_eq!(
+            app.workspaces[0].test_runtimes[&left].current_size(),
+            (before.0, before.1 + 1)
+        );
+        assert_eq!(cache.computations, 1);
+
+        app.workspaces[0].tabs[0].layout.set_ratio_at(&[], 0.65);
+        resize(&mut cache, &app, area, cell_size);
+        assert_eq!(cache.computations, 2);
+        app.pane_gaps = !app.pane_gaps;
+        resize(&mut cache, &app, area, cell_size);
+        assert_eq!(cache.computations, 3);
+        area.width += 1;
+        resize(&mut cache, &app, area, cell_size);
+        assert_eq!(cache.computations, 4);
+        app.workspaces[0].tabs[0].zoomed = true;
+        resize(&mut cache, &app, area, cell_size);
+        assert_eq!(cache.computations, 5);
+        app.workspaces[0].tabs[0].layout.focus_pane(left);
+        resize(&mut cache, &app, area, cell_size);
+        assert_eq!(cache.computations, 6);
     }
 
     #[test]

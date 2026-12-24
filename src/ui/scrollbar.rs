@@ -189,10 +189,10 @@ pub(super) fn render_pane_scrollbar(
     info: &PaneInfo,
     rt: &crate::terminal::TerminalRuntime,
 ) {
-    let Some(metrics) = rt.scroll_metrics() else {
+    let Some(track) = pane_scrollbar_rect(info) else {
         return;
     };
-    let Some(track) = pane_scrollbar_rect(info) else {
+    let Some(metrics) = rt.scroll_metrics() else {
         return;
     };
     render_pane_scrollbar_buffer(

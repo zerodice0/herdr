@@ -272,3 +272,121 @@ verification:
 (cd vendor/libghostty-vt && zig build test-lib-vt -Dtest-filter='cursorAbsolute keeps the hyperlink when style migration splits the page')
 just maintenance-test
 ```
+
+## 0010 carry managed capacity across output pages
+
+status: active
+
+patch: `vendor/patches/libghostty-vt/0010-carry-managed-page-capacity.patch`
+
+herdr issue: none; found while profiling sustained OSC 8 output
+
+upstream discussion: none
+
+upstream pr: none; the clone cache follows upstream
+`4ef44bc84`
+
+vendored base: `44f2a44df7e8c4a0c6df3f7d872ef3d7ead88e51`
+
+local files:
+
+- `vendor/libghostty-vt/src/terminal/PageList.zig`
+- `vendor/libghostty-vt/src/terminal/Terminal.zig`
+- `vendor/libghostty-vt/src/terminal/hash_map.zig`
+- `vendor/libghostty-vt/src/terminal/hyperlink.zig`
+- `vendor/libghostty-vt/src/terminal/page.zig`
+
+reason: Sustained linked output exhausted the default managed capacity of every
+new page, and each time the page was rebuilt with its rows cloned. A new page
+now starts with a bounded capacity based on what the preceding page used, and
+cloning rows reuses the last mapped link.
+
+remove when: the vendored source avoids repeated page growth for sustained
+linked output and both tests below pass without this patch.
+
+verification:
+
+```sh
+(cd vendor/libghostty-vt && zig build test-lib-vt -Dtest-filter='consecutive linked pages carry capacity')
+(cd vendor/libghostty-vt && zig build test-lib-vt -Dtest-filter='link clone cache matches uncached')
+just maintenance-test
+```
+
+## 0011 reuse compressed pages during column resize
+
+status: active
+
+patch: `vendor/patches/libghostty-vt/0011-reuse-compressed-pages-during-resize.patch`
+
+herdr issue: none; found while profiling window and split drags with long scrollback
+
+upstream discussion: none
+
+upstream pr: none; page reuse is adapted from upstream
+`06546f264`, `a36396e02`, `0aa22921c` and `cc975a401`
+
+vendored base: `44f2a44df7e8c4a0c6df3f7d872ef3d7ead88e51`
+
+local files:
+
+- `vendor/libghostty-vt/include/ghostty/vt/terminal.h`
+- `vendor/libghostty-vt/src/lib_vt.zig`
+- `vendor/libghostty-vt/src/terminal/PageList.zig`
+- `vendor/libghostty-vt/src/terminal/Terminal.zig`
+- `vendor/libghostty-vt/src/terminal/c/main.zig`
+- `vendor/libghostty-vt/src/terminal/c/terminal.zig`
+- `vendor/libghostty-vt/src/terminal/compress/Page.zig`
+- `vendor/libghostty-vt/src/terminal/page.zig`
+
+reason: Every width change decompressed and rewrote the whole scrollback.
+Pages whose rows do not change now move as they are, compressed or not.
+`ghostty_terminal_resize_preserves_bottom_text` tells Herdr when a resize
+cannot blank the bottom of the screen, so it need not format recent history
+before each step.
+
+remove when: the vendored source moves unchanged pages during reflow, offers
+an equivalent of the query above, and the tests below pass without this patch.
+
+verification:
+
+```sh
+(cd vendor/libghostty-vt && zig build test-lib-vt -Dtest-filter=PageList -Dtest-filter='Terminal: resize' -Dtest-filter=compress)
+just test-one dirty_patch_after_resize_carries_exact_metrics
+just test-one hidden_resize_schedules_another_compression_pass
+just maintenance-test
+```
+
+## 0012 batch render-state row style queries
+
+status: active
+
+patch: `vendor/patches/libghostty-vt/0012-batch-render-row-styles.patch`
+
+herdr issue: none; found while profiling tab switches
+
+upstream discussion: none
+
+upstream pr: none
+
+vendored base: `44f2a44df7e8c4a0c6df3f7d872ef3d7ead88e51`
+
+local files:
+
+- `vendor/libghostty-vt/include/ghostty/vt/render.h`
+- `vendor/libghostty-vt/src/lib_vt.zig`
+- `vendor/libghostty-vt/src/terminal/c/main.zig`
+- `vendor/libghostty-vt/src/terminal/c/render.zig`
+
+reason: Read the styles of selected columns in one call, without moving the
+cell iterator or changing the existing ABI.
+
+remove when: upstream offers an equivalent bulk style query and the tests
+below pass without this patch.
+
+verification:
+
+```sh
+just test-one bulk_row_render_matches_per_cell_for_randomized_styles_and_symbols
+just test-one blank_row_render_uses_only_row_ffi_calls
+just maintenance-test
+```

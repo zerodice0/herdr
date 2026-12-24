@@ -387,14 +387,20 @@ impl AppState {
     pub fn switch_workspace(&mut self, idx: usize) {
         if idx < self.workspaces.len() {
             let previous_focus = self.current_pane_focus_target();
+            let workspace_changed = self.active != Some(idx);
             self.active = Some(idx);
             self.selected = idx;
             let workspace_id = self.workspaces[idx].id.clone();
             crate::logging::workspace_focused(&workspace_id);
             self.mark_session_dirty();
+            if !workspace_changed {
+                self.mark_active_tab_seen();
+            }
             if let Some(ws) = self.workspaces.get_mut(idx) {
                 let active_tab = ws.active_tab;
-                ws.switch_tab(active_tab);
+                if workspace_changed {
+                    ws.switch_tab(active_tab);
+                }
                 let tab_id =
                     public_tab_id_for_index(ws, active_tab).unwrap_or_else(|| workspace_id.clone());
                 crate::logging::tab_focused(&workspace_id, &tab_id);
@@ -424,12 +430,14 @@ impl AppState {
             crate::logging::workspace_focused(&workspace_id);
         }
         self.mark_session_dirty();
-        if let Some(ws) = self.workspaces.get_mut(ws_idx) {
-            ws.switch_tab(tab_idx);
-            let tab_id =
-                public_tab_id_for_index(ws, tab_idx).unwrap_or_else(|| workspace_id.clone());
-            crate::logging::tab_focused(&workspace_id, &tab_id);
+        if workspace_changed || self.workspaces[ws_idx].active_tab != tab_idx {
+            self.workspaces[ws_idx].switch_tab(tab_idx);
+        } else {
+            self.mark_active_tab_seen();
         }
+        let tab_id = public_tab_id_for_index(&self.workspaces[ws_idx], tab_idx)
+            .unwrap_or_else(|| workspace_id.clone());
+        crate::logging::tab_focused(&workspace_id, &tab_id);
         self.record_pane_focus_after_navigation(previous_focus);
         true
     }
@@ -468,6 +476,10 @@ impl AppState {
                 pane.seen = true;
                 changed = true;
             }
+        }
+        if changed {
+            self.pane_status_revision
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         changed
     }

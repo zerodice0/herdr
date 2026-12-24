@@ -2715,7 +2715,7 @@ fn navigator_uses_machine_parents_only_for_federated_clients() {
         render::client_navigator_rows(&state.endpoints, &state.active_endpoint_id, navigator);
     let machines = rows
         .iter()
-        .filter(|row| matches!(row.target, ClientNavigatorTarget::Machine { .. }))
+        .filter(|row| matches!(row.target.as_ref(), ClientNavigatorTarget::Machine { .. }))
         .collect::<Vec<_>>();
     assert_eq!(
         machines
@@ -2725,10 +2725,10 @@ fn navigator_uses_machine_parents_only_for_federated_clients() {
         vec!["Local", "Build"]
     );
     assert!(rows.iter().all(|row| {
-        matches!(row.target, ClientNavigatorTarget::Machine { .. })
+        matches!(row.target.as_ref(), ClientNavigatorTarget::Machine { .. })
             || (!row.label.contains("Local ·") && !row.label.contains("Build ·"))
     }));
-    assert!(rows.iter().all(|row| match row.target {
+    assert!(rows.iter().all(|row| match row.target.as_ref() {
         ClientNavigatorTarget::Machine { .. } => row.depth == 0 && row.status.is_none(),
         ClientNavigatorTarget::Workspace { .. } => row.depth == 1 && row.status.is_none(),
         ClientNavigatorTarget::Pane { .. } => row.depth == 2 && row.status.is_some(),
@@ -2737,7 +2737,7 @@ fn navigator_uses_machine_parents_only_for_federated_clients() {
 
     let frame = state.compose(106, 30).expect("federated navigator");
     for (rect, target) in &state.hits.navigator_rows {
-        let expected = match target {
+        let expected = match target.as_ref() {
             ClientNavigatorTarget::Machine { .. } => " ",
             ClientNavigatorTarget::Workspace { .. } => "   ",
             ClientNavigatorTarget::Pane { .. } => "   └─ ",
@@ -2775,8 +2775,8 @@ fn navigator_uses_machine_parents_only_for_federated_clients() {
         render::client_navigator_rows(&local.endpoints, &local.active_endpoint_id, navigator);
     assert!(rows
         .iter()
-        .all(|row| !matches!(row.target, ClientNavigatorTarget::Machine { .. })));
-    assert!(rows.iter().all(|row| match row.target {
+        .all(|row| !matches!(row.target.as_ref(), ClientNavigatorTarget::Machine { .. })));
+    assert!(rows.iter().all(|row| match row.target.as_ref() {
         ClientNavigatorTarget::Workspace { .. } => row.depth == 0,
         ClientNavigatorTarget::Pane { .. } => row.depth == 1,
         ClientNavigatorTarget::Machine { .. } => false,
@@ -2804,12 +2804,12 @@ fn navigator_keeps_saved_machine_visible_before_metadata_arrives() {
 
     assert!(rows.iter().any(|row| {
         matches!(
-            &row.target,
+            row.target.as_ref(),
             ClientNavigatorTarget::Machine { endpoint_id: target } if target == &endpoint_id
         ) && row.label == "Build"
             && row.stale
     }));
-    assert!(!rows.iter().any(|row| match &row.target {
+    assert!(!rows.iter().any(|row| match row.target.as_ref() {
         ClientNavigatorTarget::Machine { .. } => false,
         ClientNavigatorTarget::Workspace {
             endpoint_id: target,
@@ -2835,7 +2835,7 @@ fn navigator_machine_selection_opens_its_remembered_view() {
             .into_iter()
             .find(|row| {
                 matches!(
-                    &row.target,
+                    row.target.as_ref(),
                     ClientNavigatorTarget::Machine { endpoint_id: target } if target == &endpoint_id
                 )
             })
@@ -2872,7 +2872,7 @@ fn navigator_foreign_pane_selection_activates_its_endpoint() {
             .iter()
             .find(|row| {
                 matches!(
-                    &row.target,
+                    row.target.as_ref(),
                     ClientNavigatorTarget::Pane {
                         endpoint_id: target_endpoint,
                         pane_id,
@@ -3008,7 +3008,7 @@ fn cached_offline_navigator_and_mobile_targets_are_dimmed_and_disabled() {
             .iter()
             .find(|row| {
                 matches!(
-                    &row.target,
+                    row.target.as_ref(),
                     ClientNavigatorTarget::Machine { endpoint_id: target } if target == &endpoint_id
                 )
             })
@@ -3018,7 +3018,7 @@ fn cached_offline_navigator_and_mobile_targets_are_dimmed_and_disabled() {
             .iter()
             .find(|row| {
                 matches!(
-                    &row.target,
+                    row.target.as_ref(),
                     ClientNavigatorTarget::Pane {
                         endpoint_id: target_endpoint,
                         pane_id,
@@ -3180,8 +3180,8 @@ fn navigator_workspace_arrows_cross_machine_headings_without_activating_them() {
             panic!("navigator");
         };
         assert_eq!(
-            navigator.selected,
-            Some(ClientNavigatorTarget::Pane {
+            navigator.selected.as_deref(),
+            Some(&ClientNavigatorTarget::Pane {
                 endpoint_id: expected_endpoint,
                 pane_id: "pane_1".into(),
             })
@@ -3202,7 +3202,7 @@ fn navigator_foreign_workspace_heading_keeps_the_workspace_target() {
             .iter()
             .find(|row| {
                 matches!(
-                    &row.target,
+                    row.target.as_ref(),
                     ClientNavigatorTarget::Workspace {
                         endpoint_id: target_endpoint,
                         workspace_id,

@@ -87,15 +87,15 @@ fn row_fits(row: &PaneSurfacePatchRow, width: u16, height: u16) -> bool {
 }
 
 /// Applies one validated scroll to a `width`-wide row-major grid.
-fn apply_scroll(cells: &mut [CellData], width: u16, scroll: &SurfaceScroll) {
+pub(crate) fn apply_scroll(cells: &mut [CellData], width: u16, scroll: &SurfaceScroll) {
     let rect = scroll.rect;
     let stride = usize::from(width);
     let row_start = |y: usize| (usize::from(rect.y) + y) * stride + usize::from(rect.x);
+    let width = usize::from(rect.width);
     for_each_swap(usize::from(rect.height), scroll.shift, |a, b| {
-        let (a, b) = (row_start(a), row_start(b));
-        for x in 0..usize::from(rect.width) {
-            cells.swap(a + x, b + x);
-        }
+        let (a, b) = (row_start(a.min(b)), row_start(a.max(b)));
+        let (before, after) = cells.split_at_mut(b);
+        before[a..a + width].swap_with_slice(&mut after[..width]);
     });
 }
 
@@ -321,21 +321,70 @@ pub(crate) fn message(last: &PaneSurfaceFrame, patch: &PaneSurfacePatch) -> Opti
         panes: patch.panes.clone(),
         cursor: patch.cursor.clone(),
     });
+    encode(&scrolls, &inner)
+}
+
+/// Encodes a known shift directly. The caller has already collected the rows
+/// entering each region, so there is nothing to infer from cell fingerprints.
+pub(crate) fn known_message(
+    scrolls: &[SurfaceScroll],
+    inner: &ServerMessage,
+) -> Option<ServerMessage> {
+    if scrolls.len() > MAX_SCROLLS {
+        return None;
+    }
+    encode(scrolls, inner)
+}
+
+fn encode(scrolls: &[SurfaceScroll], inner: &ServerMessage) -> Option<ServerMessage> {
     let mut bytes = Vec::with_capacity(1 + scrolls.len() * SCROLL_BYTES);
     bytes.push(scrolls.len() as u8);
-    for scroll in &scrolls {
+    for scroll in scrolls {
         let rect = scroll.rect;
         for value in [rect.x, rect.y, rect.width, rect.height] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         bytes.extend_from_slice(&scroll.shift.to_le_bytes());
     }
-    super::write_message(&mut bytes, &inner).ok()?;
+    super::write_message(&mut bytes, inner).ok()?;
     let message = ServerMessage::EndpointControl {
         kind: MESSAGE_KIND.into(),
         data: STANDARD_NO_PAD.encode(bytes),
     };
     (encoded_size(&message)? <= MAX_FRAME_SIZE).then_some(message)
+}
+
+/// Adds just the overlapping rows to an ordinary patch for peers without the codec.
+/// The exposed rows are already present in `patch` and are not copied again.
+pub(crate) fn expand_known(
+    frame: &FrameData,
+    scrolls: &[SurfaceScroll],
+    patch: &mut PaneSurfacePatch,
+) {
+    for scroll in scrolls {
+        let rect = scroll.rect;
+        for y in 0..rect.height {
+            let source = i32::from(y) + i32::from(scroll.shift);
+            if !(0..i32::from(rect.height)).contains(&source) {
+                continue;
+            }
+            let start = (usize::from(rect.y) + source as usize) * usize::from(frame.width)
+                + usize::from(rect.x);
+            patch.rows.push(PaneSurfacePatchRow {
+                x: rect.x,
+                y: rect.y + y,
+                cells: frame.cells[start..start + usize::from(rect.width)].to_vec(),
+            });
+        }
+    }
+}
+
+pub(crate) fn known_scrolls_fit(frame: &FrameData, scrolls: &[SurfaceScroll]) -> bool {
+    frame.cells.len() == usize::from(frame.width) * usize::from(frame.height)
+        && scrolls
+            .iter()
+            .all(|scroll| scroll_fits(scroll, frame.width, frame.height))
+        && scrolls_disjoint(scrolls)
 }
 
 /// Decodes one scroll message. Geometry is validated against the receiver's

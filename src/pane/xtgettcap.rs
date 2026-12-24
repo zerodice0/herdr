@@ -40,8 +40,7 @@ enum C1XtgettcapTrackerState {
 
 impl C1XtgettcapQueryTracker {
     pub(super) fn observe_if(&mut self, interest: OutputInterest, bytes: &[u8]) {
-        let concerned = interest.strings
-            || interest.raw_c1
+        let concerned = interest.xtgettcap
             || self.native_dcs_pending
             || self.state != C1XtgettcapTrackerState::Ground;
         // No response can end in the tail, so its shifted offsets are never reported.

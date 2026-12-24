@@ -2083,6 +2083,10 @@ GHOSTTY_API GhosttyResult ghostty_terminal_resize(GhosttyTerminal terminal,
                                       uint32_t cell_width_px,
                                       uint32_t cell_height_px);
 
+/** A conservative check that the resize cannot empty the bottom text. */
+GHOSTTY_API bool ghostty_terminal_resize_preserves_bottom_text(
+    GhosttyTerminal terminal, uint16_t cols, uint16_t rows);
+
 /**
  * Set an option on the terminal.
  *

@@ -1,6 +1,196 @@
 use super::*;
 
+use crate::protocol::endpoint::EndpointAgentCompletions;
+use crate::server::client_shell::{ShellProjection, SnapshotBytes};
+
+fn append_control_frame(framed: &mut Vec<u8>, message: &ServerMessage) -> io::Result<()> {
+    let start = framed.len();
+    protocol::write_message(framed, message).map_err(io::Error::other)?;
+    let claimed = framed.len() - start - 4;
+    if claimed > MAX_FRAME_SIZE {
+        return Err(io::Error::other(protocol::FramingError::Oversized {
+            claimed,
+            max: MAX_FRAME_SIZE,
+        }));
+    }
+    Ok(())
+}
+
+struct ShellStateWire {
+    snapshot: SnapshotBytes,
+    completions: Arc<EndpointAgentCompletions>,
+    includes_view: bool,
+    framed: Arc<Vec<u8>>,
+}
+
+fn shell_state_update<'a>(
+    app: &app::App,
+    projection: &mut ShellProjection,
+    client: &ClientConnection,
+    diagnostic: Option<&str>,
+    wires: &'a mut Vec<ShellStateWire>,
+) -> io::Result<Option<&'a ShellStateWire>> {
+    let candidate = projection
+        .wire(app, diagnostic, client.shell_location.as_ref())
+        .map_err(io::Error::other)?;
+    let completions = projection.completions();
+    let view = app.state.agent_view_override.as_ref();
+    if client
+        .shell_snapshot
+        .as_ref()
+        .is_some_and(|prev| candidate.same(prev))
+        && client
+            .shell_agent_completions
+            .as_ref()
+            .is_some_and(|prev| prev.completions == completions.completions)
+        && client.shell_agent_view.as_ref() == view
+    {
+        return Ok(None);
+    }
+    let revision = client.shell_projection_revision.saturating_add(1);
+    let includes_view = view.is_some() || client.shell_agent_view.is_some();
+    let index = if let Some(index) = wires.iter().position(|wire| {
+        wire.completions.revision == revision
+            && wire.includes_view == includes_view
+            && wire.snapshot.same(&candidate)
+    }) {
+        index
+    } else {
+        let mut completions = completions.clone();
+        completions.revision = revision;
+        let mut framed = Vec::new();
+        if includes_view {
+            let message = protocol::endpoint::agent_view_projection_message(
+                &completions.boot_id,
+                revision,
+                view,
+            )
+            .map_err(io::Error::other)?;
+            append_control_frame(&mut framed, &message)?;
+        }
+        let message = protocol::endpoint::agent_completions_message(&completions)
+            .map_err(io::Error::other)?;
+        append_control_frame(&mut framed, &message)?;
+        append_control_frame(&mut framed, &candidate.message(revision))?;
+        wires.push(ShellStateWire {
+            snapshot: candidate,
+            completions: Arc::new(completions),
+            includes_view,
+            framed: Arc::new(framed),
+        });
+        wires.len() - 1
+    };
+    Ok(Some(&wires[index]))
+}
+
+fn publish_shell_state(
+    client: &mut ClientConnection,
+    wire: &ShellStateWire,
+    view: Option<&api::schema::AgentViewSetParams>,
+) -> bool {
+    let Some(writer) = client.writer.as_ref() else {
+        return false;
+    };
+    if writer.control.send_state(Arc::clone(&wire.framed)).is_err() {
+        return false;
+    }
+    client.shell_snapshot = Some(wire.snapshot.clone());
+    client.shell_agent_completions = Some(Arc::clone(&wire.completions));
+    client.shell_agent_view = view.cloned();
+    client.shell_projection_revision = wire.completions.revision;
+    true
+}
+
 impl HeadlessServer {
+    pub(super) fn stream_pane_metadata(&mut self, panes: &HashSet<crate::layout::PaneId>) -> bool {
+        let Some(projection) = self.shell_projection.as_mut() else {
+            return false;
+        };
+        if self.app.state.popup_pane.is_some() {
+            return false;
+        }
+        for &pane in panes {
+            if !projection.refresh_dirty_pane(&self.app, pane) {
+                return false;
+            }
+        }
+
+        let mut wires = Vec::new();
+        let view = self.app.state.agent_view_override.as_ref();
+        let mut broken = Vec::new();
+        let mut needs_full = false;
+        for (&client_id, client) in &mut self.clients {
+            if !client.is_shell_client() || client.writer.is_none() {
+                continue;
+            }
+            if !projection.has_prepared_location(client.shell_location.as_ref()) {
+                needs_full = true;
+                continue;
+            }
+            let diagnostic = if client.shell_uses_endpoint_keybindings {
+                self.server_config_diagnostic.as_deref()
+            } else {
+                self.server_config_diagnostic_without_keybindings.as_deref()
+            };
+            let wire =
+                match shell_state_update(&self.app, projection, client, diagnostic, &mut wires) {
+                    Ok(None) => continue,
+                    Ok(Some(wire)) => wire,
+                    Err(err) => {
+                        warn!(client_id, err = %err, "failed to encode endpoint shell state");
+                        broken.push(client_id);
+                        continue;
+                    }
+                };
+            let pending_surface = if client.shell_surface_active {
+                if client.deferred_render() != DeferredRender::None
+                    || self.native_graphics.is_pending(client_id)
+                {
+                    needs_full = true;
+                    continue;
+                }
+                let revision = wire.completions.revision;
+                let Some(surface) = client
+                    .render_state
+                    .prepare_metadata_projection(&self.client_shell_boot_id, revision)
+                else {
+                    needs_full = true;
+                    continue;
+                };
+                match Self::frame_server_message(surface.message()) {
+                    Ok(encoded) => Some((surface, encoded)),
+                    Err(_) => {
+                        needs_full = true;
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            if !publish_shell_state(client, wire, view) {
+                broken.push(client_id);
+                continue;
+            }
+            if let Some((surface, encoded)) = pending_surface {
+                let Some(writer) = client.writer.as_ref() else {
+                    continue;
+                };
+                match writer.render.try_send(encoded) {
+                    Ok(()) => client.render_state.commit_sent_frame(surface),
+                    Err(std::sync::mpsc::TrySendError::Full(_)) => client.defer_full_render(),
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => broken.push(client_id),
+                }
+            }
+        }
+        for client_id in broken {
+            self.remove_client_and_resize_if_needed(client_id);
+        }
+        if !needs_full {
+            crate::render_prof::event("metadata_render.invoke");
+        }
+        !needs_full
+    }
+
     pub(super) fn note_interactive_input(&mut self, pane_id: crate::layout::PaneId, now: Instant) {
         self.interactive_input_deadlines
             .retain(|_, deadline| *deadline > now);
@@ -299,126 +489,115 @@ impl HeadlessServer {
         }
     }
 
-    pub(super) fn has_pending_presentation_work(
-        &self,
-        needs_full_render: bool,
-        needs_graphics_render: bool,
-    ) -> bool {
-        needs_full_render || needs_graphics_render || self.app.render_dirty.has_immediate_work()
+    pub(super) fn has_pending_presentation_work(&self, needs_full_render: bool) -> bool {
+        needs_full_render || self.app.render_dirty.is_pending()
     }
 
     pub(super) fn sync_immediate_pty_sources(&self) {
         self.app
             .render_dirty
-            .set_immediate_pty_sources(self.panes_visible_to_render_targets());
+            .set_pty_render_targets(self.pty_render_targets());
     }
 
-    fn panes_visible_to_render_targets(&self) -> HashSet<crate::layout::PaneId> {
-        let (has_app_target, direct_terminal_targets) = self.pty_render_targets();
-        let mut pane_ids = HashSet::new();
-        if has_app_target {
-            for (&client_id, client) in &self.clients {
-                if !client.is_active_shell_client() || client.writer.is_none() {
-                    continue;
-                }
-                let Some(target) = self.shell_target_for_client(client_id) else {
-                    continue;
-                };
-                let Some(tab) = self
-                    .app
-                    .state
-                    .workspaces
-                    .get(target.workspace_index)
-                    .and_then(|workspace| workspace.tabs.get(target.tab_index))
-                else {
-                    continue;
-                };
-                if tab.zoomed {
-                    pane_ids.insert(tab.layout.focused());
-                } else {
-                    pane_ids.extend(tab.layout.pane_ids());
-                }
-                if self.popup_owner_tab_id == self.shell_tab_id_for_client(client_id) {
-                    if let Some(popup) = &self.app.state.popup_pane {
-                        pane_ids.insert(popup.pane_id);
-                    }
-                }
-            }
-        }
-        if !direct_terminal_targets.is_empty() {
-            for workspace in &self.app.state.workspaces {
-                for tab in &workspace.tabs {
-                    pane_ids.extend(tab.panes.iter().filter_map(|(&pane_id, pane)| {
-                        direct_terminal_targets
-                            .contains(pane.attached_terminal_id.as_str())
-                            .then_some(pane_id)
-                    }));
-                }
-            }
-            if let Some(popup) = &self.app.state.popup_pane {
-                if direct_terminal_targets.contains(popup.terminal_id.as_str()) {
-                    pane_ids.insert(popup.pane_id);
-                }
-            }
-        }
-        pane_ids
-    }
-
-    fn pty_render_targets(&self) -> (bool, HashSet<&str>) {
-        let mut has_app_target = false;
+    fn pty_render_targets(&self) -> HashMap<crate::layout::PaneId, bool> {
+        let mut targets = HashMap::new();
         let mut direct_terminal_targets = HashSet::new();
-        for client in self
-            .clients
-            .values()
-            .filter(|client| client.writer.is_some())
-        {
+        let popup = self.app.state.popup_pane.as_ref();
+        let mut add_pane = |pane_id, terminal_id: Option<&crate::terminal::TerminalId>| {
+            targets.entry(pane_id).or_insert(false);
+            if let Some(source) = terminal_id
+                .and_then(|id| self.app.terminal_runtimes.get(id))
+                .map(crate::terminal::TerminalRuntime::source_pane_id)
+                .filter(|source| *source != pane_id)
+            {
+                targets.insert(source, true);
+            }
+        };
+        for (&client_id, client) in &self.clients {
+            if client.writer.is_none() {
+                continue;
+            }
             match &client.mode {
                 ClientConnectionMode::ClientShell if client.shell_surface_active => {
-                    has_app_target = true;
+                    let Some(target) = self.shell_target_for_client(client_id) else {
+                        continue;
+                    };
+                    let Some(tab) = self
+                        .app
+                        .state
+                        .workspaces
+                        .get(target.workspace_index)
+                        .and_then(|workspace| workspace.tabs.get(target.tab_index))
+                    else {
+                        continue;
+                    };
+                    let (cols, rows) = client.terminal_size;
+                    let area = Rect::new(0, 0, cols, rows);
+                    if tab.zoomed {
+                        let pane_id = tab.layout.focused();
+                        add_pane(pane_id, tab.terminal_id(pane_id));
+                    } else {
+                        for pane in tab.layout.panes(area) {
+                            if !pane.rect.is_empty() {
+                                add_pane(pane.id, tab.terminal_id(pane.id));
+                            }
+                        }
+                    }
+                    if let Some(popup) = popup.filter(|_| {
+                        self.popup_owner_tab_id == self.shell_tab_id_for_client(client_id)
+                            && crate::ui::popup_pane_rects(&self.app.state, area).is_some()
+                    }) {
+                        add_pane(popup.pane_id, Some(&popup.terminal_id));
+                    }
                 }
-                ClientConnectionMode::ClientShell => {}
                 ClientConnectionMode::TerminalAttach { terminal_id }
                 | ClientConnectionMode::TerminalObserve { terminal_id } => {
                     direct_terminal_targets.insert(terminal_id.as_str());
                 }
-                ClientConnectionMode::TerminalPending => {}
+                ClientConnectionMode::ClientShell | ClientConnectionMode::TerminalPending => {}
             }
         }
-        (has_app_target, direct_terminal_targets)
+        if !direct_terminal_targets.is_empty() {
+            for (&pane_id, pane) in self
+                .app
+                .state
+                .workspaces
+                .iter()
+                .flat_map(|workspace| workspace.tabs.iter().flat_map(|tab| &tab.panes))
+            {
+                if direct_terminal_targets.contains(pane.attached_terminal_id.as_str()) {
+                    add_pane(pane_id, Some(&pane.attached_terminal_id));
+                }
+            }
+            if let Some(popup) =
+                popup.filter(|popup| direct_terminal_targets.contains(popup.terminal_id.as_str()))
+            {
+                add_pane(popup.pane_id, Some(&popup.terminal_id));
+            }
+            // A direct client can keep a terminal visible after its layout pane is
+            // gone. Its PTY still publishes using the original pane ID.
+            for terminal_id in direct_terminal_targets {
+                if let Some(runtime) = self
+                    .app
+                    .state
+                    .terminals
+                    .get(terminal_id)
+                    .and_then(|terminal| self.app.terminal_runtimes.get(&terminal.id))
+                {
+                    targets.entry(runtime.source_pane_id()).or_insert(false);
+                }
+            }
+        }
+        targets
     }
 
+    #[cfg(test)]
     pub(super) fn pty_sources_visible_to_any_render_target(
         &self,
         sources: &HashSet<crate::layout::PaneId>,
     ) -> bool {
-        let (has_app_target, direct_terminal_targets) = self.pty_render_targets();
-        if !has_app_target && direct_terminal_targets.is_empty() {
-            return false;
-        }
-        if !self.panes_visible_to_render_targets().is_disjoint(sources) {
-            return true;
-        }
-
-        // A source that no longer belongs to any tab counts as visible. Walk the
-        // panes once instead of searching every tab for each source.
-        let popup = self
-            .app
-            .state
-            .popup_pane
-            .as_ref()
-            .map(|popup| popup.pane_id);
-        let known = self
-            .app
-            .state
-            .workspaces
-            .iter()
-            .flat_map(|workspace| &workspace.tabs)
-            .flat_map(|tab| tab.panes.keys().copied())
-            .filter(|pane_id| Some(*pane_id) != popup)
-            .chain(popup)
-            .filter(|pane_id| sources.contains(pane_id))
-            .count();
-        known < sources.len()
+        let targets = self.pty_render_targets();
+        sources.iter().any(|pane_id| targets.contains_key(pane_id))
     }
 
     pub(super) fn render_and_stream(&mut self) {
@@ -536,8 +715,24 @@ impl HeadlessServer {
             }
         }
 
+        use crate::server::client_shell::{
+            render_surface_text, SurfaceRenderDeferred, SurfaceRenderTarget,
+        };
+
         let mut broken_clients: Vec<u64> = Vec::new();
-        let mut shell_projection = None;
+        let mut shell_projection_refreshed = false;
+        let mut shell_snapshot_wires = Vec::new();
+        let mut shell_texts = Vec::new();
+        let mut shell_clients_left = render_targets
+            .iter()
+            .filter(|(id, _, _, _, mode)| {
+                matches!(mode, ClientConnectionMode::ClientShell)
+                    && self
+                        .clients
+                        .get(id)
+                        .is_some_and(|client| client.shell_surface_active)
+            })
+            .count();
         for (client_id, (cols, rows), cell_size, _is_foreground, mode) in render_targets {
             #[cfg(unix)]
             if matches!(mode, ClientConnectionMode::TerminalObserve { .. })
@@ -550,58 +745,66 @@ impl HeadlessServer {
                 continue;
             }
             let area = Rect::new(0, 0, cols, rows);
-            let shell_target = self.shell_target_for_client(client_id);
-            let shell_tab_id = self.shell_tab_id_for_client(client_id);
-            let shell_shows_popup = shell_tab_id.as_deref() == self.popup_owner_tab_id.as_deref();
-            let shell_graphics_delivery = self
-                .clients
-                .get(&client_id)
-                .map(|client| client.shell_graphics_delivery.clone())
-                .unwrap_or_default();
-            let shell_render = if matches!(mode, ClientConnectionMode::ClientShell)
-                && self
-                    .clients
-                    .get(&client_id)
-                    .is_some_and(|client| client.shell_surface_active)
-            {
-                let render_started = crate::render_prof::timer();
-                let render_cell_size = if cell_size.is_known() {
-                    cell_size
-                } else {
-                    crate::kitty_graphics::HostCellSize::default()
-                };
-                let result = render_client_shell_pane_surface(
-                    &mut self.app,
-                    shell_target,
+            let mut surface_parts = None;
+            if let Some(client) = self.clients.get(&client_id).filter(|client| {
+                matches!(mode, ClientConnectionMode::ClientShell) && client.shell_surface_active
+            }) {
+                shell_clients_left -= 1;
+                let request = SurfaceRenderTarget {
+                    target: self.shell_target_for_client(client_id),
                     area,
-                    false,
-                    shell_shows_popup,
-                    render_cell_size,
-                    &shell_graphics_delivery,
-                    client_id,
-                );
-                crate::render_prof::duration_since(
-                    "full_render.render_tab_surface_virtual",
-                    render_started,
-                );
+                    show_popup: self.shell_tab_id_for_client(client_id).as_deref()
+                        == self.popup_owner_tab_id.as_deref(),
+                    cell_size: if cell_size.is_known() {
+                        cell_size
+                    } else {
+                        Default::default()
+                    },
+                };
+                let index = shell_texts
+                    .iter()
+                    .position(|(key, _)| *key == request)
+                    .unwrap_or_else(|| {
+                        let started = crate::render_prof::timer();
+                        let text = render_surface_text(
+                            &self.app,
+                            request,
+                            false,
+                            client.render_state.surface_cell_baseline(),
+                        );
+                        crate::render_prof::duration_since(
+                            "full_render.render_tab_surface_virtual",
+                            started,
+                        );
+                        shell_texts.push((request, text));
+                        shell_texts.len() - 1
+                    });
+                let result = shell_texts[index]
+                    .1
+                    .as_ref()
+                    .map_err(|err| *err)
+                    .and_then(|text| {
+                        text.graphics(
+                            &self.app,
+                            request.cell_size,
+                            &client.shell_graphics_delivery,
+                            client_id,
+                        )
+                        .map(|(graphics, delivery, sources)| (index, graphics, delivery, sources))
+                    });
                 match result {
-                    Ok(surface) => Some(surface),
+                    Ok(parts) => surface_parts = Some(parts),
                     Err(reason) => {
                         if let Some(client) = self.clients.get_mut(&client_id) {
                             client.render_state.request_recompute();
                         }
-                        if matches!(
-                            reason,
-                            crate::server::client_shell::SurfaceRenderDeferred::Changed
-                        ) {
+                        if matches!(reason, SurfaceRenderDeferred::Changed) {
                             self.app.render_dirty.request_generic();
                         }
                         continue;
                     }
                 }
-            } else {
-                None
-            };
+            }
             let mut shell_projection_revision = 0;
             if matches!(mode, ClientConnectionMode::ClientShell) {
                 let agent_view = self.app.state.agent_view_override.as_ref();
@@ -613,104 +816,37 @@ impl HeadlessServer {
                 } else {
                     self.server_config_diagnostic_without_keybindings.as_deref()
                 };
-                let (candidate, completions) = shell_projection
-                    .get_or_insert_with(|| {
-                        crate::server::client_shell::ShellProjection::new(
-                            &self.app,
-                            &self.client_shell_boot_id,
-                        )
-                    })
-                    .prepare(
+                if !shell_projection_refreshed {
+                    if let Some(projection) = self.shell_projection.as_mut() {
+                        projection.refresh(&self.app);
+                    }
+                    shell_projection_refreshed = true;
+                }
+                let projection = self.shell_projection.get_or_insert_with(|| {
+                    crate::server::client_shell::ShellProjection::new(
                         &self.app,
-                        client.shell_projection_revision,
-                        config_diagnostic,
-                        client.shell_location.as_ref(),
-                    );
-                if client.shell_snapshot.as_ref() != Some(candidate)
-                    || client.shell_agent_completions.as_ref() != Some(completions)
-                    || client.shell_agent_view.as_ref() != agent_view
-                {
-                    let mut candidate = candidate.clone();
-                    let mut completions = completions.clone();
-                    client.shell_projection_revision =
-                        client.shell_projection_revision.saturating_add(1);
-                    candidate.revision = client.shell_projection_revision;
-                    completions.revision = candidate.revision;
-                    let completion_framed =
-                        match crate::protocol::endpoint::agent_completions_message(&completions)
-                            .map_err(std::io::Error::other)
-                            .and_then(|message| {
-                                Self::frame_server_message(&message).map_err(std::io::Error::other)
-                            }) {
-                            Ok(message) => message,
-                            Err(err) => {
-                                warn!(client_id, err = %err, "failed to frame agent completions");
-                                broken_clients.push(client_id);
-                                continue;
-                            }
-                        };
-                    let projection_message = if agent_view.is_some()
-                        || client.shell_agent_view.is_some()
-                    {
-                        match crate::protocol::endpoint::agent_view_projection_message(
-                            &candidate.boot_id,
-                            candidate.revision,
-                            agent_view,
-                        ) {
-                            Ok(message) => Some(message),
-                            Err(err) => {
-                                warn!(client_id, err = %err, "failed to encode endpoint agent view");
-                                broken_clients.push(client_id);
-                                continue;
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    let snapshot_message =
-                        match crate::protocol::endpoint::snapshot_message(&candidate) {
-                            Ok(message) => message,
-                            Err(err) => {
-                                warn!(client_id, err = %err, "failed to encode endpoint snapshot");
-                                broken_clients.push(client_id);
-                                continue;
-                            }
-                        };
-                    let projection_framed = match projection_message
-                        .as_ref()
-                        .map(Self::frame_server_message)
-                        .transpose()
-                    {
-                        Ok(framed) => framed,
-                        Err(err) => {
-                            warn!(client_id, err = %err, "failed to frame endpoint agent view");
+                        &self.client_shell_boot_id,
+                    )
+                });
+                match shell_state_update(
+                    &self.app,
+                    projection,
+                    client,
+                    config_diagnostic,
+                    &mut shell_snapshot_wires,
+                ) {
+                    Ok(Some(wire)) => {
+                        if !publish_shell_state(client, wire, agent_view) {
                             broken_clients.push(client_id);
                             continue;
                         }
-                    };
-                    let snapshot_framed = match Self::frame_server_message(&snapshot_message) {
-                        Ok(framed) => framed,
-                        Err(err) => {
-                            warn!(client_id, err = %err, "failed to frame endpoint snapshot");
-                            broken_clients.push(client_id);
-                            continue;
-                        }
-                    };
-                    let Some(writer) = client.writer.as_ref() else {
-                        broken_clients.push(client_id);
-                        continue;
-                    };
-                    let mut state_framed = projection_framed.unwrap_or_default();
-                    state_framed.reserve_exact(completion_framed.len() + snapshot_framed.len());
-                    state_framed.extend_from_slice(&completion_framed);
-                    state_framed.extend_from_slice(&snapshot_framed);
-                    if writer.control.send_state(state_framed).is_err() {
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        warn!(client_id, err = %err, "failed to encode endpoint shell state");
                         broken_clients.push(client_id);
                         continue;
                     }
-                    client.shell_snapshot = Some(candidate);
-                    client.shell_agent_completions = Some(completions);
-                    client.shell_agent_view = agent_view.cloned();
                 }
                 shell_projection_revision = client.shell_projection_revision;
                 if !client.shell_surface_active {
@@ -718,28 +854,8 @@ impl HeadlessServer {
                     continue;
                 }
             }
-            let mut surface_parts = None;
             let frame = match mode {
-                ClientConnectionMode::ClientShell => {
-                    let crate::server::client_shell::RenderedPaneSurface {
-                        frame,
-                        panes,
-                        splits,
-                        popup,
-                        graphics,
-                        graphics_delivery: next_graphics_delivery,
-                        graphics_sources,
-                    } = shell_render.expect("active shell surface");
-                    surface_parts = Some((
-                        panes,
-                        splits,
-                        popup,
-                        graphics,
-                        next_graphics_delivery,
-                        graphics_sources,
-                    ));
-                    frame
-                }
+                ClientConnectionMode::ClientShell => None,
                 ClientConnectionMode::TerminalPending => continue,
                 ClientConnectionMode::TerminalAttach { terminal_id }
                 | ClientConnectionMode::TerminalObserve { terminal_id } => {
@@ -792,11 +908,11 @@ impl HeadlessServer {
                         &hyperlinks,
                     );
                     crate::render_prof::duration_since("full_render.frame_build", frame_started);
-                    frame
+                    Some(frame)
                 }
             };
 
-            if let Some((_, _, _, graphics, delivery, sources)) = &mut surface_parts {
+            if let Some((_, graphics, delivery, sources)) = &mut surface_parts {
                 let new_view = self.clients.get(&client_id).is_some_and(|client| {
                     client
                         .render_state
@@ -807,18 +923,15 @@ impl HeadlessServer {
                     self.send_text_before_large_images(client_id, graphics, delivery, sources);
                 }
             }
-            if surface_parts
-                .as_ref()
-                .is_some_and(|(_, _, _, graphics, _, _)| {
-                    self.defer_changed_native_geometry(client_id, graphics)
-                })
-            {
+            if surface_parts.as_ref().is_some_and(|(_, graphics, _, _)| {
+                self.defer_changed_native_geometry(client_id, graphics)
+            }) {
                 continue;
             }
             let mut native_upload =
                 surface_parts
                     .as_mut()
-                    .and_then(|(_, _, _, graphics, delivery, sources)| {
+                    .and_then(|(_, graphics, delivery, sources)| {
                         self.prepare_native_scene(client_id, graphics, delivery, sources)
                     });
             let Some(client) = self.clients.get_mut(&client_id) else {
@@ -828,34 +941,41 @@ impl HeadlessServer {
                 crate::render_prof::event("full_render.writer_missing");
                 continue;
             };
-            let has_graphics = surface_parts
-                .as_ref()
-                .is_some_and(|(_, _, _, graphics, _, _)| {
-                    !graphics.assets.is_empty()
-                        || !graphics.placements.is_empty()
-                        || !graphics.retained_assets.is_empty()
-                });
+            let has_graphics = surface_parts.as_ref().is_some_and(|(_, graphics, _, _)| {
+                !graphics.assets.is_empty()
+                    || !graphics.placements.is_empty()
+                    || !graphics.retained_assets.is_empty()
+            });
             let mut next_shell_graphics_delivery = None;
-            let prepared =
-                if let Some((panes, splits, popup, graphics, delivery, _)) = surface_parts {
-                    next_shell_graphics_delivery = Some(delivery);
-                    client.render_state.prepare_pane_surface_with_file(
-                        protocol::PaneSurfaceFrame {
-                            boot_id: self.client_shell_boot_id.clone(),
-                            projection_revision: shell_projection_revision,
-                            surface_revision: 0,
-                            frame,
-                            panes,
-                            splits,
-                            popup,
-                            graphics,
-                        },
-                        native_upload.is_some(),
-                    )
-                } else {
-                    client.render_state.prepare_frame(frame)
+            let mut next_surface_cells = None;
+            let prepared = if let Some((index, graphics, delivery, _)) = surface_parts {
+                let Ok(text) = &mut shell_texts[index].1 else {
+                    unreachable!("graphics require successfully rendered cells");
                 };
+                next_shell_graphics_delivery = Some(delivery);
+                next_surface_cells = Some(text.cells.clone());
+                client.render_state.prepare_rendered_pane_surface(
+                    &self.client_shell_boot_id,
+                    shell_projection_revision,
+                    text,
+                    graphics,
+                    native_upload.is_some(),
+                    shell_clients_left == 0,
+                )
+            } else {
+                client
+                    .render_state
+                    .prepare_frame(frame.expect("terminal attach frame"))
+            };
+            // No later recipient needs the borrowed grid. Release it before the
+            // sender swaps metadata into its own baseline, avoiding copy-on-write.
+            if shell_clients_left == 0 {
+                shell_texts.clear();
+            }
             let Some(mut prepared) = prepared else {
+                if let Some(cells) = next_surface_cells {
+                    client.render_state.set_surface_cell_cache(cells);
+                }
                 client.clear_deferred_render();
                 crate::render_prof::event("full_render.skip_identical");
                 continue;
@@ -973,6 +1093,9 @@ impl HeadlessServer {
                         client.shell_graphics_delivery = delivery;
                     }
                     client.render_state.commit_sent_frame(prepared);
+                    if let Some(cells) = next_surface_cells {
+                        client.render_state.set_surface_cell_cache(cells);
+                    }
                     if shell_graphics_pending || shell_assets_deferred {
                         client.defer_full_render();
                     } else {

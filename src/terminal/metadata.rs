@@ -306,6 +306,47 @@ impl TerminalState {
         self.effective_presentation_for_state_at(self.state, Instant::now())
     }
 
+    pub(crate) fn presentation_matches(
+        &self,
+        title: Option<&str>,
+        display_agent: Option<&str>,
+        labels: &[(String, String)],
+        now: Instant,
+    ) -> bool {
+        let valid = || self.valid_agent_metadata(now, true);
+        let latest_title = valid()
+            .filter(|metadata| metadata.title.is_some())
+            .max_by_key(|metadata| metadata.title_reported_at)
+            .and_then(|metadata| metadata.title.as_deref());
+        let latest_display_agent = valid()
+            .filter(|metadata| metadata.display_agent.is_some())
+            .max_by_key(|metadata| metadata.display_agent_reported_at)
+            .and_then(|metadata| metadata.display_agent.as_deref());
+        if title != latest_title || display_agent != latest_display_agent {
+            return false;
+        }
+        // Match the last report for each key. max_by_key uses the same last-on-tie
+        // rule as the stable sort followed by collection in effective_presentation.
+        labels.iter().all(|(key, expected)| {
+            valid()
+                .filter_map(|metadata| {
+                    Some((
+                        metadata.state_label_reported_at.get(key)?,
+                        metadata.state_labels.get(key)?,
+                    ))
+                })
+                .max_by_key(|(reported_at, _)| *reported_at)
+                .is_some_and(|(_, value)| value == expected)
+        }) && valid().all(|metadata| {
+            metadata.state_labels.keys().all(|key| {
+                !metadata.state_label_reported_at.contains_key(key)
+                    || labels
+                        .binary_search_by(|(candidate, _)| candidate.cmp(key))
+                        .is_ok()
+            })
+        })
+    }
+
     pub fn next_agent_metadata_expiry(&self) -> Option<Instant> {
         let now = Instant::now();
         self.agent_metadata

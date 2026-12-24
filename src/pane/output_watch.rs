@@ -79,9 +79,13 @@ impl OutputWaitSlot {
     }
 
     pub(crate) fn has_changed(&self) -> bool {
+        self.change_pending().unwrap_or(false)
+    }
+
+    pub(crate) fn change_pending(&self) -> Option<bool> {
         self.waiter()
             .as_ref()
-            .is_some_and(|waiter| *waiter.watch.generation() != waiter.seen)
+            .map(|waiter| *waiter.watch.generation() != waiter.seen)
     }
 
     pub(crate) fn disarm(&self) {

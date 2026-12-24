@@ -875,9 +875,10 @@ fn stream_subscriptions(
 
         // Read before polling so an event pushed meanwhile ends the wait at once.
         let seen_sequence = event_hub.current_sequence();
-        let sample_due = Instant::now() >= next_sample;
+        let now = Instant::now();
+        let sample_due = now >= next_sample;
         if sample_due {
-            next_sample = Instant::now() + CONNECTION_POLL_INTERVAL;
+            next_sample = now + CONNECTION_POLL_INTERVAL;
         }
         for subscription in &mut subscriptions {
             let events = match subscription.poll_batch(api_tx, event_hub, sample_due) {

@@ -1,9 +1,10 @@
 use std::collections::HashMap;
-use std::fs::{File, Metadata};
+use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::SystemTime;
 
@@ -12,9 +13,10 @@ use tracing::warn;
 use super::snapshot::{
     layout_fingerprint, parse_history_snapshot, parse_snapshot, snapshot_file_version, HistoryPane,
     PaneHistorySnapshot, SessionHistorySnapshot, SessionHistorySources, SessionSnapshot,
-    SNAPSHOT_VERSION,
+    LAYOUT_FINGERPRINT_LEN, SNAPSHOT_VERSION,
 };
 use crate::pane::PaneHistoryRevision;
+use crate::platform::{self, CloneFileRange};
 use crate::terminal::TerminalId;
 
 pub(super) fn session_path() -> PathBuf {
@@ -53,32 +55,26 @@ fn resolve_write_target(path: &Path) -> std::io::Result<PathBuf> {
 
 pub(super) fn save_to_path(path: &Path, snapshot: &SessionSnapshot) -> io::Result<()> {
     let json = serde_json::to_string_pretty(snapshot)?;
-    write_to_path(path, |_, mut temporary| {
+    write_to_target(&resolve_write_target(path)?, |tmp_path| {
+        let mut temporary = File::create(tmp_path)?;
         temporary.write_all(json.as_bytes())?;
         temporary.sync_all()
     })
 }
 
 // The callback must sync and close the temporary file before it is published.
-fn write_to_path<T>(
-    path: &Path,
-    write: impl FnOnce(&Path, File) -> io::Result<T>,
-) -> io::Result<T> {
-    let target = resolve_write_target(path)?;
+fn write_to_target<T>(target: &Path, write: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let tmp_path = target.with_extension("json.tmp");
-    let temporary = File::create(&tmp_path)?;
-    let result = write(&tmp_path, temporary).and_then(|written| {
-        crate::platform::replace_file(&tmp_path, &target)?;
+    let result = write(&tmp_path).and_then(|written| {
+        platform::replace_file(&tmp_path, target)?;
         Ok(written)
     });
     match result {
         Ok(written) => {
-            crate::platform::sync_parent_directory(
-                target.parent().unwrap_or_else(|| Path::new(".")),
-            )?;
+            platform::sync_parent_directory(target.parent().unwrap_or_else(|| Path::new(".")))?;
             Ok(written)
         }
         Err(err) => {
@@ -88,44 +84,83 @@ fn write_to_path<T>(
     }
 }
 
+#[derive(Clone)]
 pub(super) struct HistoryIndex {
     stamp: HistoryFileStamp,
+    fingerprint: Option<(String, u64)>,
+    layout: Arc<HistoryLayout>,
+    clone_unsupported: bool,
+}
+
+struct HistoryLayout {
+    // Workspace/tab boundaries cannot be inferred from the flattened pane order.
+    pane_counts: Vec<Vec<usize>>,
     panes: HashMap<TerminalId, HistoryEntry>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct HistoryFileStamp {
     len: u64,
     modified: SystemTime,
-    #[cfg(unix)]
-    device_inode: (u64, u64),
+    #[cfg(any(unix, windows))]
+    identity: (u64, u64),
 }
 
 impl HistoryFileStamp {
-    fn from_metadata(metadata: &Metadata) -> io::Result<Self> {
+    fn from_file(file: &File) -> io::Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
 
+        let metadata = file.metadata()?;
         Ok(Self {
             len: metadata.len(),
             modified: metadata.modified()?,
             #[cfg(unix)]
-            device_inode: (metadata.dev(), metadata.ino()),
+            identity: (metadata.dev(), metadata.ino()),
+            #[cfg(windows)]
+            identity: platform::file_identity(file)?,
         })
     }
 }
 
-impl HistoryIndex {
+impl HistoryLayout {
     fn reusable_entry(&self, pane: &HistoryPane) -> Option<&HistoryEntry> {
         self.panes
             .get(&pane.terminal_id)
             .filter(|entry| pane.source.matches_revision(&entry.revision))
     }
+
+    fn matches(&self, sources: &SessionHistorySources) -> bool {
+        self.pane_counts.len() == sources.0.len()
+            && self
+                .pane_counts
+                .iter()
+                .zip(&sources.0)
+                .all(|(counts, tabs)| {
+                    counts.len() == tabs.len()
+                        && counts
+                            .iter()
+                            .zip(tabs)
+                            .all(|(&count, panes)| count == panes.len())
+                })
+            && sources
+                .0
+                .iter()
+                .flatten()
+                .flatten()
+                .enumerate()
+                .all(|(ordinal, pane)| {
+                    self.reusable_entry(pane).is_some_and(|entry| {
+                        entry.ordinal == ordinal && entry.pane_id == pane.pane_id
+                    })
+                })
+    }
 }
 
-#[derive(Clone)]
 struct HistoryEntry {
     revision: PaneHistoryRevision,
+    ordinal: usize,
+    pane_id: u32,
     // Stable empty history has no serialized value, but is still a cache hit.
     range: Option<Range<u64>>,
 }
@@ -138,15 +173,46 @@ struct PreviousHistory<'a> {
 impl<'a> PreviousHistory<'a> {
     fn open(path: &Path, index: &'a HistoryIndex) -> Option<Self> {
         let file = File::open(path).ok()?;
-        let stamp = HistoryFileStamp::from_metadata(&file.metadata().ok()?).ok()?;
+        let stamp = HistoryFileStamp::from_file(&file).ok()?;
         (stamp == index.stamp).then_some(Self { index, file })
     }
+
+    fn verify(&self) -> io::Result<()> {
+        if HistoryFileStamp::from_file(&self.file)? != self.index.stamp {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "session history changed while writing snapshot",
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct HistoryClone {
+    file: fn(&File, &Path) -> io::Result<Option<File>>,
+    range: CloneFileRange,
+    alignment: fn(&File) -> Option<u64>,
+}
+
+const NATIVE_HISTORY_CLONE: HistoryClone = HistoryClone {
+    file: platform::try_clone_file,
+    range: platform::try_clone_file_range,
+    alignment: platform::file_clone_alignment,
+};
+
+struct ClonedHistory {
+    len: u64,
+    range: CloneFileRange,
+    alignment: Option<u64>,
 }
 
 struct HistoryStream {
     output: BufWriter<File>,
     offset: u64,
+    fingerprint_offset: Option<u64>,
+    ordinal: usize,
     panes: HashMap<TerminalId, HistoryEntry>,
+    cloned: Option<ClonedHistory>,
 }
 
 impl Write for HistoryStream {
@@ -165,6 +231,7 @@ impl Write for HistoryStream {
 thread_local! {
     pub(super) static HISTORY_FORMATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static HISTORY_WORKER_FORMATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HISTORY_SHARED_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn format_history_pane(
@@ -181,14 +248,14 @@ fn format_history_pane(
 impl HistoryStream {
     fn write_snapshot(
         &mut self,
-        snapshot: &SessionSnapshot,
+        fingerprint: Option<&str>,
         sources: &SessionHistorySources,
         mut previous: Option<&mut PreviousHistory<'_>>,
         parallelism: usize,
     ) -> io::Result<()> {
         if parallelism > 1 {
             if let Some(result) = self.write_parallel_snapshot(
-                snapshot,
+                fingerprint,
                 sources,
                 previous.as_deref_mut(),
                 parallelism,
@@ -196,9 +263,9 @@ impl HistoryStream {
                 return result;
             }
         }
-        self.write_layout(snapshot, sources, |stream, pane, first| {
+        self.write_layout(fingerprint, sources, |stream, pane, first| {
             if let Some(previous) = previous.as_deref_mut() {
-                if let Some(entry) = previous.index.reusable_entry(pane) {
+                if let Some(entry) = previous.index.layout.reusable_entry(pane) {
                     return stream.copy_pane(pane, first, entry, &mut previous.file);
                 }
             }
@@ -208,14 +275,14 @@ impl HistoryStream {
 
     fn write_parallel_snapshot(
         &mut self,
-        snapshot: &SessionSnapshot,
+        fingerprint: Option<&str>,
         sources: &SessionHistorySources,
         mut previous: Option<&mut PreviousHistory<'_>>,
         parallelism: usize,
     ) -> Option<io::Result<()>> {
         // Plan reuse before dispatch; revisions saved in this file are checked again
         // on the next save, including for panes that change while workers run.
-        let index = previous.as_ref().map(|previous| previous.index);
+        let index = previous.as_ref().map(|previous| &previous.index.layout);
         let plan: Vec<_> = sources
             .0
             .iter()
@@ -267,7 +334,7 @@ impl HistoryStream {
             let mut planned = 0;
             let mut formatted = 0;
             // Receivers live inside the scope, so a write error releases blocked senders.
-            self.write_layout(snapshot, sources, |stream, pane, first| {
+            self.write_layout(fingerprint, sources, |stream, pane, first| {
                 let (_, cached) = plan[planned];
                 planned += 1;
                 if let (Some(entry), Some(previous)) = (cached, previous.as_deref_mut()) {
@@ -290,14 +357,15 @@ impl HistoryStream {
 
     fn write_layout(
         &mut self,
-        snapshot: &SessionSnapshot,
+        fingerprint: Option<&str>,
         sources: &SessionHistorySources,
         mut write_pane: impl FnMut(&mut Self, &HistoryPane, &mut bool) -> io::Result<()>,
     ) -> io::Result<()> {
         write!(self, "{{\"version\":{SNAPSHOT_VERSION}")?;
-        if let Some(fingerprint) = layout_fingerprint(snapshot) {
+        if let Some(fingerprint) = fingerprint {
             self.write_all(b",\"layout_fingerprint\":")?;
-            serde_json::to_writer(&mut *self, &fingerprint)?;
+            self.fingerprint_offset = Some(self.offset + 1); // Skip the opening quote.
+            serde_json::to_writer(&mut *self, fingerprint)?;
         }
         self.write_all(b",\"workspaces\":[")?;
         for (workspace_idx, tabs) in sources.0.iter().enumerate() {
@@ -328,21 +396,84 @@ impl HistoryStream {
         entry: &HistoryEntry,
         previous: &mut File,
     ) -> io::Result<()> {
-        let mut entry = entry.clone();
-        if let Some(range) = &mut entry.range {
-            let offset = self.start_value(pane.pane_id, first)?;
-            let len = range.end - range.start;
-            previous.seek(SeekFrom::Start(range.start))?;
-            let copied = io::copy(&mut previous.take(len), self)?;
-            if copied != len {
+        let range = if let Some(range) = &entry.range {
+            self.start_value(pane.pane_id, first)?;
+            let offset = self.copy_cached_value(previous, range)?;
+            Some(offset..self.offset)
+        } else {
+            None
+        };
+        self.record_pane(pane, range, Some(entry.revision.clone()));
+        Ok(())
+    }
+
+    fn copy_cached_value(&mut self, previous: &mut File, range: &Range<u64>) -> io::Result<u64> {
+        let offset = self.offset;
+        let len = range.end - range.start;
+        if let Some(cloned) = &self.cloned {
+            if offset == range.start {
+                // The sequential writer has not touched these bytes in the clone.
+                self.skip_shared_bytes(len)?;
+                return Ok(offset);
+            }
+            if let Some(alignment) = cloned.alignment.filter(|&block| len / block >= 128) {
+                let clone_range = cloned.range;
+                let start = range.start.next_multiple_of(alignment);
+                let end = range.end - range.end % alignment;
+                let lead = start - range.start;
+                let destination = (offset + lead).next_multiple_of(alignment);
+                let padding = destination - (offset + lead);
+                // One block of JSON whitespace per 128 blocks of pane data
+                // bounds total file growth below 1%, without changing the schema.
+                const SPACES: &[u8] = &[b' '; 4096];
+                let mut remaining = padding;
+                while remaining > 0 {
+                    let count = remaining.min(SPACES.len() as u64) as usize;
+                    self.write_all(&SPACES[..count])?;
+                    remaining -= count as u64;
+                }
+                let value_offset = self.offset;
+                self.flush()?;
+                let extent =
+                    NonZeroU64::new(end - start).expect("large pane contains an aligned interior");
+                if clone_range(previous, self.output.get_ref(), start, extent, destination)? {
+                    self.copy_bytes(previous, range.start, lead)?;
+                    self.skip_shared_bytes(extent.get())?;
+                    self.copy_bytes(previous, end, range.end - end)?;
+                } else {
+                    if let Some(cloned) = &mut self.cloned {
+                        cloned.alignment = None;
+                    }
+                    // Keep the padding even on failure so the byte copy covers the
+                    // whole attempted destination if the filesystem wrote part of it.
+                    self.copy_bytes(previous, range.start, len)?;
+                }
+                return Ok(value_offset);
+            }
+        }
+        self.copy_bytes(previous, range.start, len)?;
+        Ok(offset)
+    }
+
+    fn skip_shared_bytes(&mut self, len: u64) -> io::Result<()> {
+        let end = self.offset + len;
+        self.output.seek(SeekFrom::Start(end))?;
+        self.offset = end;
+        #[cfg(test)]
+        HISTORY_SHARED_BYTES.set(HISTORY_SHARED_BYTES.get() + len);
+        Ok(())
+    }
+
+    fn copy_bytes(&mut self, previous: &mut File, offset: u64, len: u64) -> io::Result<()> {
+        if len != 0 {
+            previous.seek(SeekFrom::Start(offset))?;
+            if io::copy(&mut previous.take(len), self)? != len {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "session history changed while copying pane",
                 ));
             }
-            *range = offset..self.offset;
         }
-        self.panes.insert(pane.terminal_id.clone(), entry);
         Ok(())
     }
 
@@ -371,11 +502,28 @@ impl HistoryStream {
         } else {
             None
         };
-        if let Some(revision) = revision {
-            self.panes
-                .insert(pane.terminal_id.clone(), HistoryEntry { revision, range });
-        }
+        self.record_pane(pane, range, revision);
         Ok(())
+    }
+
+    fn record_pane(
+        &mut self,
+        pane: &HistoryPane,
+        range: Option<Range<u64>>,
+        revision: Option<PaneHistoryRevision>,
+    ) {
+        if let Some(revision) = revision {
+            self.panes.insert(
+                pane.terminal_id.clone(),
+                HistoryEntry {
+                    revision,
+                    ordinal: self.ordinal,
+                    pane_id: pane.pane_id,
+                    range,
+                },
+            );
+        }
+        self.ordinal += 1;
     }
 
     fn start_value(&mut self, pane_id: u32, first: &mut bool) -> io::Result<u64> {
@@ -400,35 +548,145 @@ pub(super) fn save_history_to_path(
         return Ok(None);
     };
 
-    write_to_path(path, |tmp_path, temporary| {
-        let mut previous = previous.and_then(|index| PreviousHistory::open(path, index));
+    save_history(
+        path,
+        snapshot,
+        sources,
+        previous,
+        parallelism,
+        &NATIVE_HISTORY_CLONE,
+    )
+}
+
+fn save_history(
+    path: &Path,
+    snapshot: &SessionSnapshot,
+    sources: &SessionHistorySources,
+    previous: Option<&HistoryIndex>,
+    parallelism: usize,
+    cloner: &HistoryClone,
+) -> io::Result<Option<HistoryIndex>> {
+    let target = resolve_write_target(path)?;
+    let fingerprint = layout_fingerprint(snapshot);
+    let mut previous = previous.and_then(|index| PreviousHistory::open(&target, index));
+    let mut patch_offset = None;
+    if let Some(old) = previous
+        .as_ref()
+        .filter(|old| old.index.layout.matches(sources))
+    {
+        let saved = old.index.fingerprint.as_ref();
+        if saved.map(|(value, _)| value.as_str()) == fingerprint.as_deref() {
+            // A replacement after opening the source would otherwise turn an
+            // intended no-op into a successful save of someone else's bytes.
+            if history_stamp(&target).as_ref() == Some(&old.index.stamp) {
+                return Ok(Some(old.index.clone()));
+            }
+            previous = None;
+        } else if fingerprint
+            .as_ref()
+            .is_some_and(|value| value.len() == LAYOUT_FINGERPRINT_LEN)
+        {
+            patch_offset = saved
+                .filter(|(value, _)| value.len() == LAYOUT_FINGERPRINT_LEN)
+                .map(|(_, offset)| *offset);
+        }
+    }
+
+    write_to_target(&target, |tmp_path| {
+        // A crash may leave the old temp file behind; clonefile requires a vacant path.
+        clear_path(tmp_path)?;
+        let mut clone_unsupported = previous
+            .as_ref()
+            .is_some_and(|old| old.index.clone_unsupported);
+        let mut cloned = None;
+        let mut temporary = None;
+        if let Some(old) = previous.as_ref().filter(|_| !clone_unsupported) {
+            if patch_offset.is_some()
+                || sources.0.iter().flatten().flatten().any(|pane| {
+                    old.index
+                        .layout
+                        .reusable_entry(pane)
+                        .is_some_and(|entry| entry.range.is_some())
+                })
+            {
+                if let Some(mut file) = (cloner.file)(&old.file, tmp_path)? {
+                    if let (Some(offset), Some(value)) = (patch_offset, fingerprint.as_ref()) {
+                        file.seek(SeekFrom::Start(offset))?;
+                        file.write_all(value.as_bytes())?;
+                        old.verify()?;
+                        file.sync_all()?;
+                        drop(file);
+                        return Ok(history_stamp(tmp_path).map(|stamp| HistoryIndex {
+                            stamp,
+                            fingerprint: fingerprint.map(|value| (value, offset)),
+                            layout: Arc::clone(&old.index.layout),
+                            clone_unsupported: false,
+                        }));
+                    }
+                    cloned = Some(ClonedHistory {
+                        len: old.index.stamp.len,
+                        range: cloner.range,
+                        alignment: (cloner.alignment)(&file),
+                    });
+                    temporary = Some(file);
+                } else {
+                    clone_unsupported = true;
+                }
+            }
+        }
+
+        let temporary = match temporary {
+            Some(file) => file,
+            None => platform::create_private_state_file(tmp_path)?,
+        };
         let mut stream = HistoryStream {
             output: BufWriter::new(temporary),
             offset: 0,
+            fingerprint_offset: None,
+            ordinal: 0,
             panes: HashMap::new(),
+            cloned,
         };
-        stream.write_snapshot(snapshot, sources, previous.as_mut(), parallelism)?;
+        stream.write_snapshot(
+            fingerprint.as_deref(),
+            sources,
+            previous.as_mut(),
+            parallelism,
+        )?;
         if let Some(previous) = previous {
-            let stamp = HistoryFileStamp::from_metadata(&previous.file.metadata()?)?;
-            if stamp != previous.index.stamp {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "session history changed while writing snapshot",
-                ));
-            }
+            previous.verify()?;
         }
-        stream.flush()?;
-        stream.output.get_ref().sync_all()?;
-        drop(stream.output);
-        // Stamp our file, not whatever another writer may have put at the destination.
-        Ok(std::fs::metadata(tmp_path)
-            .ok()
-            .and_then(|metadata| HistoryFileStamp::from_metadata(&metadata).ok())
-            .map(|stamp| HistoryIndex {
-                stamp,
+        let file = stream
+            .output
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)?;
+        if stream
+            .cloned
+            .is_some_and(|cloned| cloned.len > stream.offset)
+        {
+            file.set_len(stream.offset)?;
+        }
+        file.sync_all()?;
+        drop(file);
+        // Stamp our closed temp file (Windows finalizes mtime on close), not the target.
+        Ok(history_stamp(tmp_path).map(|stamp| HistoryIndex {
+            stamp,
+            fingerprint: fingerprint.zip(stream.fingerprint_offset),
+            layout: Arc::new(HistoryLayout {
+                pane_counts: sources
+                    .0
+                    .iter()
+                    .map(|tabs| tabs.iter().map(Vec::len).collect())
+                    .collect(),
                 panes: stream.panes,
-            }))
+            }),
+            clone_unsupported,
+        }))
     })
+}
+
+fn history_stamp(path: &Path) -> Option<HistoryFileStamp> {
+    HistoryFileStamp::from_file(&File::open(path).ok()?).ok()
 }
 
 pub(super) fn clear_path(path: &Path) -> std::io::Result<()> {
@@ -573,6 +831,314 @@ mod tests {
         });
         // The runtime used to capture the source has already been dropped.
         save_history_to_path(path, &empty_snapshot(), sources.as_ref(), None, 1).map(|_| ())
+    }
+
+    thread_local! {
+        static TEST_CLONE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    const TEST_HISTORY_CLONE: HistoryClone = HistoryClone {
+        file: copy_test_clone,
+        range: copy_test_extent,
+        alignment: |_| Some(64),
+    };
+
+    fn copy_test_clone(mut source: &File, destination: &Path) -> io::Result<Option<File>> {
+        TEST_CLONE_ATTEMPTS.set(TEST_CLONE_ATTEMPTS.get() + 1);
+        let mut file = platform::create_private_state_file(destination)?;
+        let cursor = source.stream_position()?;
+        source.rewind()?;
+        io::copy(&mut source, &mut file)?;
+        source.seek(SeekFrom::Start(cursor))?;
+        file.rewind()?;
+        Ok(Some(file))
+    }
+
+    fn copy_test_extent(
+        mut source: &File,
+        mut destination: &File,
+        source_offset: u64,
+        length: NonZeroU64,
+        destination_offset: u64,
+    ) -> io::Result<bool> {
+        assert_eq!(source_offset % 64, 0);
+        assert_eq!(destination_offset % 64, 0);
+        assert_eq!(length.get() % 64, 0);
+        let source_cursor = source.stream_position()?;
+        let destination_cursor = destination.stream_position()?;
+        source.seek(SeekFrom::Start(source_offset))?;
+        destination.seek(SeekFrom::Start(destination_offset))?;
+        assert_eq!(
+            io::copy(&mut source.take(length.get()), &mut destination)?,
+            length.get()
+        );
+        source.seek(SeekFrom::Start(source_cursor))?;
+        destination.seek(SeekFrom::Start(destination_cursor))?;
+        Ok(true)
+    }
+
+    fn history_runtime(text: &[u8]) -> TerminalRuntime {
+        TerminalRuntime::test_with_scrollback_bytes(80, 4, 1024 * 1024, text)
+    }
+
+    fn history_pane(pane_id: u32, runtime: &TerminalRuntime) -> HistoryPane {
+        HistoryPane {
+            pane_id,
+            terminal_id: TerminalId::alloc(),
+            source: runtime.history_source(),
+        }
+    }
+
+    fn full_history(
+        path: &Path,
+        snapshot: &SessionSnapshot,
+        sources: &SessionHistorySources,
+    ) -> Vec<u8> {
+        let full = path.with_file_name("full-history.json");
+        save_history_to_path(&full, snapshot, Some(sources), None, 1).unwrap();
+        std::fs::read(full).unwrap()
+    }
+
+    fn parsed_history(bytes: &[u8]) -> serde_json::Value {
+        serde_json::to_value(parse_history_snapshot(std::str::from_utf8(bytes).unwrap()).unwrap())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn history_rename_clones_the_fingerprint_and_next_save_skips_writing() {
+        let target = temp_session_path("history-fingerprint");
+        #[cfg(unix)]
+        let path = {
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            let link = target.with_file_name("history-link.json");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let path = target.clone();
+        let runtime = history_runtime(b"first pane\r\n");
+        let sources = SessionHistorySources(vec![vec![vec![history_pane(1, &runtime)]]]);
+        let mut snapshot = parse_snapshot(include_str!(
+            "../../tests/fixtures/session/current-herdr-session.json"
+        ))
+        .unwrap();
+        let index = save_history_to_path(&path, &snapshot, Some(&sources), None, 1)
+            .unwrap()
+            .unwrap();
+
+        snapshot.workspaces[0].tabs[0].custom_name = Some("renamed tab".into());
+        let before = TEST_CLONE_ATTEMPTS.get();
+        let index = save_history(
+            &path,
+            &snapshot,
+            &sources,
+            Some(&index),
+            1,
+            &TEST_HISTORY_CLONE,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(TEST_CLONE_ATTEMPTS.get(), before + 1);
+        let expected = full_history(&path, &snapshot, &sources);
+        let cloned = std::fs::read(&path).unwrap();
+        assert_eq!(parsed_history(&cloned), parsed_history(&expected));
+        assert_eq!(cloned, expected);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+            assert_eq!(
+                std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // A writer cannot replace the file while the temp path is a directory.
+        // Success here proves the no-op does not open a temporary file.
+        std::fs::create_dir(target.with_extension("json.tmp")).unwrap();
+        save_history(
+            &path,
+            &snapshot,
+            &sources,
+            Some(&index),
+            1,
+            &TEST_HISTORY_CLONE,
+        )
+        .unwrap();
+        assert_eq!(TEST_CLONE_ATTEMPTS.get(), before + 1);
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        std::fs::remove_dir_all(target.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn history_shares_a_shifted_pane_after_one_pane_grows() {
+        let path = temp_session_path("history-shift");
+        let prefix = history_runtime(b"prefix\r\n");
+        let changed = history_runtime(b"short\r\n");
+        let long = history_runtime(&b"0123456789012345678901234567890123456789\r\n".repeat(300));
+        let sources = SessionHistorySources(vec![vec![vec![
+            history_pane(1, &prefix),
+            history_pane(2, &changed),
+            history_pane(3, &long),
+        ]]]);
+        let snapshot = empty_snapshot();
+        let index = save_history_to_path(&path, &snapshot, Some(&sources), None, 1)
+            .unwrap()
+            .unwrap();
+
+        changed.test_process_pty_bytes(b"longer, with \"quotes\" and \\slashes\r\n");
+        let before = HISTORY_SHARED_BYTES.get();
+        save_history(
+            &path,
+            &snapshot,
+            &sources,
+            Some(&index),
+            1,
+            &TEST_HISTORY_CLONE,
+        )
+        .unwrap();
+        let actual = std::fs::read(&path).unwrap();
+        let expected = full_history(&path, &snapshot, &sources);
+        assert_eq!(parsed_history(&actual), parsed_history(&expected));
+        assert!((actual.len() - expected.len()) * 100 < expected.len());
+        assert!(HISTORY_SHARED_BYTES.get() - before > 8192);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn history_reuses_values_but_does_not_skip_changed_pane_order_or_set() {
+        let path = temp_session_path("history-reorder");
+        let a = history_runtime(b"first\r\n");
+        let b = history_runtime(b"second, with a different length\r\n");
+        let c = history_runtime(b"third\r\n");
+        let mut sources = SessionHistorySources(vec![vec![
+            vec![
+                history_pane(1, &a),
+                history_pane(2, &b),
+                history_pane(3, &c),
+            ],
+            vec![],
+        ]]);
+        let snapshot = empty_snapshot();
+        let index = save_history_to_path(&path, &snapshot, Some(&sources), None, 1)
+            .unwrap()
+            .unwrap();
+
+        sources.0[0][0].swap(0, 2);
+        let index = save_history(
+            &path,
+            &snapshot,
+            &sources,
+            Some(&index),
+            1,
+            &TEST_HISTORY_CLONE,
+        )
+        .unwrap()
+        .unwrap();
+        let expected = full_history(&path, &snapshot, &sources);
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+
+        sources.0[0][0].pop();
+        let index = save_history(
+            &path,
+            &snapshot,
+            &sources,
+            Some(&index),
+            1,
+            &TEST_HISTORY_CLONE,
+        )
+        .unwrap()
+        .unwrap();
+        let expected = full_history(&path, &snapshot, &sources);
+        assert_eq!(std::fs::read(&path).unwrap(), expected); // No stale tail after truncation.
+
+        let pane = sources.0[0][0].pop().unwrap();
+        sources.0[0][1].push(pane); // Same flattened order, different tab.
+        save_history(
+            &path,
+            &snapshot,
+            &sources,
+            Some(&index),
+            1,
+            &TEST_HISTORY_CLONE,
+        )
+        .unwrap();
+        let expected = full_history(&path, &snapshot, &sources);
+        assert_eq!(
+            parsed_history(&std::fs::read(&path).unwrap()),
+            parsed_history(&expected)
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn history_does_not_skip_or_clone_a_replaced_file() {
+        let path = temp_session_path("history-clone-stamp");
+        let runtime = history_runtime(b"stable\r\n");
+        let sources = SessionHistorySources(vec![vec![vec![history_pane(1, &runtime)]]]);
+        let snapshot = empty_snapshot();
+        let index = save_history_to_path(&path, &snapshot, Some(&sources), None, 1)
+            .unwrap()
+            .unwrap();
+        let expected = std::fs::read_to_string(&path).unwrap();
+        assert!(expected.contains("stable"));
+        let replacement = path.with_extension("external");
+        let mut file = File::create(&replacement).unwrap();
+        file.write_all(expected.replace("stable", "poison").as_bytes())
+            .unwrap();
+        #[cfg(any(unix, windows))]
+        let modified = index.stamp.modified;
+        #[cfg(not(any(unix, windows)))]
+        let modified = std::time::UNIX_EPOCH;
+        file.set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        drop(file);
+        platform::replace_file(&replacement, &path).unwrap();
+
+        let before = TEST_CLONE_ATTEMPTS.get();
+        save_history(
+            &path,
+            &snapshot,
+            &sources,
+            Some(&index),
+            1,
+            &TEST_HISTORY_CLONE,
+        )
+        .unwrap();
+        assert_eq!(TEST_CLONE_ATTEMPTS.get(), before);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn history_falls_back_once_when_clone_is_unsupported() {
+        let path = temp_session_path("history-no-clone");
+        let runtime = history_runtime(b"quoted \"text\"\r\n");
+        let sources = SessionHistorySources(vec![vec![vec![history_pane(1, &runtime)]]]);
+        let mut snapshot = empty_snapshot();
+        let mut index = save_history_to_path(&path, &snapshot, Some(&sources), None, 1)
+            .unwrap()
+            .unwrap();
+        let unsupported = HistoryClone {
+            file: |_, _| {
+                TEST_CLONE_ATTEMPTS.set(TEST_CLONE_ATTEMPTS.get() + 1);
+                Ok(None)
+            },
+            ..TEST_HISTORY_CLONE
+        };
+        let before = TEST_CLONE_ATTEMPTS.get();
+        for name in [27, 28] {
+            snapshot.sidebar_width = Some(name);
+            index = save_history(&path, &snapshot, &sources, Some(&index), 1, &unsupported)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                full_history(&path, &snapshot, &sources)
+            );
+            assert_eq!(TEST_CLONE_ATTEMPTS.get(), before + 1);
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[tokio::test]

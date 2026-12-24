@@ -109,18 +109,20 @@ pub(crate) fn generate_workspace_id() -> String {
     format!("w{}", encode_public_number(counter as usize))
 }
 
-pub(crate) fn encode_public_number(mut value: usize) -> String {
-    if value == 0 {
-        return "0".to_string();
-    }
-
-    let mut encoded = Vec::new();
+fn with_public_number<T>(mut value: usize, use_digits: impl FnOnce(&str) -> T) -> T {
+    let mut digits = [b'0'; (usize::BITS as usize).div_ceil(5)];
+    let mut start = digits.len();
     while value > 0 {
-        let digit = (value - 1) % PUBLIC_ID_ALPHABET.len();
-        encoded.push(PUBLIC_ID_ALPHABET[digit] as char);
-        value = (value - 1) / PUBLIC_ID_ALPHABET.len();
+        start -= 1;
+        digits[start] = PUBLIC_ID_ALPHABET[(value - 1) % 32];
+        value = (value - 1) / 32;
     }
-    encoded.iter().rev().collect()
+    let start = start.min(digits.len() - 1);
+    use_digits(std::str::from_utf8(&digits[start..]).expect("ASCII public ID digits"))
+}
+
+pub(crate) fn encode_public_number(value: usize) -> String {
+    with_public_number(value, str::to_owned)
 }
 
 pub(crate) fn decode_public_number(value: &str) -> Option<usize> {
@@ -140,12 +142,22 @@ pub(crate) fn public_workspace_number(id: &str) -> Option<usize> {
     id.strip_prefix('w').and_then(decode_public_number)
 }
 
+fn public_child_id(workspace_id: &str, prefix: &str, number: usize) -> String {
+    with_public_number(number, |digits| {
+        let mut id = String::with_capacity(workspace_id.len() + prefix.len() + digits.len());
+        id.push_str(workspace_id);
+        id.push_str(prefix);
+        id.push_str(digits);
+        id
+    })
+}
+
 pub(crate) fn public_pane_id_for_number(workspace_id: &str, pane_number: usize) -> String {
-    format!("{workspace_id}:p{}", encode_public_number(pane_number))
+    public_child_id(workspace_id, ":p", pane_number)
 }
 
 pub(crate) fn public_tab_id_for_number(workspace_id: &str, tab_number: usize) -> String {
-    format!("{workspace_id}:t{}", encode_public_number(tab_number))
+    public_child_id(workspace_id, ":t", tab_number)
 }
 
 pub(crate) fn reserve_workspace_ids(workspaces: &[Workspace]) {
@@ -197,13 +209,58 @@ pub struct Workspace {
     pub(crate) metadata_tokens: crate::metadata_tokens::MetadataTokens,
     pub(crate) metadata_token_sequences: HashMap<String, u64>,
     /// Public pane numbers within this workspace. Closed pane numbers are not reused.
-    pub public_pane_numbers: HashMap<PaneId, usize>,
+    pub(crate) public_pane_numbers: PublicPaneNumbers,
     pub(crate) next_public_pane_number: usize,
     pub(crate) next_public_tab_number: usize,
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
     #[cfg(test)]
     pub(crate) test_runtimes: HashMap<PaneId, TerminalRuntime>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PublicPaneNumbers {
+    by_pane: HashMap<PaneId, usize>,
+    by_number: HashMap<usize, PaneId>,
+}
+
+impl Deref for PublicPaneNumbers {
+    type Target = HashMap<PaneId, usize>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.by_pane
+    }
+}
+
+impl PublicPaneNumbers {
+    pub(crate) fn insert(&mut self, pane: PaneId, number: usize) {
+        if let Some(previous) = self.by_pane.insert(pane, number) {
+            self.by_number.remove(&previous);
+        }
+        self.by_number.insert(number, pane);
+    }
+
+    fn remove(&mut self, pane: &PaneId) {
+        if let Some(number) = self.by_pane.remove(pane) {
+            self.by_number.remove(&number);
+        }
+    }
+
+    fn pane(&self, number: usize) -> Option<PaneId> {
+        let pane = *self.by_number.get(&number)?;
+        if self.by_pane.get(&pane) == Some(&number) {
+            return Some(pane);
+        }
+        self.by_pane
+            .iter()
+            .find_map(|(&pane, &candidate)| (candidate == number).then_some(pane))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear(&mut self) {
+        self.by_pane.clear();
+        self.by_number.clear();
+    }
 }
 
 impl Deref for Workspace {
@@ -245,7 +302,7 @@ impl Workspace {
         let id = generate_workspace_id();
         let root_pane = moved.pane_id;
         let tab = Tab::from_existing_pane(1, tab_label, moved, events, render_notify, render_dirty);
-        let mut public_pane_numbers = HashMap::new();
+        let mut public_pane_numbers = PublicPaneNumbers::default();
         public_pane_numbers.insert(root_pane, 1);
         let (cached_git_space, cached_auto_label, cached_git_status_key) =
             discover_workspace_git_identity(&identity_cwd);
@@ -396,7 +453,7 @@ impl Workspace {
                 render_dirty,
             )?
         };
-        let mut public_pane_numbers = HashMap::new();
+        let mut public_pane_numbers = PublicPaneNumbers::default();
         public_pane_numbers.insert(tab.root_pane, 1);
         let (cached_git_space, cached_auto_label, cached_git_status_key) =
             discover_workspace_git_identity(&initial_cwd);
@@ -976,6 +1033,10 @@ impl Workspace {
         self.public_pane_numbers.get(&pane_id).copied()
     }
 
+    pub(crate) fn pane_by_public_number(&self, number: usize) -> Option<PaneId> {
+        self.public_pane_numbers.pane(number)
+    }
+
     fn launch_env_for_new_pane(
         &self,
         tab_number: usize,
@@ -1006,6 +1067,35 @@ impl Workspace {
     #[cfg(test)]
     pub fn resolved_identity_cwd(&self) -> Option<PathBuf> {
         Some(self.identity_cwd.clone())
+    }
+
+    pub(crate) fn projected_identity_cwds_from<'a>(
+        &'a self,
+        terminals: &'a HashMap<TerminalId, TerminalState>,
+        runtimes: &TerminalRuntimeRegistry,
+    ) -> (std::borrow::Cow<'a, std::path::Path>, Option<PathBuf>) {
+        use std::borrow::Cow;
+        let terminal_id = self
+            .tabs
+            .first()
+            .and_then(|tab| tab.terminal_id(tab.root_pane));
+        let (cwd, foreground) = terminal_id
+            .and_then(|id| runtimes.get(id))
+            .map(TerminalRuntime::projected_cwds)
+            .unwrap_or_default();
+        let cwd = cwd.map_or_else(
+            || {
+                Cow::Borrowed(
+                    terminal_id
+                        .and_then(|id| terminals.get(id))
+                        .map_or(self.identity_cwd.as_path(), |terminal| {
+                            terminal.cwd.as_path()
+                        }),
+                )
+            },
+            Cow::Owned,
+        );
+        (cwd, foreground)
     }
 
     pub fn resolved_identity_cwd_from(
@@ -1188,7 +1278,7 @@ impl Workspace {
             render_notify,
             render_dirty,
         };
-        let mut public_pane_numbers = HashMap::new();
+        let mut public_pane_numbers = PublicPaneNumbers::default();
         public_pane_numbers.insert(tab.root_pane, 1);
         Self {
             id: generate_workspace_id(),
@@ -1393,7 +1483,12 @@ impl Workspace {
 
         let mut pane_numbers = std::collections::HashSet::new();
         let mut max_pane_number = 0usize;
-        for (pane_id, pane_number) in &self.public_pane_numbers {
+        assert_eq!(self.public_pane_numbers.by_number.len(), live_panes.len());
+        for (pane_id, pane_number) in self.public_pane_numbers.iter() {
+            assert_eq!(
+                self.public_pane_numbers.by_number.get(pane_number),
+                Some(pane_id)
+            );
             assert!(
                 *pane_number > 0,
                 "workspace {} pane {:?} has invalid public pane number 0",
