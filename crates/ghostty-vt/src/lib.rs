@@ -4455,6 +4455,34 @@ mod tests {
     }
 
     #[test]
+    fn kitty_image_in_erased_history_does_not_return_to_the_screen() {
+        let mut terminal = Terminal::new(10, 5, 100_000).unwrap();
+        terminal.enable_kitty_graphics().unwrap();
+        terminal.resize(10, 5, 8, 16).unwrap();
+        // A root and a picture placed relative to it, as programs do to move both at once.
+        let picture = |id: u32| {
+            format!(
+                "\x1b_Ga=T,f=32,i={id},p=1,s=1,v=1,c=1,r=1,C=1,q=2;/wAA/w==\x1b\\\
+                 \x1b_Ga=T,f=32,i={},p=1,s=1,v=1,c=2,r=1,C=1,P={id},Q=1,H=3,q=2;/wAA/w==\x1b\\",
+                id + 1
+            )
+        };
+        terminal.write(picture(10).as_bytes());
+        terminal.write("line\r\n".repeat(20).as_bytes());
+        terminal.write(picture(20).as_bytes());
+        terminal.write(b"\x1b[3J");
+
+        let mut ids: Vec<u32> = terminal
+            .kitty_image_placements()
+            .unwrap()
+            .iter()
+            .map(|placement| placement.image_id)
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [20, 21]);
+    }
+
+    #[test]
     fn kitty_graphics_queries_require_explicit_enablement() {
         let mut terminal = Terminal::new(10, 5, 0).unwrap();
         let responses = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));

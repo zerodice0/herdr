@@ -1681,6 +1681,14 @@ pub inline fn eraseHistory(
     bl: ?point.Point,
 ) void {
     defer self.assertIntegrity();
+
+    // Placements anchored in the erased rows are removed first, while
+    // their pins still identify those rows. Erasing moves those pins to
+    // the top-left of the retained rows rather than marking them garbage.
+    if (comptime build_options.kitty_graphics) {
+        self.kitty_images.eraseHistory(self.io, self, bl);
+    }
+
     self.pages.eraseHistory(bl);
     self.cursorReload();
 }
@@ -2131,7 +2139,13 @@ pub inline fn resize(
     // If we have no scrollback and we shrunk our rows, we must explicitly
     // erase our history. This is because PageList always keeps at least
     // a page size of history.
-    if (self.no_scrollback) self.pages.eraseHistory(null);
+    if (self.no_scrollback) {
+        // As in eraseHistory, drop placements while their pins are valid.
+        if (comptime build_options.kitty_graphics) {
+            self.kitty_images.eraseHistory(self.io, self, null);
+        }
+        self.pages.eraseHistory(null);
+    }
 
     // If our cursor was updated, we do a full reload so all our cursor
     // state is correct.

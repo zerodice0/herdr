@@ -273,6 +273,49 @@ verification:
 just maintenance-test
 ```
 
+## 0009 drop images in erased history
+
+status: active
+
+patch: `vendor/patches/libghostty-vt/0009-drop-images-in-erased-history.patch`
+
+herdr issue: none; found when a Kitty picture left by an ended program came
+back in the top-left corner of the pane as soon as the next program cleared
+the scrollback at its start
+
+upstream discussion: https://github.com/ghostty-org/ghostty/issues/14831
+
+upstream pr: fixed upstream by `9cac2bd0cf5a4de233e05851d1aaa1347f5baf7f`
+
+vendored base: `44f2a44df7e8c4a0c6df3f7d872ef3d7ead88e51`
+
+local files:
+
+- `vendor/libghostty-vt/src/terminal/Screen.zig`
+- `vendor/libghostty-vt/src/terminal/kitty/graphics_storage.zig`
+
+reason: Erasing scrollback (`CSI 3 J`) moves the tracked pins of erased rows
+to the top-left of the remaining rows. Image placements in the scrollback
+followed their pins and became visible again there. The patch backports the
+upstream fix, which removes such placements and their relative children before
+the rows are erased. It also covers a screen without scrollback that loses its
+first rows when it gets shorter, which upstream still handles without removing
+the placements.
+
+remove when: the vendored source contains the upstream commit and drops
+placements when a screen without scrollback shrinks, so that the tests below
+pass without this patch.
+
+verification:
+
+```sh
+(cd vendor/libghostty-vt && zig build test-lib-vt -Dtest-filter='erase scrollback removes placements in history')
+(cd vendor/libghostty-vt && zig build test-lib-vt -Dtest-filter='partial history erase keeps later history placements')
+(cd vendor/libghostty-vt && zig build test-lib-vt -Dtest-filter='shrinking without scrollback removes placements')
+just test-one kitty_image_in_erased_history
+just maintenance-test
+```
+
 ## 0010 carry managed capacity across output pages
 
 status: active
