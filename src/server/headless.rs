@@ -193,7 +193,7 @@ struct AltScreenReadSpec {
 
 enum AltScreenReadConflict {
     None,
-    Frozen(crate::pane::TerminalReadSnapshot),
+    Frozen(std::sync::Arc<crate::pane::TerminalReadSnapshot>),
     Defer,
 }
 
@@ -3079,7 +3079,7 @@ impl HeadlessServer {
             return false;
         }
 
-        let frozen_alt_screen_read = match self.alt_screen_read_conflict(&msg.request) {
+        let mut frozen_alt_screen_read = match self.alt_screen_read_conflict(&msg.request) {
             AltScreenReadConflict::None => None,
             AltScreenReadConflict::Frozen(snapshot) => Some(snapshot),
             AltScreenReadConflict::Defer => {
@@ -3298,7 +3298,21 @@ impl HeadlessServer {
             self.app.state.view.terminal_area =
                 Rect::new(0, 0, self.effective_size.0, self.effective_size.1);
         }
-        let mut response = if matches!(
+        let frozen_watch = if let Method::PaneRead(params) = &msg.request.method {
+            if let api::schema::ReadIntent::Watch(slot, reply) = &params.intent {
+                frozen_alt_screen_read.take().map(|snapshot| {
+                    self.app.sync_pending_terminal_titles();
+                    reply.complete(self.app.read_watched_pane(params, slot, Some(snapshot)))
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut response = if let Some(response) = frozen_watch {
+            response
+        } else if matches!(
             &msg.request.method,
             api::schema::Method::ServerReloadConfig(_)
         ) {
@@ -3328,8 +3342,8 @@ impl HeadlessServer {
             if let Ok(mut success) = serde_json::from_str::<api::schema::SuccessResponse>(&response)
             {
                 if let api::schema::ResponseResult::PaneRead { read } = &mut success.result {
-                    read.text = snapshot.text;
                     read.truncated = snapshot.truncated;
+                    read.text = std::sync::Arc::unwrap_or_clone(snapshot).text;
                     if let Ok(serialized) = serde_json::to_string(&success) {
                         response = serialized;
                     }

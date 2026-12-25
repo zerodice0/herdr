@@ -1586,10 +1586,10 @@ impl App {
     }
 
     pub(super) fn handle_pane_read(&mut self, id: String, params: PaneReadParams) -> String {
-        let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
-            return pane_not_found(id, &params.pane_id);
-        };
         if let crate::api::schema::ReadIntent::ScrollWatch(slot) = &params.intent {
+            let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
+                return pane_not_found(id, &params.pane_id);
+            };
             if let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) {
                 runtime.arm_output_wait(slot);
             } else {
@@ -1600,45 +1600,92 @@ impl App {
                 None => pane_not_found(id, &params.pane_id),
             };
         }
-        let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
-            return pane_not_found(id, &params.pane_id);
-        };
-        let Some((pane, workspace_id)) = self.lookup_runtime(ws_idx, pane_id) else {
-            return pane_not_found(id, &params.pane_id);
-        };
-        let Some(tab_idx) = self
-            .state
-            .workspaces
-            .get(ws_idx)
-            .and_then(|ws| ws.find_tab_index_for_pane(pane_id))
-        else {
-            return pane_not_found(id, &params.pane_id);
-        };
-        if let crate::api::schema::ReadIntent::Watch(slot) = &params.intent {
-            pane.arm_output_wait(slot);
+        if let crate::api::schema::ReadIntent::Watch(slot, reply) = &params.intent {
+            return reply.complete(self.read_watched_pane(&params, slot, None));
         }
+        let Some((pane, mut read)) = self.resolve_pane_read(&params) else {
+            return pane_not_found(id, &params.pane_id);
+        };
         let snapshot = crate::app::api_helpers::read_terminal_snapshot(
             pane,
             params.source,
             params.format,
             params.lines,
         );
+        read.text = snapshot.text;
+        read.truncated = snapshot.truncated;
+        encode_success(id, ResponseResult::PaneRead { read })
+    }
 
-        encode_success(
-            id,
-            ResponseResult::PaneRead {
-                read: PaneReadResult {
-                    pane_id: public_pane_id,
-                    workspace_id,
-                    tab_id: self.public_tab_id(ws_idx, tab_idx).unwrap(),
-                    source: params.source,
-                    format: params.format,
-                    text: snapshot.text,
-                    revision: 0,
-                    truncated: snapshot.truncated,
-                },
+    fn resolve_pane_read(
+        &self,
+        params: &PaneReadParams,
+    ) -> Option<(&crate::terminal::TerminalRuntime, PaneReadResult)> {
+        let (ws_idx, pane_id) = self.parse_pane_id(&params.pane_id)?;
+        let public_pane_id = self.public_pane_id(ws_idx, pane_id)?;
+        let (pane, workspace_id) = self.lookup_runtime(ws_idx, pane_id)?;
+        let tab_idx = self
+            .state
+            .workspaces
+            .get(ws_idx)?
+            .find_tab_index_for_pane(pane_id)?;
+        Some((
+            pane,
+            PaneReadResult {
+                pane_id: public_pane_id,
+                workspace_id,
+                tab_id: self.public_tab_id(ws_idx, tab_idx)?,
+                source: params.source,
+                format: params.format,
+                text: String::new(),
+                revision: 0,
+                truncated: false,
             },
-        )
+        ))
+    }
+
+    pub(crate) fn read_watched_pane(
+        &self,
+        params: &PaneReadParams,
+        slot: &crate::pane::OutputWaitSlot,
+        frozen: Option<std::sync::Arc<crate::pane::TerminalReadSnapshot>>,
+    ) -> Result<crate::api::WatchedPaneRead, crate::api::schema::ErrorBody> {
+        let (pane, mut read) =
+            self.resolve_pane_read(params)
+                .ok_or_else(|| crate::api::schema::ErrorBody {
+                    code: "pane_not_found".into(),
+                    message: format!("pane {} not found", params.pane_id),
+                })?;
+        let snapshot = if let Some(frozen) = frozen {
+            // An interactive alternate-screen harvest hides its intermediate
+            // scrolling, but the watcher must still observe later output.
+            pane.arm_output_wait(slot);
+            frozen
+        } else {
+            use crate::api::schema::ReadSource;
+            let lines = match params.source {
+                ReadSource::Recent | ReadSource::RecentUnwrapped => {
+                    Some(params.lines.unwrap_or(80))
+                }
+                _ => params.lines,
+            }
+            .map(|lines| lines.min(1000));
+            let options = crate::pane::OutputReadOptions {
+                source: params.source,
+                format: params.format,
+                lines,
+            };
+            pane.watch_output_snapshot(slot, options, || {
+                crate::app::api_helpers::read_terminal_snapshot(
+                    pane,
+                    options.source,
+                    options.format,
+                    options.lines,
+                )
+            })
+        };
+        read.truncated = snapshot.truncated;
+        Ok(crate::api::WatchedPaneRead { read, snapshot })
     }
 
     pub(super) fn handle_pane_report_agent(
@@ -2935,6 +2982,81 @@ mod tests {
             };
             assert_eq!(matches, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn watched_pane_reads_share_extraction_but_refresh_on_content_and_viewport_changes() {
+        use crate::api::schema::{ReadFormat, ReadIntent, ReadSource};
+        use crate::pane::OutputWaitSlot;
+        use crate::terminal::TerminalRuntime;
+        use std::sync::Arc;
+
+        let (mut app, pane_id) = app_with_test_workspace();
+        let root = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.terminal_id_for_pane(0, root).unwrap();
+        app.terminal_runtimes.insert(
+            terminal_id.clone(),
+            TerminalRuntime::test_with_scrollback_bytes(
+                24,
+                4,
+                100_000,
+                b"one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven",
+            ),
+        );
+
+        let params = PaneReadParams {
+            pane_id,
+            source: ReadSource::Visible,
+            lines: None,
+            format: ReadFormat::Text,
+            strip_ansi: true,
+            intent: ReadIntent::Interactive,
+        };
+        let a = OutputWaitSlot::default();
+        let b = OutputWaitSlot::default();
+        let read = |params: &PaneReadParams, slot: &OutputWaitSlot| {
+            app.read_watched_pane(params, slot, None).unwrap().snapshot
+        };
+        let bottom = read(&params, &a);
+        assert!(Arc::ptr_eq(&bottom, &read(&params, &b)));
+        let limited = read(
+            &PaneReadParams {
+                lines: Some(1),
+                ..params.clone()
+            },
+            &b,
+        );
+        assert!(limited.truncated);
+        assert!(!Arc::ptr_eq(&bottom, &limited));
+        assert!(Arc::ptr_eq(&bottom, &read(&params, &a)));
+
+        let runtime = app.terminal_runtimes.get(&terminal_id).unwrap();
+        runtime.scroll_up(2);
+        let scrolled = read(&params, &b);
+        assert_ne!(bottom.text, scrolled.text);
+        assert!(Arc::ptr_eq(&scrolled, &read(&params, &a)));
+        runtime.scroll_reset();
+        runtime.test_process_pty_bytes(b"\r\nnew");
+        let updated = read(&params, &a);
+        assert!(updated.text.contains("new"));
+        assert!(Arc::ptr_eq(&updated, &read(&params, &b)));
+        runtime.resize(5, 30, 0, 0);
+        let resized = read(&params, &a);
+        assert!(!Arc::ptr_eq(&updated, &resized));
+        runtime.test_process_pty_bytes(b"\x1b[?1049h\x1b[Halternate");
+        let alternate = read(&params, &b);
+        assert!(alternate.text.contains("alternate"));
+        assert!(!alternate.text.contains("new"));
+        runtime.clear_screen().unwrap();
+        let cleared = read(&params, &a);
+        assert_eq!(cleared.text, runtime.visible_text());
+        assert!(!Arc::ptr_eq(&alternate, &cleared));
+
+        drop(a);
+        drop(b);
+        let restarted = read(&params, &OutputWaitSlot::default());
+        assert_eq!(cleared, restarted);
+        assert!(!Arc::ptr_eq(&cleared, &restarted));
     }
 
     #[tokio::test]

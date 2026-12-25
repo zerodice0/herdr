@@ -394,6 +394,7 @@ comptime {
             @export(&c.kitty_graphics_image_get_multi, .{ .name = "ghostty_kitty_graphics_image_get_multi" });
             @export(&c.kitty_graphics_placement_iterator_new, .{ .name = "ghostty_kitty_graphics_placement_iterator_new" });
             @export(&c.kitty_graphics_placement_iterator_free, .{ .name = "ghostty_kitty_graphics_placement_iterator_free" });
+            @export(&c.kitty_graphics_placement_iterator_render, .{ .name = "ghostty_kitty_graphics_placement_iterator_render" });
             @export(&c.kitty_graphics_placement_iterator_set, .{ .name = "ghostty_kitty_graphics_placement_iterator_set" });
             @export(&c.kitty_graphics_placement_next, .{ .name = "ghostty_kitty_graphics_placement_next" });
             @export(&c.kitty_graphics_placement_get, .{ .name = "ghostty_kitty_graphics_placement_get" });
@@ -408,6 +409,7 @@ comptime {
         if (features.grid_introspection) {
             @export(&c.grid_ref_cell, .{ .name = "ghostty_grid_ref_cell" });
             @export(&c.grid_ref_row, .{ .name = "ghostty_grid_ref_row" });
+            @export(&c.grid_ref_row_view, .{ .name = "ghostty_grid_ref_row_view" });
             @export(&c.grid_ref_graphemes, .{ .name = "ghostty_grid_ref_graphemes" });
             @export(&c.grid_ref_hyperlink_uri, .{ .name = "ghostty_grid_ref_hyperlink_uri" });
             @export(&c.grid_ref_style, .{ .name = "ghostty_grid_ref_style" });

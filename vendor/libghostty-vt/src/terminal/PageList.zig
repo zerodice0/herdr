@@ -178,25 +178,8 @@ const Node = struct {
                     compressed.page.memory.len,
                 );
 
-                const page_ = compressed.cloneBuf(memory) catch |err| {
-                    // The encoded data was produced by our codec and remains
-                    // immutable while compressed. Failure is internal
-                    // corruption, matching the normal restoration boundary.
-                    switch (err) {
-                        error.TruncatedInput,
-                        error.InvalidOffset,
-                        error.OutputTooSmall,
-                        error.OutputSizeMismatch,
-                        => {},
-                    }
-
-                    alloc.free(memory);
-                    log.err("failed to clone compressed page err={}", .{err});
-                    @panic("failed to clone compressed terminal page");
-                };
-
                 break :owned .{ .owned = .{
-                    .page = page_,
+                    .page = cloneCompressed(compressed, memory),
                     .alloc = alloc,
                 } };
             },
@@ -305,6 +288,71 @@ const Node = struct {
         };
     }
 };
+
+fn cloneCompressed(
+    compressed: *const compression.Page,
+    memory: []align(std.heap.page_size_min) u8,
+) Page {
+    return compressed.cloneBuf(memory) catch |err| {
+        // This block was produced by our codec and is immutable. Any decode
+        // error is internal corruption, just as in Node.restore.
+        log.err("failed to clone compressed page err={}", .{err});
+        @panic("failed to clone compressed terminal page");
+    };
+}
+
+/// Read successive nodes with at most one reusable decode buffer and without
+/// touching their retained mappings. The returned view is valid only until
+/// the next read or deinit, and requires exclusive access to the list.
+pub const PageReadScratch = struct {
+    alloc: Allocator,
+    memory: ?[]align(std.heap.page_size_min) u8 = null,
+    decoded: Page = undefined,
+
+    pub const SparseRows = compression.Page.SparseRows;
+
+    pub const View = struct {
+        /// When sparse_rows is set, this is metadata only. The raw memory
+        /// must not be used; the sparse rows need no managed page lookups.
+        page: *const Page,
+        sparse_rows: ?SparseRows = null,
+    };
+
+    pub fn deinit(self: *PageReadScratch) void {
+        if (self.memory) |memory| self.alloc.free(memory);
+    }
+
+    pub fn read(self: *PageReadScratch, node: *const List.Node) Allocator.Error!View {
+        switch (node.data) {
+            .resident => |*page_| return .{ .page = page_ },
+            .compressed => |*compressed| {
+                if (compressed.sparseRows()) |rows_| return .{
+                    .page = &compressed.page,
+                    .sparse_rows = rows_,
+                };
+
+                const needed = compressed.page.memory.len;
+                if (self.memory == null or self.memory.?.len < needed) {
+                    // No borrowed page survives this call, so grow without
+                    // retaining or copying the previous decode buffer.
+                    if (self.memory) |memory| self.alloc.free(memory);
+                    self.memory = null;
+                    self.memory = try self.alloc.alignedAlloc(
+                        u8,
+                        .fromByteUnits(std.heap.page_size_min),
+                        needed,
+                    );
+                }
+                self.decoded = cloneCompressed(compressed, self.memory.?);
+                return .{ .page = &self.decoded };
+            },
+        }
+    }
+};
+
+pub fn pageReadScratch(self: *const PageList) PageReadScratch {
+    return .{ .alloc = self.pool.alloc };
+}
 
 /// The memory pool we get page nodes from.
 ///
@@ -5078,7 +5126,12 @@ fn compressPage(self: *PageList, node: *List.Node) bool {
             error.OutputTooSmall,
             => return false,
         };
-        if (result) |compressed| dirty_len = compressed.encoded.len;
+        // The optional sparse rows are written straight to the final
+        // allocation; only the LZ4 block was written to scratch.
+        if (result) |compressed| dirty_len = if (compressed.sparse_block_end == 0)
+            compressed.encoded.len
+        else
+            compressed.sparse_block_end;
         break :candidate result;
     };
 

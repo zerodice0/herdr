@@ -13,13 +13,14 @@ use std::fs;
 use crate::api::schema::{
     ErrorBody, ErrorResponse, Method, Request, ResponseResult, ServerCapabilities, SuccessResponse,
 };
-use crate::api::subscriptions::ActiveSubscription;
+use crate::api::subscriptions::{ActiveSubscription, SubscriptionBatch};
 use crate::api::wait::{prompt_agent, wait_for_agent, wait_for_event, wait_for_output};
 use crate::api::{request_changes_ui, socket_path, ApiRequestMessage, ApiRequestSender, EventHub};
 use crate::ipc::{
     bind_local_listener, is_connection_closed_error, local_stream_peer_closed,
     poll_local_stream_read_line, remove_socket_file_if_owned, set_local_stream_polling,
-    socket_file_identity, LocalStream, LocalStreamReadCount, SocketFileIdentity,
+    socket_file_identity, LocalStream, LocalStreamReadCount, PeerWatch, SocketFileIdentity,
+    WaitConnections, WaitSignal,
 };
 #[cfg(unix)]
 use crate::ipc::{poll_local_stream_read, LocalStreamRead};
@@ -30,6 +31,7 @@ mod subscription_socket_tests;
 
 const SOCKET_PERMISSION_MODE: u32 = 0o600;
 pub(super) const CONNECTION_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const OUTPUT_SETTLE_DELAY: Duration = Duration::from_millis(20);
 pub(super) const APP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const INITIAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -40,12 +42,38 @@ pub struct ServerHandle {
     _thread: std::thread::JoinHandle<()>,
     path: PathBuf,
     identity: SocketFileIdentity,
-    running: Arc<AtomicBool>,
+    state: Arc<ServerRunState>,
+}
+
+struct ServerRunState {
+    running: AtomicBool,
+    waiting: WaitConnections,
+}
+
+impl ServerRunState {
+    fn new() -> Self {
+        Self {
+            running: AtomicBool::new(true),
+            waiting: WaitConnections::default(),
+        }
+    }
+
+    fn connection(&self) -> ConnectionContext<'_> {
+        ConnectionContext {
+            running: &self.running,
+            waiting: Some(&self.waiting),
+        }
+    }
+
+    fn stop(&self) {
+        self.running.store(false, Ordering::Relaxed);
+        self.waiting.stop();
+    }
 }
 
 impl Drop for ServerHandle {
     fn drop(&mut self) {
-        self.running.store(false, Ordering::Relaxed);
+        self.state.stop();
 
         if let Err(err) = self.remove_socket_file_if_owned() {
             if err.kind() != std::io::ErrorKind::NotFound {
@@ -119,19 +147,19 @@ fn start_server_inner(
         };
     }
 
-    let running = Arc::new(AtomicBool::new(true));
-    let listener_running = Arc::clone(&running);
+    let state = Arc::new(ServerRunState::new());
+    let listener_state = Arc::clone(&state);
     let spawned = crate::thread_spawn::spawn_named("herdr-api-accept", move || {
         run_accept_loop(
             listener.incoming(),
-            &listener_running,
+            &listener_state.running,
             ACCEPT_ERROR_BACKOFF,
             |stream| {
                 let api_tx = api_tx.clone();
                 let event_hub = event_hub.clone();
                 let capabilities = capabilities.clone();
                 let server_stop = server_stop.clone();
-                let connection_running = Arc::clone(&listener_running);
+                let connection_state = Arc::clone(&listener_state);
                 #[cfg(unix)]
                 let ssh_agents = ssh_agents.clone();
                 spawn_connection_handler(move || {
@@ -139,7 +167,7 @@ fn start_server_inner(
                         stream,
                         &api_tx,
                         &event_hub,
-                        &connection_running,
+                        connection_state.connection(),
                         capabilities,
                         server_stop.as_ref(),
                         #[cfg(unix)]
@@ -165,7 +193,7 @@ fn start_server_inner(
         _thread: thread,
         path,
         identity,
-        running,
+        state,
     })
 }
 
@@ -319,7 +347,10 @@ fn handle_connection(
         stream,
         api_tx,
         event_hub,
-        running,
+        ConnectionContext {
+            running,
+            waiting: None,
+        },
         capabilities,
         None,
         #[cfg(unix)]
@@ -331,7 +362,7 @@ fn handle_connection_with_stop(
     mut stream: LocalStream,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
-    running: &Arc<AtomicBool>,
+    connection: ConnectionContext<'_>,
     capabilities: Option<ServerCapabilities>,
     server_stop: Option<&ServerStop>,
     #[cfg(unix)] ssh_agents: Option<&crate::platform::ssh_agent::SshAgentRegistry>,
@@ -415,7 +446,7 @@ fn handle_connection_with_stop(
             )?;
             set_local_stream_polling(&mut stream, true)?;
             let mut byte = [0];
-            while running.load(Ordering::Relaxed) {
+            while connection.running.load(Ordering::Relaxed) {
                 match poll_local_stream_read(&mut stream, &mut byte)? {
                     LocalStreamRead::Pending => {
                         // SSH can unlink an inherited socket after its bridge's lease closes.
@@ -434,7 +465,7 @@ fn handle_connection_with_stop(
                 params,
                 api_tx,
                 event_hub,
-                running,
+                connection,
             );
             match &result {
                 Ok(()) => crate::logging::api_request_completed(
@@ -456,7 +487,7 @@ fn handle_connection_with_stop(
                 &mut stream,
                 api_tx,
                 event_hub,
-                running,
+                connection,
             )?;
             finish_wait_response(&mut stream, response, &request_id, method, changes_ui)
         }
@@ -467,7 +498,7 @@ fn handle_connection_with_stop(
                 &mut stream,
                 api_tx,
                 event_hub,
-                running,
+                connection,
             )?;
             finish_wait_response(&mut stream, response, &request_id, method, changes_ui)
         }
@@ -478,13 +509,13 @@ fn handle_connection_with_stop(
                 &mut stream,
                 api_tx,
                 event_hub,
-                running,
+                connection,
             )?;
             finish_wait_response(&mut stream, response, &request_id, method, changes_ui)
         }
         Method::PaneWaitForOutput(params) => {
             let response =
-                wait_for_output(request_id.clone(), params, &mut stream, api_tx, running)?;
+                wait_for_output(request_id.clone(), params, &mut stream, api_tx, connection)?;
             finish_wait_response(&mut stream, response, &request_id, method, changes_ui)
         }
         method_body => {
@@ -826,8 +857,9 @@ fn stream_subscriptions(
     params: crate::api::schema::EventsSubscribeParams,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
-    running: &Arc<AtomicBool>,
+    connection: ConnectionContext<'_>,
 ) -> std::io::Result<()> {
+    let connection = connection.watch(&stream);
     let event_start_sequence = event_hub.current_sequence();
     let mut subscriptions = Vec::with_capacity(params.subscriptions.len());
     for (index, subscription) in params.subscriptions.into_iter().enumerate() {
@@ -838,6 +870,7 @@ fn stream_subscriptions(
             api_tx,
             event_hub,
             event_start_sequence,
+            Some(connection.signal()),
         ) {
             Ok(active) => active,
             Err(mut response) => {
@@ -867,21 +900,29 @@ fn stream_subscriptions(
         return Err(err);
     }
 
+    let mut batch = SubscriptionBatch::new(&subscriptions);
+    let _listener = if batch.has_history() {
+        Some(event_hub.listen(connection.signal(), false))
+    } else if subscriptions.iter().any(ActiveSubscription::watches_layout) {
+        Some(event_hub.listen(connection.signal(), true))
+    } else {
+        None
+    };
     let mut next_sample = Instant::now();
     loop {
-        if should_stop_connection(&mut stream, running)? {
+        let seen = connection.signal().generation();
+        if connection.should_stop(&mut stream)? {
             return Ok(());
         }
 
-        // Read before polling so an event pushed meanwhile ends the wait at once.
-        let seen_sequence = event_hub.current_sequence();
         let now = Instant::now();
         let sample_due = now >= next_sample;
         if sample_due {
             next_sample = now + CONNECTION_POLL_INTERVAL;
         }
-        for subscription in &mut subscriptions {
-            let events = match subscription.poll_batch(api_tx, event_hub, sample_due) {
+        batch.collect(&subscriptions, event_hub);
+        for (index, subscription) in subscriptions.iter_mut().enumerate() {
+            let events = match batch.poll(index, subscription, api_tx, event_hub, sample_due) {
                 Ok(events) => events,
                 Err(error) => {
                     write_json_line_allow_disconnect(
@@ -895,7 +936,7 @@ fn stream_subscriptions(
                 }
             };
             for event in events {
-                if should_stop_connection(&mut stream, running)? {
+                if connection.should_stop(&mut stream)? {
                     return Ok(());
                 }
                 if let Err(err) = write_json_line(&mut stream, &event) {
@@ -906,10 +947,15 @@ fn stream_subscriptions(
                 }
             }
         }
-        event_hub.wait_after(
-            seen_sequence,
-            next_sample.saturating_duration_since(Instant::now()),
-        );
+        let sample_at = subscriptions
+            .iter()
+            .any(|subscription| subscription.needs_sample(event_hub))
+            .then_some(next_sample);
+        connection.wait_after(seen, sample_at);
+        if sample_at.is_none() {
+            // Let the rest of a line arrive before reading what woke us.
+            next_sample = next_sample.max(Instant::now() + OUTPUT_SETTLE_DELAY);
+        }
     }
 }
 
@@ -947,15 +993,47 @@ fn write_json_line_allow_disconnect<T: serde::Serialize>(
     write_text_line_allow_disconnect(stream, &encoded)
 }
 
-pub(super) fn should_stop_connection(
-    stream: &mut LocalStream,
-    running: &Arc<AtomicBool>,
-) -> std::io::Result<bool> {
-    if !running.load(Ordering::Relaxed) {
-        return Ok(true);
+#[derive(Clone, Copy)]
+pub(super) struct ConnectionContext<'a> {
+    running: &'a AtomicBool,
+    waiting: Option<&'a WaitConnections>,
+}
+
+impl<'a> ConnectionContext<'a> {
+    pub(super) fn watch(self, stream: &LocalStream) -> ConnectionWait<'a> {
+        ConnectionWait {
+            running: self.running,
+            peer: PeerWatch::register(self.waiting, stream),
+        }
+    }
+}
+
+pub(super) struct ConnectionWait<'a> {
+    running: &'a AtomicBool,
+    peer: PeerWatch<'a>,
+}
+
+impl ConnectionWait<'_> {
+    pub(super) fn signal(&self) -> &Arc<WaitSignal> {
+        self.peer.signal()
     }
 
-    local_stream_peer_closed(stream)
+    pub(super) fn should_stop(&self, stream: &mut LocalStream) -> io::Result<bool> {
+        if !self.running.load(Ordering::Relaxed) || self.peer.closed() {
+            return Ok(true);
+        }
+        local_stream_peer_closed(stream)
+    }
+
+    pub(super) fn wait_after(&self, seen: u64, deadline: Option<Instant>) {
+        let deadline = if self.peer.needs_poll() {
+            let poll = Instant::now() + CONNECTION_POLL_INTERVAL;
+            Some(deadline.map_or(poll, |deadline| deadline.min(poll)))
+        } else {
+            deadline
+        };
+        self.signal().wait_after(seen, deadline);
+    }
 }
 
 pub(super) fn dispatch_to_app_with_timeout(
@@ -964,6 +1042,42 @@ pub(super) fn dispatch_to_app_with_timeout(
     timeout: Option<Duration>,
 ) -> String {
     dispatch_to_app(request, api_tx, timeout, None, None)
+}
+
+pub(super) fn dispatch_watched_read(
+    request_id: String,
+    mut params: crate::api::schema::PaneReadParams,
+    slot: &crate::pane::OutputWaitSlot,
+    api_tx: &ApiRequestSender,
+) -> Result<crate::api::WatchedPaneRead, ErrorResponse> {
+    let reply = crate::api::WatchReadReply::default();
+    params.intent = crate::api::schema::ReadIntent::Watch(slot.clone(), reply.clone());
+    let response = dispatch_to_app_with_timeout(
+        Request {
+            id: request_id.clone(),
+            method: Method::PaneRead(params),
+        },
+        api_tx,
+        Some(APP_RESPONSE_TIMEOUT),
+    );
+    if response.is_empty() {
+        if let Some(result) = reply.take() {
+            return result.map_err(|error| ErrorResponse {
+                id: request_id,
+                error,
+            });
+        }
+    }
+    // Dispatch itself can fail before the app writes a typed response.
+    Err(
+        serde_json::from_str(&response).unwrap_or_else(|_| ErrorResponse {
+            id: request_id,
+            error: ErrorBody {
+                code: "internal_error".into(),
+                message: "failed to decode pane read result".into(),
+            },
+        }),
+    )
 }
 
 pub(super) fn dispatch_to_app_with_caller_timeout(
@@ -1127,7 +1241,10 @@ mod tests {
                 server,
                 &tx,
                 &EventHub::default(),
-                &Arc::new(AtomicBool::new(true)),
+                ConnectionContext {
+                    running: &AtomicBool::new(true),
+                    waiting: None,
+                },
                 None,
                 None,
                 Some(&worker_registry),
@@ -1663,32 +1780,31 @@ mod tests {
         let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
         let (first_read_tx, first_read_rx) = std::sync::mpsc::channel();
         let responder = std::thread::spawn(move || {
+            let watch = crate::pane::TestOutputWatch::default();
             let mut notified = false;
             while let Some(msg) = api_rx.blocking_recv() {
-                assert!(matches!(msg.request.method, Method::PaneRead(_)));
+                let Method::PaneRead(params) = msg.request.method else {
+                    panic!("expected pane read");
+                };
+                let crate::api::schema::ReadIntent::Watch(slot, reply) = params.intent else {
+                    panic!("expected a watched read");
+                };
+                watch.arm(&slot);
                 if !notified {
                     first_read_tx.send(()).unwrap();
                     notified = true;
                 }
                 msg.respond_to
-                    .send(
-                        serde_json::to_string(&SuccessResponse {
-                            id: msg.request.id,
-                            result: ResponseResult::PaneRead {
-                                read: crate::api::schema::PaneReadResult {
-                                    pane_id: "pane_1".into(),
-                                    workspace_id: "ws_1".into(),
-                                    tab_id: "tab_1".into(),
-                                    source: crate::api::schema::ReadSource::RecentUnwrapped,
-                                    format: crate::api::schema::ReadFormat::Text,
-                                    text: String::new(),
-                                    revision: 0,
-                                    truncated: false,
-                                },
-                            },
-                        })
-                        .unwrap(),
-                    )
+                    .send(reply.complete_test(crate::api::schema::PaneReadResult {
+                        pane_id: "pane_1".into(),
+                        workspace_id: "ws_1".into(),
+                        tab_id: "tab_1".into(),
+                        source: crate::api::schema::ReadSource::RecentUnwrapped,
+                        format: crate::api::schema::ReadFormat::Text,
+                        text: String::new(),
+                        revision: 0,
+                        truncated: false,
+                    }))
                     .unwrap();
             }
         });
@@ -1700,12 +1816,18 @@ mod tests {
         client.write_all(b"\n").unwrap();
         client.flush().unwrap();
 
-        let running = Arc::new(AtomicBool::new(true));
-        let server_running = Arc::clone(&running);
-        let event_hub = EventHub::default();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let server_thread = std::thread::spawn(move || {
-            let result = handle_connection(server, &api_tx, &event_hub, &server_running, None);
+            let state = ServerRunState::new();
+            let result = handle_connection_with_stop(
+                server,
+                &api_tx,
+                &EventHub::default(),
+                state.connection(),
+                None,
+                None,
+                None,
+            );
             done_tx.send(result).unwrap();
         });
 
@@ -1716,7 +1838,6 @@ mod tests {
         assert!(result.is_ok());
 
         server_thread.join().unwrap();
-        drop(running);
         responder.join().unwrap();
     }
 
@@ -1810,6 +1931,49 @@ mod tests {
     }
 
     #[test]
+    fn peer_monitor_notifies_only_the_disconnected_waiter() {
+        let state = ServerRunState::new();
+        let (client, mut server, path) = local_stream_pair("peer-disconnect");
+        let (_other_client, other_server, other_path) = local_stream_pair("peer-connected");
+        let connection = state.connection().watch(&server);
+        let other = state.connection().watch(&other_server);
+
+        assert!(!connection.peer.needs_poll());
+        assert!(!connection.should_stop(&mut server).unwrap());
+        let other_seen = other.signal().generation();
+        let seen = connection.signal().generation();
+        let disconnect = std::thread::spawn(move || drop(client));
+        connection.wait_after(seen, Some(Instant::now() + Duration::from_secs(2)));
+        assert!(connection.peer.closed());
+        assert_eq!(other.signal().generation(), other_seen);
+        disconnect.join().unwrap();
+        drop(connection);
+        drop(other);
+        fs::remove_file(path).unwrap();
+        fs::remove_file(other_path).unwrap();
+    }
+
+    #[test]
+    fn unread_bytes_fall_back_to_probing_and_do_not_hide_disconnect() {
+        let state = ServerRunState::new();
+        let (mut client, mut server, path) = local_stream_pair("peer-extra");
+        let connection = state.connection().watch(&server);
+        assert!(!connection.peer.needs_poll());
+
+        let seen = connection.signal().generation();
+        client.write_all(b"unread data after the request").unwrap();
+        connection.wait_after(seen, Some(Instant::now() + Duration::from_secs(2)));
+        assert!(connection.peer.needs_poll());
+        assert!(!connection.should_stop(&mut server).unwrap());
+
+        drop(client);
+        connection.wait_after(connection.signal().generation(), None);
+        assert!(connection.should_stop(&mut server).unwrap());
+        drop(connection);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn subscriptions_stop_when_client_disconnects() {
         let (api_tx, _api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
         let (mut client, server, _path) = local_stream_pair("api-sub-disconnect");
@@ -1821,12 +1985,19 @@ mod tests {
         client.write_all(b"\n").unwrap();
         client.flush().unwrap();
 
-        let running = Arc::new(AtomicBool::new(true));
-        let server_running = Arc::clone(&running);
-        let event_hub = EventHub::default();
+        let state = Arc::new(ServerRunState::new());
+        let worker_state = Arc::clone(&state);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let server_thread = std::thread::spawn(move || {
-            let result = handle_connection(server, &api_tx, &event_hub, &server_running, None);
+            let result = handle_connection_with_stop(
+                server,
+                &api_tx,
+                &EventHub::default(),
+                worker_state.connection(),
+                None,
+                None,
+                None,
+            );
             done_tx.send(result).unwrap();
         });
 
@@ -1854,12 +2025,19 @@ mod tests {
         client.write_all(b"\n").unwrap();
         client.flush().unwrap();
 
-        let running = Arc::new(AtomicBool::new(true));
-        let server_running = Arc::clone(&running);
-        let event_hub = EventHub::default();
+        let state = Arc::new(ServerRunState::new());
+        let worker_state = Arc::clone(&state);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let server_thread = std::thread::spawn(move || {
-            let result = handle_connection(server, &api_tx, &event_hub, &server_running, None);
+            let result = handle_connection_with_stop(
+                server,
+                &api_tx,
+                &EventHub::default(),
+                worker_state.connection(),
+                None,
+                None,
+                None,
+            );
             done_tx.send(result).unwrap();
         });
 
@@ -1867,7 +2045,7 @@ mod tests {
         let ack: serde_json::Value = serde_json::from_str(&ack).unwrap();
         assert_eq!(ack["result"]["type"], "subscription_started");
 
-        running.store(false, Ordering::Relaxed);
+        state.stop();
 
         let result = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(result.is_ok());

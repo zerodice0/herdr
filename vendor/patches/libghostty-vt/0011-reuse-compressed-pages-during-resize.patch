@@ -14,7 +14,7 @@ index 6404af5..12b8017 100644
   * Set an option on the terminal.
   *
 diff --git a/vendor/libghostty-vt/src/lib_vt.zig b/vendor/libghostty-vt/src/lib_vt.zig
-index df8ff42..3bdac2d 100644
+index a4ef1d8..dc7f385 100644
 --- a/vendor/libghostty-vt/src/lib_vt.zig
 +++ b/vendor/libghostty-vt/src/lib_vt.zig
 @@ -320,6 +320,7 @@ comptime {
@@ -26,10 +26,10 @@ index df8ff42..3bdac2d 100644
          @export(&c.terminal_vt_write, .{ .name = "ghostty_terminal_vt_write" });
          @export(&c.terminal_vt_write_until_ground, .{ .name = "ghostty_terminal_vt_write_until_ground" });
 diff --git a/vendor/libghostty-vt/src/terminal/PageList.zig b/vendor/libghostty-vt/src/terminal/PageList.zig
-index 0508994..7859c1e 100644
+index 194d19f..30e0040 100644
 --- a/vendor/libghostty-vt/src/terminal/PageList.zig
 +++ b/vendor/libghostty-vt/src/terminal/PageList.zig
-@@ -1244,14 +1244,11 @@ pub const Resize = struct {
+@@ -1292,14 +1292,11 @@ pub const Resize = struct {
      };
  };
  
@@ -46,7 +46,7 @@ index 0508994..7859c1e 100644
      self.page_compression.reset();
      self.page_compression.markActivity();
  
-@@ -1390,55 +1387,35 @@ fn resizeCols(
+@@ -1438,55 +1435,35 @@ fn resizeCols(
          if (c.untrack) self.untrackPin(c.tracked_pin);
      };
  
@@ -128,7 +128,7 @@ index 0508994..7859c1e 100644
      // Reflowed source pages are stashed for reuse as destination
      // pages (see recycle_node). Whether we succeed or fail, a stashed
      // node must not outlive the reflow.
-@@ -1452,39 +1429,55 @@ fn resizeCols(
+@@ -1500,39 +1477,55 @@ fn resizeCols(
      self.pages.first = first_rewritten_node;
      self.pages.last = first_rewritten_node;
  
@@ -207,7 +207,7 @@ index 0508994..7859c1e 100644
      // If our total rows is less than our active rows, we need to grow.
      // This can happen if you're growing columns such that enough active
      // rows unwrap that we no longer have enough.
-@@ -1546,6 +1539,30 @@ fn resizeCols(
+@@ -1594,6 +1587,30 @@ fn resizeCols(
      }
  }
  
@@ -238,7 +238,7 @@ index 0508994..7859c1e 100644
  // We use a cursor to track where we are in the src/dst. This is very
  // similar to Screen.Cursor, so see that for docs on individual fields.
  // We don't use a Screen because we don't need all the same data and we
-@@ -1554,6 +1571,9 @@ const ReflowCursor = struct {
+@@ -1602,6 +1619,9 @@ const ReflowCursor = struct {
      x: size.CellCountInt,
      y: size.CellCountInt,
      pending_wrap: bool,
@@ -248,7 +248,7 @@ index 0508994..7859c1e 100644
      node: *List.Node,
      page: *pagepkg.Page,
      page_row: *pagepkg.Row,
-@@ -1615,12 +1635,91 @@ const ReflowCursor = struct {
+@@ -1663,12 +1683,91 @@ const ReflowCursor = struct {
          };
      }
  
@@ -340,7 +340,7 @@ index 0508994..7859c1e 100644
      ) Allocator.Error!void {
          const src_page: *Page = row.node.page();
          const src_row = row.rowAndCell().row;
-@@ -1659,12 +1758,11 @@ const ReflowCursor = struct {
+@@ -1707,12 +1806,11 @@ const ReflowCursor = struct {
  
                  if (cursor_pin != null and p == cursor_pin.?) continue;
  
@@ -356,7 +356,7 @@ index 0508994..7859c1e 100644
                  );
  
                  // We increase our col len to at least include this pin.
-@@ -1702,8 +1800,8 @@ const ReflowCursor = struct {
+@@ -1750,8 +1848,8 @@ const ReflowCursor = struct {
          const cap: Capacity = if (self.cap_memo) |memo| cap: {
              if (memo.src_page == src_page) break :cap memo.cap;
              // Source page changed, fall through to recompute.
@@ -367,7 +367,7 @@ index 0508994..7859c1e 100644
  
          // Our row isn't blank, write any new rows we deferred.
          while (self.new_rows > 0) {
-@@ -1821,19 +1919,10 @@ const ReflowCursor = struct {
+@@ -1869,19 +1967,10 @@ const ReflowCursor = struct {
      fn computeAndMemoizeCap(
          self: *ReflowCursor,
          src_page: *const Page,
@@ -390,7 +390,7 @@ index 0508994..7859c1e 100644
  
          self.cap_memo = .{ .src_page = src_page, .cap = cap };
          return cap;
-@@ -2488,11 +2577,9 @@ const ReflowCursor = struct {
+@@ -2536,11 +2625,9 @@ const ReflowCursor = struct {
      ///
      /// Asserts that the cursor is on the final row of the page.
      ///
@@ -405,7 +405,7 @@ index 0508994..7859c1e 100644
      fn moveLastRowToNewPage(
          self: *ReflowCursor,
          list: *PageList,
-@@ -2506,40 +2593,53 @@ const ReflowCursor = struct {
+@@ -2554,40 +2641,53 @@ const ReflowCursor = struct {
          const old_row = self.page_row;
          const old_x = self.x;
  
@@ -484,7 +484,7 @@ index 0508994..7859c1e 100644
                      p.y != old_page.size.rows - 1) continue;
  
                  p.node = self.node;
-@@ -2680,7 +2780,7 @@ const ReflowCursor = struct {
+@@ -2728,7 +2828,7 @@ const ReflowCursor = struct {
  
          const node = try list.createPage(.{ .cap = cap });
          errdefer comptime unreachable;
@@ -493,7 +493,7 @@ index 0508994..7859c1e 100644
          list.pages.insertAfter(self.node, node);
  
          self.* = .init(node);
-@@ -2700,7 +2800,7 @@ const ReflowCursor = struct {
+@@ -2748,7 +2848,7 @@ const ReflowCursor = struct {
          const new_total_rows: usize = self.total_rows + 1;
          defer self.total_rows = new_total_rows;
  
@@ -502,7 +502,7 @@ index 0508994..7859c1e 100644
              try self.cursorNewPage(list, cap);
          } else {
              self.cursorScroll();
-@@ -3004,33 +3104,31 @@ fn resizeWithoutReflowGrowCols(
+@@ -3052,33 +3152,31 @@ fn resizeWithoutReflowGrowCols(
              page.size.rows,
          );
  
@@ -786,10 +786,10 @@ index d02f7ea..6848d79 100644
 +    }
 +}
 diff --git a/vendor/libghostty-vt/src/terminal/c/main.zig b/vendor/libghostty-vt/src/terminal/c/main.zig
-index d2e0ebd..87bfde2 100644
+index 3741da0..fc8cf91 100644
 --- a/vendor/libghostty-vt/src/terminal/c/main.zig
 +++ b/vendor/libghostty-vt/src/terminal/c/main.zig
-@@ -186,6 +186,7 @@ pub const terminal_free = terminal.free;
+@@ -187,6 +187,7 @@ pub const terminal_free = terminal.free;
  pub const terminal_reset = terminal.reset;
  pub const terminal_clear_screen = terminal.clearScreen;
  pub const terminal_resize = terminal.resize;
@@ -857,12 +857,12 @@ index e825183..5e131bd 100644
      const t: *ZigTerminal = (terminal_ orelse return).terminal;
      t.fullReset();
 diff --git a/vendor/libghostty-vt/src/terminal/compress/Page.zig b/vendor/libghostty-vt/src/terminal/compress/Page.zig
-index 8eb9caa..bd29bf6 100644
+index 0a8ab38..0a60fbd 100644
 --- a/vendor/libghostty-vt/src/terminal/compress/Page.zig
 +++ b/vendor/libghostty-vt/src/terminal/compress/Page.zig
-@@ -49,6 +49,11 @@ page: TerminalPage,
- /// Exact raw LZ4 block for `page.memory`.
- encoded: []u8,
+@@ -57,6 +57,11 @@ encoded: []align(@alignOf(u64)) u8,
+ /// zero columns, and all content changes first restore the page.
+ sparse_block_end: usize,
  
 +/// Computed before decommit. A compressed page can change width only if
 +/// both the removed and re-exposed columns are zero, so these facts remain
@@ -872,16 +872,16 @@ index 8eb9caa..bd29bf6 100644
  /// Allocator which owns `encoded`.
  ///
  /// The allocator's backing state must outlive this compressed page. Storing
-@@ -136,6 +141,7 @@ pub fn init(
-     return .{
+@@ -159,6 +164,7 @@ pub fn init(
          .page = source.*,
-         .encoded = try alloc.dupe(u8, scratch[0..encoded_len]),
+         .encoded = encoded,
+         .sparse_block_end = if (sparse_len != null) encoded_len else 0,
 +        .reflow_summary = source.reflowSummary(),
          .alloc = alloc,
      };
  }
 diff --git a/vendor/libghostty-vt/src/terminal/page.zig b/vendor/libghostty-vt/src/terminal/page.zig
-index 279e0f9..e2784fc 100644
+index 279e0f9..c589ef4 100644
 --- a/vendor/libghostty-vt/src/terminal/page.zig
 +++ b/vendor/libghostty-vt/src/terminal/page.zig
 @@ -1801,6 +1801,41 @@ pub const Page = struct {
@@ -931,7 +931,7 @@ index 279e0f9..e2784fc 100644
      }
  
 +    /// The end of the last nonzero cell, or zero if the row is all zero.
-+    fn nonZeroEnd(cells: []const Cell) usize {
++    pub fn nonZeroEnd(cells: []const Cell) usize {
 +        const lanes = @import("../simd/main.zig").lanes(Backing) orelse 8;
 +        const Group = @Vector(lanes, Backing);
 +        var end = cells.len;

@@ -1,14 +1,16 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use tracing::warn;
 
 use super::{App, GIT_REMOTE_STATUS_REFRESH_INTERVAL, GIT_REPO_DISCOVERY_REFRESH_INTERVAL};
 use crate::events::AppEvent;
-use crate::workspace::{GitStatusCacheEntry, GitStatusRefreshDemand, WorkspaceGitStatus};
+use crate::workspace::{
+    GitStatusCacheEntry, GitStatusRefreshDemand, PackedRefsCache, WorkspaceGitStatus,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WorkspaceGitRefreshItem {
@@ -24,9 +26,9 @@ struct WorkspaceGitRefreshTarget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct WorkspaceGitRefreshJob {
+struct WorkspaceGitRefreshJob<'a> {
     cache_key: PathBuf,
-    cached: Option<GitStatusCacheEntry>,
+    cached: Option<&'a GitStatusCacheEntry>,
     targets: Vec<WorkspaceGitRefreshTarget>,
 }
 
@@ -107,7 +109,16 @@ impl App {
     }
 
     pub(crate) fn start_git_status_refresh_if_due(&mut self, now: Instant) {
-        let Some(deadline) = self.git_refresh_deadline() else {
+        if self.state.workspaces.is_empty() {
+            self.git_status_cache.clear();
+            self.git_packed_refs_cache = None;
+            return;
+        }
+        let mut demand = self.git_refresh_demand();
+        if !demand.ahead_behind {
+            self.git_packed_refs_cache = None;
+        }
+        let Some(deadline) = self.git_refresh_deadline_for(demand) else {
             return;
         };
 
@@ -121,6 +132,8 @@ impl App {
         let workspaces = self.workspace_git_refresh_items(refresh_repo_discovery);
 
         if workspaces.is_empty() {
+            self.git_status_cache.clear();
+            self.git_packed_refs_cache = None;
             self.last_git_remote_status_refresh = now;
             self.git_identity_refresh_requested = false;
             self.git_refresh_spawn_retry_pending = false;
@@ -129,13 +142,31 @@ impl App {
 
         let event_tx = self.event_tx.clone();
         let cache = self.git_status_cache.clone();
-        let mut demand = self.git_refresh_demand();
         if self.git_identity_refresh_requested {
             demand.branch = true;
         }
+        // The worker alone locks this cache. The app can drop its handle
+        // without waiting for a checkout with stalled I/O.
+        let packed = demand
+            .ahead_behind
+            .then(|| Arc::clone(self.git_packed_refs_cache.get_or_insert_with(Arc::default)));
         let spawned = crate::thread_spawn::spawn_named("herdr-git-refresh", move || {
-            let output =
-                refresh_workspace_git_statuses_with_cache_and_demand(workspaces, &cache, demand);
+            let output = if let Some(packed) = packed {
+                let mut packed = packed.lock().unwrap_or_else(PoisonError::into_inner);
+                refresh_workspace_git_statuses_with_cache_and_demand(
+                    workspaces,
+                    &cache,
+                    demand,
+                    &mut packed,
+                )
+            } else {
+                refresh_workspace_git_statuses_with_cache_and_demand(
+                    workspaces,
+                    &cache,
+                    demand,
+                    &mut PackedRefsCache::default(),
+                )
+            };
             let _ = event_tx.blocking_send(AppEvent::GitStatusRefreshed {
                 results: output.results,
                 cache_updates: output.cache_updates,
@@ -175,9 +206,13 @@ impl App {
     }
 
     pub(crate) fn git_refresh_deadline(&self) -> Option<Instant> {
+        self.git_refresh_deadline_for(self.git_refresh_demand())
+    }
+
+    fn git_refresh_deadline_for(&self, demand: GitStatusRefreshDemand) -> Option<Instant> {
         (!self.git_refresh_in_flight
             && !self.state.workspaces.is_empty()
-            && (self.git_identity_refresh_requested || !self.git_refresh_demand().is_empty()))
+            && (self.git_identity_refresh_requested || !demand.is_empty()))
         .then_some(self.last_git_remote_status_refresh + GIT_REMOTE_STATUS_REFRESH_INTERVAL)
     }
 
@@ -218,9 +253,9 @@ impl App {
 fn deduplicate_git_refresh_items(
     items: Vec<WorkspaceGitRefreshItem>,
     cache: &HashMap<PathBuf, GitStatusCacheEntry>,
-) -> Vec<WorkspaceGitRefreshJob> {
+) -> Vec<WorkspaceGitRefreshJob<'_>> {
     let mut indexes = HashMap::<PathBuf, usize>::new();
-    let mut jobs = Vec::<WorkspaceGitRefreshJob>::new();
+    let mut jobs = Vec::<WorkspaceGitRefreshJob<'_>>::new();
 
     for item in items {
         let reconcile = item.cache_key_hint.is_none();
@@ -233,12 +268,12 @@ fn deduplicate_git_refresh_items(
             resolved_identity_cwd: item.resolved_identity_cwd,
         };
         if let Some(&index) = indexes.get(&cache_key) {
-            jobs[index].cached = jobs[index].cached.take().filter(|_| !reconcile);
+            jobs[index].cached = jobs[index].cached.filter(|_| !reconcile);
             jobs[index].targets.push(target);
             continue;
         }
 
-        let cached = cache.get(&cache_key).filter(|_| !reconcile).cloned();
+        let cached = cache.get(&cache_key).filter(|_| !reconcile);
         indexes.insert(cache_key.clone(), jobs.len());
         jobs.push(WorkspaceGitRefreshJob {
             cache_key,
@@ -254,16 +289,18 @@ fn refresh_workspace_git_statuses_with_cache_and_demand(
     items: Vec<WorkspaceGitRefreshItem>,
     cache: &HashMap<PathBuf, GitStatusCacheEntry>,
     demand: GitStatusRefreshDemand,
+    packed: &mut PackedRefsCache,
 ) -> WorkspaceGitRefreshOutput {
-    let mut results = Vec::new();
-    let mut cache_updates = Vec::new();
+    let mut results = Vec::with_capacity(items.len());
+    let jobs = deduplicate_git_refresh_items(items, cache);
+    let mut cache_updates = Vec::with_capacity(jobs.len());
+    let updates = crate::workspace::git_status_snapshots_for_cwds(
+        jobs.iter().map(|job| (job.cache_key.as_path(), job.cached)),
+        demand,
+        packed,
+    );
 
-    for job in deduplicate_git_refresh_items(items, cache) {
-        let (snapshot, cache_entry) = crate::workspace::git_status_snapshot_for_cwd_with_demand(
-            &job.cache_key,
-            job.cached.as_ref(),
-            demand,
-        );
+    for (job, (snapshot, cache_entry)) in jobs.into_iter().zip(updates) {
         if let Some(cache_entry) = cache_entry {
             cache_updates.push((job.cache_key.clone(), cache_entry));
         }
@@ -318,6 +355,7 @@ mod tests {
             ],
             &HashMap::new(),
             GitStatusRefreshDemand::ALL,
+            &mut PackedRefsCache::default(),
         );
 
         assert_eq!(output.cache_updates.len(), 1);
@@ -366,6 +404,7 @@ mod tests {
             items,
             &HashMap::from([(cache_key, cached)]),
             GitStatusRefreshDemand::ALL,
+            &mut PackedRefsCache::default(),
         );
 
         assert_eq!(output.cache_updates.len(), 1);
@@ -436,7 +475,8 @@ mod tests {
                 space: None,
             },
         };
-        let jobs = deduplicate_git_refresh_items(items, &HashMap::from([(cache_key, cached)]));
+        let cache = HashMap::from([(cache_key, cached)]);
+        let jobs = deduplicate_git_refresh_items(items, &cache);
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].cached, None);
     }

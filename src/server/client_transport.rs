@@ -2676,13 +2676,17 @@ mod tests {
             other => panic!("expected maximum-size ClientInput, got {other:?}"),
         }
 
-        protocol::write_message(
-            &mut client_stream,
-            &ClientMessage::Input {
-                data: bracketed_paste_with_total_len(MAX_INPUT_PAYLOAD + 1),
-            },
-        )
-        .expect("write oversized bracketed paste");
+        let mut framer = crate::raw_input::RawInputByteFramer::default();
+        let data = bracketed_paste_with_total_len(MAX_INPUT_PAYLOAD + 1);
+        // The last marker byte also takes this paste over the limit.
+        assert!(framer.push(&data[..MAX_INPUT_PAYLOAD]).is_empty());
+        assert!(framer.flush_timeout().is_empty());
+        let [data]: [Vec<u8>; 1] = framer
+            .push(&data[MAX_INPUT_PAYLOAD..])
+            .try_into()
+            .expect("one complete paste after the split");
+        protocol::write_message(&mut client_stream, &ClientMessage::Input { data })
+            .expect("write oversized bracketed paste");
 
         match recv_server_event(&mut server_event_rx, "oversized paste rejection") {
             ServerEvent::ClientPasteRejected {

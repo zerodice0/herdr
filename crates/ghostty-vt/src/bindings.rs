@@ -1138,6 +1138,16 @@ unsafe extern "C" {
     ) -> GhosttyResult;
 }
 unsafe extern "C" {
+    #[doc = " Borrow the cells of the row at the signed offset from ref, updating ref\n on success. All outputs are required.\n The cells remain valid only until the next terminal mutation; hold the\n same terminal lock throughout access. Stepping past either edge returns\n GHOSTTY_INVALID_VALUE.\n\n @ingroup grid_ref"]
+    pub fn ghostty_grid_ref_row_view(
+        ref_: *mut GhosttyGridRef,
+        row_offset: i32,
+        out_cells: *mut *const GhosttyCell,
+        out_len: *mut u16,
+        out_wrapped: *mut bool,
+    ) -> GhosttyResult;
+}
+unsafe extern "C" {
     #[doc = " Get the grapheme cluster codepoints for the cell at the grid reference's\n position.\n\n Writes the full grapheme cluster (the cell's primary codepoint followed by\n any combining codepoints) into the provided buffer. If the cell has no text,\n out_len is set to 0 and GHOSTTY_SUCCESS is returned.\n\n If the buffer is too small (or NULL), the function returns\n GHOSTTY_OUT_OF_SPACE and writes the required number of codepoints to\n out_len. The caller can then retry with a sufficiently sized buffer.\n\n @param ref Pointer to the grid reference\n @param buf Output buffer of uint32_t codepoints (may be NULL)\n @param buf_len Number of uint32_t elements in the buffer\n @param[out] out_len On success, the number of codepoints written. On\n             GHOSTTY_OUT_OF_SPACE, the required buffer size in codepoints.\n @return GHOSTTY_SUCCESS on success, GHOSTTY_INVALID_VALUE if the ref's\n         node is NULL, GHOSTTY_OUT_OF_SPACE if the buffer is too small\n\n @ingroup grid_ref"]
     pub fn ghostty_grid_ref_graphemes(
         ref_: *const GhosttyGridRef,
@@ -2202,6 +2212,13 @@ unsafe extern "C" {
     pub fn ghostty_kitty_graphics_placement_iterator_free(
         iterator: GhosttyKittyGraphicsPlacementIterator,
     );
+}
+unsafe extern "C" {
+    #[doc = " Populate an iterator with placements for the terminal's current viewport.\n\n Returns intersecting pin-backed placements (including relative placements)\n followed by all virtual placements, whose visibility depends on placeholder\n cells. Do not modify the terminal until iteration is complete.\n\n @param iterator The placement iterator to populate\n @param terminal The terminal handle\n @return GHOSTTY_SUCCESS when ready, GHOSTTY_NO_VALUE if the active screen\n         has no placements or graphics are disabled, GHOSTTY_OUT_OF_MEMORY\n         on allocation failure, GHOSTTY_INVALID_VALUE for NULL handles\n\n @ingroup kitty_graphics"]
+    pub fn ghostty_kitty_graphics_placement_iterator_render(
+        iterator: GhosttyKittyGraphicsPlacementIterator,
+        terminal: GhosttyTerminal,
+    ) -> GhosttyResult;
 }
 unsafe extern "C" {
     #[doc = " Set an option on a placement iterator.\n\n Use GHOSTTY_KITTY_GRAPHICS_PLACEMENT_ITERATOR_OPTION_LAYER with a\n GhosttyKittyPlacementLayer value to filter placements by z-layer.\n The filter is applied during iteration: ghostty_kitty_graphics_placement_next()\n will skip placements that do not match the configured layer.\n\n The default layer is GHOSTTY_KITTY_PLACEMENT_LAYER_ALL (no filtering).\n\n @param iterator The iterator handle (NULL returns GHOSTTY_INVALID_VALUE)\n @param option The option to set\n @param value Pointer to the value (type depends on option; NULL returns\n              GHOSTTY_INVALID_VALUE)\n @return GHOSTTY_SUCCESS on success\n\n @ingroup kitty_graphics"]

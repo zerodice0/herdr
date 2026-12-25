@@ -6,6 +6,58 @@
 #[cfg(unix)]
 pub(crate) mod ssh_agent;
 
+/// File identity and content-change timestamps, without reading the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: std::time::SystemTime,
+    changed: Option<std::time::SystemTime>,
+    pub(crate) is_file: bool,
+}
+
+impl FileStamp {
+    pub(crate) fn of(path: &std::path::Path) -> std::io::Result<Self> {
+        file_stamp(path)
+    }
+
+    pub(crate) fn from_file(file: &std::fs::File) -> std::io::Result<Self> {
+        file_stamp_from_file(file)
+    }
+
+    pub(crate) fn is_settled(&self, now: std::time::SystemTime) -> bool {
+        let old = |time| {
+            now.duration_since(time)
+                .is_ok_and(|age| age >= std::time::Duration::from_secs(2))
+        };
+        old(self.modified) && self.changed.is_none_or(old)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn unix_file_time(seconds: i64, nanos: u32) -> Option<std::time::SystemTime> {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let whole = Duration::from_secs(seconds.unsigned_abs());
+    let time = if seconds < 0 {
+        UNIX_EPOCH.checked_sub(whole)?
+    } else {
+        UNIX_EPOCH.checked_add(whole)?
+    };
+    time.checked_add(Duration::from_nanos(u64::from(nanos)))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn file_stamp(_path: &std::path::Path) -> std::io::Result<FileStamp> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn file_stamp_from_file(_file: &std::fs::File) -> std::io::Result<FileStamp> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 // Native adapters construct only the event classifications their OS can report.
 #[allow(dead_code)]
@@ -848,6 +900,32 @@ fn child_exit_classification_only_checkpoints_interruptions() {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_stamps_agree_between_path_symlink_and_open_file() {
+        let dir = std::env::temp_dir().join(format!("herdr-file-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file");
+        std::fs::write(&path, "contents").unwrap();
+        let link = dir.join("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+
+        let stamp = FileStamp::of(&path).unwrap();
+        let open = std::fs::File::open(&path).unwrap();
+        assert_eq!(stamp, FileStamp::from_file(&open).unwrap());
+        assert_eq!(stamp, FileStamp::of(&link).unwrap());
+        assert!(stamp.is_file);
+        let folder = FileStamp::of(&dir).unwrap();
+        assert!(!folder.is_file);
+        assert_eq!(
+            folder,
+            FileStamp::from_file(&std::fs::File::open(&dir).unwrap()).unwrap()
+        );
+        let missing = FileStamp::of(&dir.join("missing")).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

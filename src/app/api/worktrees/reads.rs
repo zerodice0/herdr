@@ -249,7 +249,7 @@ impl App {
                 source.workspace_idx = result
                     .source_workspace_id
                     .as_ref()
-                    .and_then(|id| self.state.workspaces.iter().position(|ws| &ws.id == id))
+                    .and_then(|id| self.parse_current_workspace_id(id))
                     .filter(|&idx| {
                         let ws = &self.state.workspaces[idx];
                         if let Some(current) = ws.worktree_space() {
@@ -273,9 +273,7 @@ impl App {
                                     == Some(cwd)
                             })
                         }
-                    })
-                    .or_else(|| self.find_parent_workspace_by_key(&source.repo_key))
-                    .or_else(|| self.open_workspace_idx_for_checkout(&source.source_checkout_path));
+                    });
                 match result.request.method {
                     Method::WorktreeList(_) => {
                         self.finish_worktree_list(result.request.id, source, data.entries)

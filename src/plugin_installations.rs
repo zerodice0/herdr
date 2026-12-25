@@ -19,28 +19,27 @@ pub(crate) fn create_lease(installation: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn lease_path(path: &Path) -> Option<PathBuf> {
-    let root = crate::plugin_paths::managed_plugins_dir()
+fn installations_root() -> io::Result<PathBuf> {
+    crate::plugin_paths::managed_plugins_dir()
         .join("github-installations")
         .canonicalize()
-        .ok()?;
+}
+
+fn lease_path(root: &Path, path: &Path) -> Option<PathBuf> {
     let path = path.canonicalize().ok()?;
-    let mut components = path.strip_prefix(&root).ok()?.components();
+    let mut components = path.strip_prefix(root).ok()?.components();
     let installation = root.join(components.next()?).join(components.next()?);
     (components.next()?.as_os_str() == "checkout").then_some(installation)
 }
 
 pub(crate) fn command_lease(leases: &Leases, plugin: &InstalledPluginInfo) -> Option<Arc<File>> {
-    let installation = lease_path(Path::new(&plugin.plugin_root))?;
+    let installation = lease_path(&installations_root().ok()?, Path::new(&plugin.plugin_root))?;
     leases.get(&installation).cloned()
 }
 
 // The caller holds the registry lock, preventing cleanup between registry
 // selection and acquisition. Missing markers denote untracked installations.
-fn retain_checkout(leases: &mut Leases, checkout: &Path) -> io::Result<()> {
-    let Some(installation) = lease_path(checkout) else {
-        return Ok(());
-    };
+fn retain_installation(leases: &mut Leases, installation: PathBuf) -> io::Result<()> {
     if leases.contains_key(&installation) {
         return Ok(());
     }
@@ -60,15 +59,20 @@ fn retain_checkout(leases: &mut Leases, checkout: &Path) -> io::Result<()> {
 
 // Pin failures leave a registered installation unprotected only after it is
 // replaced; plugin store errors must not hide every plugin.
-pub(crate) fn load(leases: &mut Leases) -> io::Result<Vec<InstalledPluginInfo>> {
-    crate::persist::plugin_registry::read(|entries| {
-        for entry in &entries {
-            if let Err(err) = retain_checkout(leases, Path::new(&entry.plugin_root)) {
+pub(crate) fn retain_registered(leases: &mut Leases, entries: &[InstalledPluginInfo]) {
+    if entries.is_empty() {
+        return;
+    }
+    let Ok(root) = installations_root() else {
+        return;
+    };
+    for entry in entries {
+        if let Some(installation) = lease_path(&root, Path::new(&entry.plugin_root)) {
+            if let Err(err) = retain_installation(leases, installation) {
                 tracing::warn!(%err, plugin_root = %entry.plugin_root, "failed to pin plugin installation");
             }
         }
-        Ok(entries)
-    })
+    }
 }
 
 // Unreadable entries are skipped and reported so callers can stay conservative.
@@ -224,9 +228,12 @@ fn reclaim(installation: &Path) -> io::Result<()> {
 pub(crate) fn cleanup() -> io::Result<()> {
     crate::persist::plugin_registry::read(|entries| {
         let mut errors = Vec::new();
+        let root = installations_root().ok();
         for installation in installations(&mut errors) {
-            if entries.iter().any(|entry| {
-                lease_path(Path::new(&entry.plugin_root)).as_ref() == Some(&installation)
+            if root.as_ref().is_some_and(|root| {
+                entries.iter().any(|entry| {
+                    lease_path(root, Path::new(&entry.plugin_root)).as_ref() == Some(&installation)
+                })
             }) {
                 continue;
             }
@@ -263,6 +270,14 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    fn pin_registered(leases: &mut Leases) {
+        crate::persist::plugin_registry::CachedRegistry::default()
+            .refresh(std::time::SystemTime::now(), |entries| {
+                retain_registered(leases, entries)
+            })
+            .unwrap();
+    }
+
     fn installation(id: &str) -> (PathBuf, InstalledPluginInfo) {
         let root = crate::plugin_paths::create_managed_installation(id).unwrap();
         let checkout = root.join("checkout");
@@ -296,8 +311,8 @@ mod tests {
             .unwrap();
             let mut first_server = Leases::new();
             let mut second_server = Leases::new();
-            load(&mut first_server).unwrap();
-            load(&mut second_server).unwrap();
+            pin_registered(&mut first_server);
+            pin_registered(&mut second_server);
             let command = command_lease(&first_server, &old).unwrap();
             crate::persist::plugin_registry::update(|entries| *entries = vec![registered]).unwrap();
             drop(first_server);
@@ -352,7 +367,7 @@ mod tests {
                 "registered local roots protect their files"
             );
             let mut server = Leases::new();
-            load(&mut server).unwrap();
+            pin_registered(&mut server);
             crate::persist::plugin_registry::update(Vec::clear).unwrap();
             cleanup().unwrap();
             assert!(

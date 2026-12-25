@@ -1,3 +1,4 @@
+mod cache;
 mod context;
 mod env;
 mod manifest;
@@ -8,11 +9,12 @@ use super::responses::{encode_error, encode_success};
 use crate::api::schema::{
     InstalledPluginInfo, PaneLinkActivateParams, PluginActionInfo, PluginActionInvokeParams,
     PluginActionListParams, PluginLinkParams, PluginListParams, PluginLogListParams,
-    PluginManifestAction, PluginManifestLinkHandler, PluginPaneCloseParams, PluginPaneFocusParams,
-    PluginPaneInfo, PluginPaneOpenParams, PluginPanePlacement, PluginSetEnabledParams,
-    PluginUnlinkParams, ResponseResult,
+    PluginManifestAction, PluginPaneCloseParams, PluginPaneFocusParams, PluginPaneInfo,
+    PluginPaneOpenParams, PluginPanePlacement, PluginSetEnabledParams, PluginUnlinkParams,
+    ResponseResult,
 };
 use crate::app::App;
+pub(crate) use cache::{PluginRegistryCache, PluginState};
 pub(super) use manifest::normalize_plugin_id;
 use manifest::{
     effective_platforms, ensure_platform_supported, normalize_action_id, normalize_plugin_source,
@@ -25,24 +27,37 @@ pub(crate) use manifest::load_plugin_manifest;
 use runtime::{read_capped_plugin_output, MAX_PLUGIN_COMMANDS_IN_FLIGHT};
 
 impl App {
-    fn replace_installed_plugins(&mut self, entries: Vec<InstalledPluginInfo>) {
-        let entries =
-            crate::persist::plugin_registry::reload_manifests(entries, |path, enabled| {
-                load_plugin_manifest(path, enabled).map_err(|(_, message)| message)
-            });
-        self.state.installed_plugins = entries
-            .into_iter()
-            .map(|plugin| (plugin.plugin_id.clone(), plugin))
-            .collect();
-    }
-
-    fn refresh_installed_plugins(&mut self) -> std::io::Result<()> {
+    pub(in crate::app) fn refresh_installed_plugins(&mut self) -> std::io::Result<()> {
         if !self.policy.persist_plugin_registry {
             return Ok(());
         }
-        let entries = crate::plugin_installations::load(&mut self.plugin_installation_leases)?;
-        self.replace_installed_plugins(entries);
-        Ok(())
+        self.plugin_registry_cache.refresh(
+            &mut self.plugin_installation_leases,
+            &mut self.state.installed_plugins,
+            true,
+        )
+    }
+
+    fn refresh_plugin_dispatch(
+        &mut self,
+        might_dispatch: impl FnOnce(&PluginState) -> bool,
+    ) -> std::io::Result<bool> {
+        let plugins = &mut self.state.installed_plugins;
+        if self.policy.persist_plugin_registry {
+            self.plugin_registry_cache.refresh(
+                &mut self.plugin_installation_leases,
+                plugins,
+                false,
+            )?;
+            if !might_dispatch(plugins) {
+                return Ok(false);
+            }
+            self.plugin_registry_cache.verify_manifest_paths(plugins);
+            Ok(true)
+        } else {
+            plugins.ensure_dispatch_index();
+            Ok(might_dispatch(plugins))
+        }
     }
 
     fn update_installed_plugins<T>(
@@ -95,18 +110,14 @@ impl App {
         if let Err(err) = self.refresh_installed_plugins() {
             return encode_error(id, "plugin_registry_load_failed", err.to_string());
         }
-        let mut plugins = self
-            .state
-            .installed_plugins
-            .values()
-            .filter(|plugin| {
-                plugin_id
-                    .as_deref()
-                    .is_none_or(|plugin_id| plugin.plugin_id == plugin_id)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        plugins.sort_by(|a, b| a.plugin_id.cmp(&b.plugin_id));
+        let installed = &self.state.installed_plugins;
+        let plugins = if let Some(plugin_id) = plugin_id {
+            installed.get(&plugin_id).cloned().into_iter().collect()
+        } else {
+            let mut plugins = installed.values().cloned().collect::<Vec<_>>();
+            plugins.sort_by(|a, b| a.plugin_id.cmp(&b.plugin_id));
+            plugins
+        };
         encode_success(id, ResponseResult::PluginList { plugins })
     }
 
@@ -163,13 +174,12 @@ impl App {
         if let Err(err) = self.refresh_installed_plugins() {
             return encode_error(id, "plugin_registry_load_failed", err.to_string());
         }
-        let mut actions = manifest_actions(&self.state.installed_plugins)
-            .filter(|action| {
-                plugin_id
-                    .as_deref()
-                    .is_none_or(|plugin_id| action.plugin_id == plugin_id)
-            })
-            .collect::<Vec<_>>();
+        let installed = &self.state.installed_plugins;
+        let mut actions = if let Some(plugin_id) = plugin_id {
+            manifest_actions(installed.get(&plugin_id).into_iter()).collect::<Vec<_>>()
+        } else {
+            manifest_actions(installed.values()).collect()
+        };
         actions.sort_by_key(|action| action.qualified_id());
         encode_success(id, ResponseResult::PluginActionList { actions })
     }
@@ -358,9 +368,13 @@ impl App {
         url: &str,
         pane_id: crate::layout::PaneId,
     ) -> Result<bool, String> {
-        self.refresh_installed_plugins()
-            .map_err(|err| format!("failed to load plugin registry: {err}"))?;
-        let Some((plugin, handler)) = self.find_plugin_link_handler(url) else {
+        if !self
+            .refresh_plugin_dispatch(|plugins| plugins.has_link_handler(url))
+            .map_err(|err| format!("failed to load plugin registry: {err}"))?
+        {
+            return Ok(false);
+        }
+        let Some((plugin, handler)) = self.state.installed_plugins.find_link_handler(url) else {
             return Ok(false);
         };
         if ensure_platform_supported(
@@ -638,7 +652,7 @@ impl App {
         }
 
         let action_id = action_id.trim();
-        let matches = manifest_actions(&self.state.installed_plugins)
+        let matches = manifest_actions(self.state.installed_plugins.values())
             .filter(|action| action.action_id == action_id || action.qualified_id() == action_id)
             .collect::<Vec<_>>();
         match matches.as_slice() {
@@ -660,54 +674,6 @@ impl App {
                 "plugin action id matches more than one action; include plugin_id".to_string(),
             )),
         }
-    }
-
-    fn find_plugin_link_handler(
-        &self,
-        url: &str,
-    ) -> Option<(InstalledPluginInfo, PluginManifestLinkHandler)> {
-        let mut plugins = self
-            .state
-            .installed_plugins
-            .values()
-            .filter(|plugin| plugin.enabled && plugin_manifest_available(plugin))
-            .cloned()
-            .collect::<Vec<_>>();
-        plugins.sort_by(|a, b| a.plugin_id.cmp(&b.plugin_id));
-        for plugin in plugins {
-            for handler in &plugin.link_handlers {
-                if ensure_platform_supported(
-                    &effective_platforms(&handler.platforms, &plugin.platforms).clone(),
-                    &handler.id,
-                )
-                .is_err()
-                {
-                    continue;
-                }
-                let Some(action) = plugin
-                    .actions
-                    .iter()
-                    .find(|action| action.id == handler.action)
-                else {
-                    continue;
-                };
-                if ensure_platform_supported(
-                    &effective_platforms(&action.platforms, &plugin.platforms).clone(),
-                    &action.id,
-                )
-                .is_err()
-                {
-                    continue;
-                }
-                let Ok(regex) = regex::Regex::new(&handler.pattern) else {
-                    continue;
-                };
-                if regex.is_match(url) {
-                    return Some((plugin.clone(), handler.clone()));
-                }
-            }
-        }
-        None
     }
 
     fn set_plugin_enabled(&mut self, id: String, plugin_id: String, enabled: bool) -> String {
@@ -789,11 +755,10 @@ fn manifest_action_info(
     }
 }
 
-fn manifest_actions(
-    plugins: &crate::app::state::InstalledPluginRegistry,
-) -> impl Iterator<Item = PluginActionInfo> + '_ {
+fn manifest_actions<'a>(
+    plugins: impl Iterator<Item = &'a InstalledPluginInfo> + 'a,
+) -> impl Iterator<Item = PluginActionInfo> + 'a {
     plugins
-        .values()
         .filter(|plugin| plugin_manifest_available(plugin))
         .flat_map(|plugin| {
             plugin
@@ -2722,6 +2687,102 @@ command = ["sh", "-c", "printf %s ${{HERDR_PANE_ID-unset}} > '{}'; sleep 1"]
     }
 
     #[test]
+    fn external_manifest_changes_update_dispatch_and_recover_from_errors() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let previous_config_home = std::env::var_os("XDG_CONFIG_HOME");
+        let base = unique_temp_path("plugin-dispatch-refresh");
+        std::env::set_var("XDG_CONFIG_HOME", &base);
+        let root = base.join("plugin");
+        let original = r#"
+id = "example.dispatch"
+name = "Dispatch"
+version = "1.0.0"
+min_herdr_version = "0.6.10"
+platforms = ["linux", "macos", "windows"]
+
+[[actions]]
+id = "open"
+title = "Open"
+command = ["true"]
+
+[[events]]
+on = "workspace.renamed"
+command = ["true"]
+
+[[link_handlers]]
+id = "handler"
+title = "Handler"
+pattern = "^https://first/"
+action = "open"
+"#;
+        let manifest = write_manifest_content(&root, original);
+        let mut app = test_app();
+        app.policy.persist_plugin_registry = true;
+        let plugin = load_plugin_manifest(&root.display().to_string(), true).unwrap();
+        crate::persist::plugin_registry::update(|entries| *entries = vec![plugin]).unwrap();
+        let matches = |app: &mut App, event: &str, url: &str| {
+            let hook = app
+                .refresh_plugin_dispatch(|plugins| plugins.has_event_hooks(event))
+                .unwrap();
+            let link = app
+                .refresh_plugin_dispatch(|plugins| plugins.has_link_handler(url))
+                .unwrap();
+            (
+                hook && app.state.installed_plugins.event_hooks(event).is_some(),
+                link && app.state.installed_plugins.find_link_handler(url).is_some(),
+            )
+        };
+
+        assert_eq!(
+            matches(&mut app, "workspace.renamed", "https://first/one"),
+            (true, true)
+        );
+        let edited = original
+            .replace("workspace.renamed", "pane.agent_status_changed")
+            .replace("https://first/", "https://other/");
+        std::fs::write(&manifest, &edited).unwrap();
+        assert_eq!(
+            matches(&mut app, "workspace.renamed", "https://first/one"),
+            (false, false)
+        );
+        assert_eq!(
+            matches(&mut app, "pane.agent_status_changed", "https://other/one"),
+            (true, true)
+        );
+
+        std::fs::write(&manifest, "invalid TOML").unwrap();
+        assert_eq!(
+            matches(&mut app, "pane.agent_status_changed", "https://other/one"),
+            (false, false)
+        );
+        let unavailable = &app.state.installed_plugins["example.dispatch"];
+        assert!(!plugin_manifest_available(unavailable));
+
+        std::fs::remove_file(&manifest).unwrap();
+        assert_eq!(
+            matches(&mut app, "pane.agent_status_changed", "https://other/one"),
+            (false, false)
+        );
+        std::fs::write(&manifest, edited).unwrap();
+        assert_eq!(
+            matches(&mut app, "pane.agent_status_changed", "https://other/one"),
+            (true, true)
+        );
+
+        crate::persist::plugin_registry::update(|entries| entries[0].enabled = false).unwrap();
+        assert_eq!(
+            matches(&mut app, "pane.agent_status_changed", "https://other/one"),
+            (false, false)
+        );
+
+        std::fs::remove_dir_all(base).unwrap();
+        match previous_config_home {
+            Some(previous) => std::env::set_var("XDG_CONFIG_HOME", previous),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+    }
+
+    #[test]
     fn running_plugin_command_keeps_its_files_after_app_teardown() {
         let _guard = crate::config::test_config_env_lock().lock().unwrap();
         let base = unique_temp_path("plugin-worker-lease");
@@ -2740,7 +2801,8 @@ command = ["sh", "-c", "printf %s ${{HERDR_PANE_ID-unset}} > '{}'; sleep 1"]
         plugin.source.managed_path = Some(root.display().to_string());
         crate::persist::plugin_registry::update(|entries| *entries = vec![plugin.clone()]).unwrap();
         let mut app = test_app();
-        crate::plugin_installations::load(&mut app.plugin_installation_leases).unwrap();
+        app.policy.persist_plugin_registry = true;
+        app.refresh_installed_plugins().unwrap();
         let command = vec![
             std::env::current_exe()
                 .unwrap()
@@ -3371,7 +3433,9 @@ action = "generic"
         link_manifest(&mut app, &root);
 
         let (_plugin, handler) = app
-            .find_plugin_link_handler("https://github.com/herdrdev/herdr/issues/398")
+            .state
+            .installed_plugins
+            .find_link_handler("https://github.com/herdrdev/herdr/issues/398")
             .expect("handler should match");
         assert_eq!(handler.id, "z-specific");
         assert_eq!(handler.action, "specific");

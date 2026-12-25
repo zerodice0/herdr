@@ -205,48 +205,30 @@ impl App {
         if !crate::api::schema::PLUGIN_HOOK_EVENT_KINDS.contains(&event.event) {
             return;
         }
-        if let Err(err) = self.refresh_installed_plugins() {
-            tracing::warn!(err = %err, "failed to refresh plugin registry before event hooks");
-            return;
+        match self.refresh_plugin_dispatch(|plugins| plugins.has_event_hooks(event_name)) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(err) => {
+                tracing::warn!(err = %err, "failed to refresh plugin registry before event hooks");
+                return;
+            }
         }
-        let plugins = self
-            .state
-            .installed_plugins
-            .values()
-            .filter(|plugin| {
-                plugin.enabled
-                    && plugin_manifest_available(plugin)
-                    && plugin.events.iter().any(|hook| hook.on == event_name)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        if plugins.is_empty() {
+        let Some(hooks) = self.state.installed_plugins.event_hooks(event_name) else {
             return;
-        }
+        };
         let event_json = serde_json::to_string(event).ok();
         let context = self.plugin_context_for_event(event, event_name);
-        for plugin in plugins {
-            for hook in plugin.events.clone() {
-                if hook.on != event_name {
-                    continue;
-                }
-                if ensure_platform_supported(
-                    &effective_platforms(&hook.platforms, &plugin.platforms).clone(),
-                    event_name,
-                )
-                .is_err()
-                {
-                    continue;
-                }
-                let _ = self.start_plugin_command(
-                    &plugin,
-                    None,
-                    Some(event_name.to_string()),
-                    hook.command.clone(),
-                    &context,
-                    event_json.clone(),
-                );
-            }
+        for (plugin_id, index) in hooks.iter() {
+            let plugin = self.state.installed_plugins[plugin_id].clone();
+            let command = plugin.events[*index].command.clone();
+            let _ = self.start_plugin_command(
+                &plugin,
+                None,
+                Some(event_name.to_string()),
+                command,
+                &context,
+                event_json.clone(),
+            );
         }
     }
 

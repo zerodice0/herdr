@@ -174,6 +174,57 @@ pub(crate) fn launch_executable() -> std::io::Result<PathBuf> {
     Ok(executable)
 }
 
+/// A plain stat can answer from a network file system's attribute cache, which
+/// opening the file would not. Local file systems ignore the sync flag.
+pub(crate) fn file_stamp(path: &std::path::Path) -> std::io::Result<super::FileStamp> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut buffer = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    // SAFETY: The path is NUL-terminated and the buffer is a writable statx.
+    let result = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            libc::AT_STATX_FORCE_SYNC,
+            libc::STATX_BASIC_STATS,
+            buffer.as_mut_ptr(),
+        )
+    };
+    if result != 0 {
+        // Old kernels and seccomp filters reject statx itself.
+        return file_stamp_from_metadata(&std::fs::metadata(path)?);
+    }
+    // SAFETY: statx is plain data, was zeroed, and the call succeeded.
+    let info = unsafe { buffer.assume_init() };
+    let time = |stamp: libc::statx_timestamp| super::unix_file_time(stamp.tv_sec, stamp.tv_nsec);
+    Ok(super::FileStamp {
+        device: libc::makedev(info.stx_dev_major, info.stx_dev_minor),
+        inode: info.stx_ino,
+        size: info.stx_size,
+        modified: time(info.stx_mtime).ok_or(std::io::ErrorKind::InvalidData)?,
+        changed: time(info.stx_ctime),
+        is_file: u32::from(info.stx_mode) & libc::S_IFMT == libc::S_IFREG,
+    })
+}
+
+pub(crate) fn file_stamp_from_file(file: &std::fs::File) -> std::io::Result<super::FileStamp> {
+    file_stamp_from_metadata(&file.metadata()?)
+}
+
+fn file_stamp_from_metadata(meta: &std::fs::Metadata) -> std::io::Result<super::FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+
+    Ok(super::FileStamp {
+        device: meta.dev(),
+        inode: meta.ino(),
+        size: meta.len(),
+        modified: meta.modified()?,
+        changed: super::unix_file_time(meta.ctime(), meta.ctime_nsec() as u32),
+        is_file: meta.is_file(),
+    })
+}
+
 pub(crate) fn config_file_link_count(path: &std::path::Path) -> std::io::Result<u64> {
     use std::os::unix::fs::MetadataExt;
     Ok(std::fs::metadata(path)?.nlink())

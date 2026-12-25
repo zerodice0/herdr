@@ -81,6 +81,36 @@ mod input_tests;
 mod input;
 pub(crate) use input::PtyInputGuard;
 
+/// Opening makes a network file system refresh its attribute cache; a plain
+/// stat can return old attributes.
+pub(crate) fn file_stamp(path: &Path) -> std::io::Result<super::FileStamp> {
+    let metadata = std::fs::metadata(path)?;
+    // Opening a FIFO would wait for its writer.
+    if metadata.is_file() {
+        if let Ok(file) = std::fs::File::open(path) {
+            return file_stamp_from_file(&file);
+        }
+    }
+    file_stamp_from_metadata(&metadata)
+}
+
+pub(crate) fn file_stamp_from_file(file: &std::fs::File) -> std::io::Result<super::FileStamp> {
+    file_stamp_from_metadata(&file.metadata()?)
+}
+
+fn file_stamp_from_metadata(meta: &std::fs::Metadata) -> std::io::Result<super::FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+
+    Ok(super::FileStamp {
+        device: meta.dev(),
+        inode: meta.ino(),
+        size: meta.len(),
+        modified: meta.modified()?,
+        changed: super::unix_file_time(meta.ctime(), meta.ctime_nsec() as u32),
+        is_file: meta.is_file(),
+    })
+}
+
 pub(crate) fn config_file_link_count(path: &Path) -> std::io::Result<u64> {
     use std::os::unix::fs::MetadataExt;
     Ok(std::fs::metadata(path)?.nlink())

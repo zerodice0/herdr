@@ -1,17 +1,34 @@
 //! Signals API readers when a pane's output or viewport changes.
 
+use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc, Condvar, Mutex, MutexGuard,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Mutex, MutexGuard,
 };
-use std::time::Duration;
+
+use super::TerminalReadSnapshot;
+use crate::api::schema::{ReadFormat, ReadSource};
+use crate::ipc::WaitSignal;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct OutputReadOptions {
+    pub(crate) source: ReadSource,
+    pub(crate) format: ReadFormat,
+    pub(crate) lines: Option<u32>,
+}
+
+#[derive(Debug, Default)]
+struct OutputReadCache {
+    revision: (u64, bool),
+    snapshots: HashMap<OutputReadOptions, Arc<TerminalReadSnapshot>>,
+}
 
 /// Per-pane output notification. With no waiter, a notification is one atomic load.
 #[derive(Debug, Default)]
 pub(crate) struct OutputWatch {
     waiters: AtomicUsize,
-    generation: Mutex<u64>,
-    changed: Condvar,
+    listeners: Mutex<Vec<Arc<OutputChange>>>,
+    reads: Mutex<OutputReadCache>,
 }
 
 impl OutputWatch {
@@ -23,41 +40,110 @@ impl OutputWatch {
         if self.waiters.load(Ordering::Relaxed) == 0 {
             return;
         }
-        *self.generation() += 1;
-        self.changed.notify_all();
+        for change in self.listeners().iter() {
+            // Further output is covered by the same notification until rearmed.
+            if !change.pending.load(Ordering::Relaxed) {
+                change.pending.store(true, Ordering::Release);
+                change.signal.notify();
+            }
+        }
     }
 
-    fn generation(&self) -> MutexGuard<'_, u64> {
-        self.generation
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    pub(super) fn viewport_changed(&self) {
+        self.reads().snapshots.clear();
+        self.notify();
     }
+
+    pub(super) fn read(
+        &self,
+        content_revision: u64,
+        options: OutputReadOptions,
+        fallback_pending: impl Fn() -> bool,
+        extract: impl FnOnce() -> TerminalReadSnapshot,
+    ) -> Arc<TerminalReadSnapshot> {
+        let mut cache = self.reads();
+        // PTY writes (including screen switches), clears and resizes advance
+        // content_revision; viewport changes and the last disarm clear the cache.
+        // ConPTY can also refresh fallback history during a read.
+        let before = (content_revision, fallback_pending());
+        if cache.revision != before {
+            cache.snapshots.clear();
+        } else if let Some(snapshot) = cache.snapshots.get(&options) {
+            return Arc::clone(snapshot);
+        }
+        let snapshot = Arc::new(extract());
+        let after = (content_revision, fallback_pending());
+        if before != after {
+            cache.snapshots.clear();
+        }
+        cache.revision = after;
+        cache.snapshots.insert(options, Arc::clone(&snapshot));
+        snapshot
+    }
+
+    fn reads(&self) -> MutexGuard<'_, OutputReadCache> {
+        self.reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn listeners(&self) -> MutexGuard<'_, Vec<Arc<OutputChange>>> {
+        self.listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[derive(Debug)]
+struct OutputChange {
+    pending: AtomicBool,
+    signal: Arc<WaitSignal>,
 }
 
 #[derive(Debug)]
 struct OutputWaiter {
     watch: Arc<OutputWatch>,
-    seen: u64,
+    change: Arc<OutputChange>,
 }
 
 impl OutputWaiter {
-    fn new(watch: Arc<OutputWatch>) -> Self {
+    fn new(watch: Arc<OutputWatch>, signal: &Arc<WaitSignal>) -> Self {
+        let change = Arc::new(OutputChange {
+            pending: AtomicBool::new(false),
+            signal: Arc::clone(signal),
+        });
         watch.waiters.fetch_add(1, Ordering::Relaxed);
-        let seen = *watch.generation();
-        Self { watch, seen }
+        watch.listeners().push(Arc::clone(&change));
+        Self { watch, change }
     }
 }
 
 impl Drop for OutputWaiter {
     fn drop(&mut self) {
-        self.watch.waiters.fetch_sub(1, Ordering::Relaxed);
+        let mut cache = self.watch.reads();
+        let mut listeners = self.watch.listeners();
+        if let Some(index) = listeners
+            .iter()
+            .position(|change| Arc::ptr_eq(change, &self.change))
+        {
+            listeners.swap_remove(index);
+        }
+        if self.watch.waiters.fetch_sub(1, Ordering::Relaxed) == 1 {
+            cache.snapshots.clear();
+        }
     }
 }
 
 /// The app arms this before taking a snapshot, so one reader cannot consume
 /// another reader's notifications.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct OutputWaitSlot(Arc<Mutex<Option<OutputWaiter>>>);
+pub(crate) struct OutputWaitSlot(Arc<OutputWaitSlotInner>);
+
+#[derive(Debug, Default)]
+struct OutputWaitSlotInner {
+    waiter: Mutex<Option<OutputWaiter>>,
+    signal: Arc<WaitSignal>,
+}
 
 impl PartialEq for OutputWaitSlot {
     fn eq(&self, other: &Self) -> bool {
@@ -68,13 +154,21 @@ impl PartialEq for OutputWaitSlot {
 impl Eq for OutputWaitSlot {}
 
 impl OutputWaitSlot {
+    pub(crate) fn new(signal: &Arc<WaitSignal>) -> Self {
+        Self(Arc::new(OutputWaitSlotInner {
+            waiter: Mutex::default(),
+            signal: Arc::clone(signal),
+        }))
+    }
+
     pub(super) fn arm(&self, watch: &Arc<OutputWatch>) {
         let mut slot = self.waiter();
-        match slot.as_mut() {
+        match slot.as_ref() {
             Some(waiter) if Arc::ptr_eq(&waiter.watch, watch) => {
-                waiter.seen = *watch.generation();
+                let _listeners = watch.listeners();
+                waiter.change.pending.store(false, Ordering::Relaxed);
             }
-            _ => *slot = Some(OutputWaiter::new(Arc::clone(watch))),
+            _ => *slot = Some(OutputWaiter::new(Arc::clone(watch), &self.0.signal)),
         }
     }
 
@@ -85,32 +179,27 @@ impl OutputWaitSlot {
     pub(crate) fn change_pending(&self) -> Option<bool> {
         self.waiter()
             .as_ref()
-            .map(|waiter| *waiter.watch.generation() != waiter.seen)
+            .map(|waiter| waiter.change.pending.load(Ordering::Acquire))
     }
 
     pub(crate) fn disarm(&self) {
         *self.waiter() = None;
     }
 
-    /// Returns whether output arrived after the armed read, waiting up to `timeout`.
-    pub(crate) fn wait(&self, timeout: Duration) -> bool {
-        let slot = self.waiter();
-        let Some(waiter) = slot.as_ref() else {
-            drop(slot);
-            std::thread::sleep(timeout);
-            return false;
-        };
-        let generation = waiter.watch.generation();
-        let (generation, _) = waiter
-            .watch
-            .changed
-            .wait_timeout_while(generation, timeout, |generation| *generation == waiter.seen)
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *generation != waiter.seen
+    #[cfg(test)]
+    pub(crate) fn wait(&self, timeout: std::time::Duration) -> bool {
+        let seen = self.0.signal.generation();
+        if !self.has_changed() {
+            self.0
+                .signal
+                .wait_after(seen, Some(std::time::Instant::now() + timeout));
+        }
+        self.has_changed()
     }
 
     fn waiter(&self) -> MutexGuard<'_, Option<OutputWaiter>> {
         self.0
+            .waiter
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -133,9 +222,42 @@ impl TestOutputWatch {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
-    const LONG: Duration = Duration::from_secs(30);
+    const LONG: Duration = Duration::from_secs(2);
+
+    #[test]
+    fn viewport_changes_and_last_disarm_invalidate_same_revision_reads() {
+        let watch = Arc::new(OutputWatch::default());
+        let options = OutputReadOptions {
+            source: ReadSource::Visible,
+            format: ReadFormat::Text,
+            lines: None,
+        };
+        let read = |text: &str| {
+            watch.read(
+                0,
+                options,
+                || false,
+                || TerminalReadSnapshot {
+                    text: text.to_owned(),
+                    truncated: false,
+                },
+            )
+        };
+
+        let before = read("before scroll");
+        watch.viewport_changed();
+        let slot = OutputWaitSlot::default();
+        slot.arm(&watch);
+        let after = read("after scroll");
+        assert_ne!(before.text, after.text);
+        assert!(Arc::ptr_eq(&after, &read("not extracted")));
+        drop(slot);
+        assert_eq!(read("new wait").text, "new wait");
+    }
 
     #[test]
     fn output_after_the_armed_read_ends_the_wait() {

@@ -8,6 +8,7 @@
 #ifndef GHOSTTY_VT_GRID_REF_H
 #define GHOSTTY_VT_GRID_REF_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <ghostty/vt/types.h>
@@ -136,6 +137,21 @@ GHOSTTY_API GhosttyResult ghostty_grid_ref_cell(const GhosttyGridRef *ref,
  */
 GHOSTTY_API GhosttyResult ghostty_grid_ref_row(const GhosttyGridRef *ref,
                                    GhosttyRow *out_row);
+
+/**
+ * Borrow the cells of the row at the signed offset from ref, updating ref
+ * on success. All outputs are required.
+ * The cells remain valid only until the next terminal mutation; hold the
+ * same terminal lock throughout access. Stepping past either edge returns
+ * GHOSTTY_INVALID_VALUE.
+ *
+ * @ingroup grid_ref
+ */
+GHOSTTY_API GhosttyResult ghostty_grid_ref_row_view(GhosttyGridRef *ref,
+                                         int32_t row_offset,
+                                         const GhosttyCell **out_cells,
+                                         uint16_t *out_len,
+                                         bool *out_wrapped);
 
 /**
  * Get the grapheme cluster codepoints for the cell at the grid reference's

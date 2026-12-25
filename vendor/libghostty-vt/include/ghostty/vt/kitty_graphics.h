@@ -615,6 +615,25 @@ GHOSTTY_API void ghostty_kitty_graphics_placement_iterator_free(
     GhosttyKittyGraphicsPlacementIterator iterator);
 
 /**
+ * Populate an iterator with placements for the terminal's current viewport.
+ *
+ * Returns intersecting pin-backed placements (including relative placements)
+ * followed by all virtual placements, whose visibility depends on placeholder
+ * cells. Do not modify the terminal until iteration is complete.
+ *
+ * @param iterator The placement iterator to populate
+ * @param terminal The terminal handle
+ * @return GHOSTTY_SUCCESS when ready, GHOSTTY_NO_VALUE if the active screen
+ *         has no placements or graphics are disabled, GHOSTTY_OUT_OF_MEMORY
+ *         on allocation failure, GHOSTTY_INVALID_VALUE for NULL handles
+ *
+ * @ingroup kitty_graphics
+ */
+GHOSTTY_API GhosttyResult ghostty_kitty_graphics_placement_iterator_render(
+    GhosttyKittyGraphicsPlacementIterator iterator,
+    GhosttyTerminal terminal);
+
+/**
  * Set an option on a placement iterator.
  *
  * Use GHOSTTY_KITTY_GRAPHICS_PLACEMENT_ITERATOR_OPTION_LAYER with a

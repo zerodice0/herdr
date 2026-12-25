@@ -128,6 +128,8 @@ pub struct App {
         Vec<(String, crate::workspace::WorktreeSpaceMembership)>,
     pub(crate) restored_worktree_validation_retry_at: Option<Instant>,
     pub(crate) git_status_cache: HashMap<std::path::PathBuf, crate::workspace::GitStatusCacheEntry>,
+    git_packed_refs_cache:
+        Option<std::sync::Arc<std::sync::Mutex<crate::workspace::PackedRefsCache>>>,
     pub(crate) pending_api_worktree_creates: HashMap<std::path::PathBuf, u64>,
     pub(crate) worktree_read_slots: std::sync::Arc<tokio::sync::Semaphore>,
     pub(crate) pending_api_worktree_removes: HashMap<String, u64>,
@@ -178,6 +180,7 @@ pub struct App {
     // False when startup could not pin every installation; cleanup could
     // otherwise reclaim files a restored consumer still uses.
     pub(crate) plugin_installation_cleanup_allowed: bool,
+    plugin_registry_cache: api::plugins::PluginRegistryCache,
 }
 
 pub(crate) const APP_EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -189,26 +192,6 @@ fn auto_updates_enabled(background_updates: bool) -> bool {
 
 fn background_update_check_enabled(background_updates: bool, check_enabled: bool) -> bool {
     auto_updates_enabled(background_updates) && check_enabled
-}
-
-fn load_plugin_registry(
-    persist_plugin_registry: bool,
-    leases: &mut crate::plugin_installations::Leases,
-) -> crate::app::state::InstalledPluginRegistry {
-    if !persist_plugin_registry {
-        return std::collections::HashMap::new();
-    }
-    let entries = crate::plugin_installations::load(leases).unwrap_or_else(|err| {
-        tracing::warn!(%err, "failed to load plugin installations");
-        Vec::new()
-    });
-    let entries = crate::persist::plugin_registry::reload_manifests(entries, |path, enabled| {
-        crate::app::api::plugins::load_plugin_manifest(path, enabled).map_err(|(_, msg)| msg)
-    });
-    entries
-        .into_iter()
-        .map(|plugin| (plugin.plugin_id.clone(), plugin))
-        .collect()
 }
 
 fn agent_panel_sort_from_config(
@@ -445,7 +428,7 @@ impl App {
             let history = config
                 .experimental
                 .pane_history
-                .then(crate::persist::load_history)
+                .then(|| crate::persist::load_history(&snap))
                 .flatten();
             let (ws, terminals, terminal_runtimes) = crate::persist::restore(
                 &snap,
@@ -586,10 +569,7 @@ impl App {
             integration_recommendations: crate::integration::integration_recommendations(),
             agent_manifest_summaries,
             agent_manifest_update_status: crate::detect::manifest_update::load_status(),
-            installed_plugins: load_plugin_registry(
-                policy.persist_plugin_registry,
-                &mut plugin_installation_leases,
-            ),
+            installed_plugins: Default::default(),
             plugin_panes: std::collections::HashMap::new(),
             popup_pane: None,
             plugin_command_logs: Vec::new(),
@@ -642,6 +622,7 @@ impl App {
         let mut app = Self {
             plugin_installation_leases,
             plugin_installation_cleanup_allowed,
+            plugin_registry_cache: api::plugins::PluginRegistryCache::default(),
             config_diagnostic_deadline: None,
             toast_deadline: None,
             last_api_notification_at: None,
@@ -661,6 +642,7 @@ impl App {
             pending_restored_worktree_spaces: Vec::new(),
             restored_worktree_validation_retry_at: None,
             git_status_cache: HashMap::new(),
+            git_packed_refs_cache: None,
             pending_api_worktree_creates: HashMap::new(),
             worktree_read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(8)),
             pending_api_worktree_removes: HashMap::new(),
@@ -713,6 +695,9 @@ impl App {
             client_shell_keybindings_profile,
             endpoint_commands,
         };
+        if let Err(err) = app.refresh_installed_plugins() {
+            tracing::warn!(%err, "failed to load plugin installations");
+        }
         app.configure_tab_bar_status(&config.ui.tab_bar_right, &config.ui.tab_bar_right_separator);
         app.configure_window_title(&config.ui.window_title);
         app.refresh_restored_workspace_git_metadata();

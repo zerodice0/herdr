@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use crate::api::schema::{
     InstalledPluginInfo, PluginManifestAction, PluginManifestBuild, PluginManifestEventHook,
     PluginManifestLinkHandler, PluginManifestPane, PluginManifestStartup, PluginPanePlacement,
@@ -115,19 +117,33 @@ impl TryFrom<String> for RawPlatform {
     }
 }
 
+pub(super) struct ParsedManifest {
+    pub plugin: InstalledPluginInfo,
+    pub link_patterns: Vec<regex::Regex>,
+}
+
 pub(crate) fn load_plugin_manifest(
     path: &str,
     enabled: bool,
 ) -> Result<InstalledPluginInfo, (&'static str, String)> {
-    let path = std::path::PathBuf::from(path);
-    let manifest_path = if path.is_dir() {
-        path.join("herdr-plugin.toml")
+    let path = resolve_plugin_manifest_path(Path::new(path))?;
+    let mut plugin = parse_plugin_manifest(&path)?.plugin;
+    plugin.enabled = enabled;
+    Ok(plugin)
+}
+
+pub(super) fn resolve_plugin_manifest_path(path: &Path) -> Result<PathBuf, (&'static str, String)> {
+    let resolved = if path.is_dir() {
+        path.join("herdr-plugin.toml").canonicalize()
     } else {
-        path
+        path.canonicalize()
     };
-    let manifest_path = manifest_path
-        .canonicalize()
-        .map_err(|err| ("plugin_manifest_not_found", err.to_string()))?;
+    resolved.map_err(|err| ("plugin_manifest_not_found", err.to_string()))
+}
+
+pub(super) fn parse_plugin_manifest(
+    manifest_path: &Path,
+) -> Result<ParsedManifest, (&'static str, String)> {
     let plugin_root =
         crate::platform::plugin_runtime_path(manifest_path.parent().ok_or_else(|| {
             (
@@ -135,7 +151,7 @@ pub(crate) fn load_plugin_manifest(
                 "manifest path has no parent directory".to_string(),
             )
         })?);
-    let content = std::fs::read_to_string(&manifest_path)
+    let content = std::fs::read_to_string(manifest_path)
         .map_err(|err| ("plugin_manifest_read_failed", err.to_string()))?;
     let raw: RawPluginManifest = toml::from_str(&content)
         .map_err(|err| ("plugin_manifest_parse_failed", err.to_string()))?;
@@ -190,11 +206,13 @@ pub(crate) fn load_plugin_manifest(
         .collect::<Result<Vec<_>, _>>()?;
     reject_duplicate_pane_ids(&panes)?;
     panes.sort_by(|a, b| a.id.cmp(&b.id));
-    let link_handlers = raw
-        .link_handlers
-        .into_iter()
-        .map(normalize_manifest_link_handler)
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut link_handlers = Vec::with_capacity(raw.link_handlers.len());
+    let mut link_patterns = Vec::with_capacity(raw.link_handlers.len());
+    for raw_handler in raw.link_handlers {
+        let (handler, pattern) = normalize_manifest_link_handler(raw_handler)?;
+        link_handlers.push(handler);
+        link_patterns.push(pattern);
+    }
     reject_duplicate_link_handler_ids(&link_handlers)?;
     validate_link_handler_actions(&link_handlers, &actions)?;
 
@@ -203,24 +221,27 @@ pub(crate) fn load_plugin_manifest(
         warnings.push("manifest does not declare platforms; platform support unknown".to_string());
     }
 
-    Ok(InstalledPluginInfo {
-        plugin_id,
-        name,
-        version,
-        min_herdr_version,
-        description,
-        manifest_path: manifest_path.display().to_string(),
-        plugin_root: plugin_root.display().to_string(),
-        enabled,
-        platforms,
-        build,
-        startup,
-        actions,
-        events,
-        panes,
-        link_handlers,
-        source: Default::default(),
-        warnings,
+    Ok(ParsedManifest {
+        plugin: InstalledPluginInfo {
+            plugin_id,
+            name,
+            version,
+            min_herdr_version,
+            description,
+            manifest_path: manifest_path.display().to_string(),
+            plugin_root: plugin_root.display().to_string(),
+            enabled: true,
+            platforms,
+            build,
+            startup,
+            actions,
+            events,
+            panes,
+            link_handlers,
+            source: Default::default(),
+            warnings,
+        },
+        link_patterns,
     })
 }
 
@@ -464,7 +485,7 @@ fn normalize_manifest_event(
 
 fn normalize_manifest_link_handler(
     handler: RawPluginManifestLinkHandler,
-) -> Result<PluginManifestLinkHandler, (&'static str, String)> {
+) -> Result<(PluginManifestLinkHandler, regex::Regex), (&'static str, String)> {
     let id = normalize_action_id(&handler.id).ok_or_else(|| {
         (
             "invalid_plugin_link_handler_id",
@@ -481,7 +502,7 @@ fn normalize_manifest_link_handler(
         "invalid_plugin_link_handler_pattern",
         "link handler pattern is required",
     )?;
-    regex::Regex::new(&pattern)
+    let compiled = regex::Regex::new(&pattern)
         .map_err(|err| ("invalid_plugin_link_handler_pattern", err.to_string()))?;
     let action = normalize_action_id(&handler.action).ok_or_else(|| {
         (
@@ -490,13 +511,16 @@ fn normalize_manifest_link_handler(
         )
     })?;
     let platforms = normalize_platforms(handler.platforms)?;
-    Ok(PluginManifestLinkHandler {
-        id,
-        title,
-        pattern,
-        action,
-        platforms,
-    })
+    Ok((
+        PluginManifestLinkHandler {
+            id,
+            title,
+            pattern,
+            action,
+            platforms,
+        },
+        compiled,
+    ))
 }
 
 fn normalize_platforms(

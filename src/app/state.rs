@@ -980,7 +980,7 @@ pub struct AppState {
     /// Cached remote detection manifest update diagnostics for runtime/API status.
     pub agent_manifest_update_status: crate::detect::manifest_update::ManifestUpdateStatus,
     /// Installed or linked plugins known to this running Herdr instance.
-    pub(crate) installed_plugins: InstalledPluginRegistry,
+    pub(crate) installed_plugins: super::api::plugins::PluginState,
     /// Pane ids opened through the plugin pane API.
     pub(crate) plugin_panes: std::collections::HashMap<PaneId, PluginPaneRecord>,
     /// Session-modal terminal popup. This is intentionally outside workspace layouts.
@@ -1220,7 +1220,7 @@ impl AppState {
             agent_manifest_summaries: Vec::new(),
             agent_manifest_update_status:
                 crate::detect::manifest_update::ManifestUpdateStatus::default(),
-            installed_plugins: std::collections::HashMap::new(),
+            installed_plugins: Default::default(),
             plugin_panes: std::collections::HashMap::new(),
             popup_pane: None,
             plugin_command_logs: Vec::new(),

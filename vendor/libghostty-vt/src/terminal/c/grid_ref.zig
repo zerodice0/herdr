@@ -58,6 +58,32 @@ pub fn grid_ref_row(
     return .success;
 }
 
+pub fn grid_ref_row_view(
+    ref: *CGridRef,
+    row_offset: i32,
+    out_cells: *[*]const cell_c.CCell,
+    out_len: *u16,
+    out_wrapped: *bool,
+) callconv(lib.calling_conv) Result {
+    const current = ref.toPin() orelse return .invalid_value;
+    const pin = if (row_offset < 0)
+        current.up(@abs(row_offset)) orelse return .invalid_value
+    else if (row_offset > 0)
+        current.down(@abs(row_offset)) orelse return .invalid_value
+    else
+        current;
+    // Like grid_ref_cell, accessing the row restores compressed page memory.
+    const terminal_page = pin.node.page();
+    if (pin.x >= terminal_page.size.cols) return .invalid_value;
+    const row = terminal_page.getRow(pin.y);
+    const cells = terminal_page.getCells(row);
+    ref.* = .fromPin(pin);
+    out_cells.* = @ptrCast(cells.ptr);
+    out_len.* = @intCast(cells.len);
+    out_wrapped.* = row.wrap;
+    return .success;
+}
+
 pub fn grid_ref_graphemes(
     ref: *const CGridRef,
     out_buf: ?[*]u32,

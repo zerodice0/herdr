@@ -2432,7 +2432,7 @@ pub const Cell = packed struct(u64) {
     }
 
     /// The end of the last nonzero cell, or zero if the row is all zero.
-    fn nonZeroEnd(cells: []const Cell) usize {
+    pub fn nonZeroEnd(cells: []const Cell) usize {
         const lanes = @import("../simd/main.zig").lanes(Backing) orelse 8;
         const Group = @Vector(lanes, Backing);
         var end = cells.len;

@@ -1,0 +1,669 @@
+diff --git a/vendor/libghostty-vt/src/terminal/PageList.zig b/vendor/libghostty-vt/src/terminal/PageList.zig
+index 7859c1e..30e0040 100644
+--- a/vendor/libghostty-vt/src/terminal/PageList.zig
++++ b/vendor/libghostty-vt/src/terminal/PageList.zig
+@@ -178,25 +178,8 @@ const Node = struct {
+                     compressed.page.memory.len,
+                 );
+ 
+-                const page_ = compressed.cloneBuf(memory) catch |err| {
+-                    // The encoded data was produced by our codec and remains
+-                    // immutable while compressed. Failure is internal
+-                    // corruption, matching the normal restoration boundary.
+-                    switch (err) {
+-                        error.TruncatedInput,
+-                        error.InvalidOffset,
+-                        error.OutputTooSmall,
+-                        error.OutputSizeMismatch,
+-                        => {},
+-                    }
+-
+-                    alloc.free(memory);
+-                    log.err("failed to clone compressed page err={}", .{err});
+-                    @panic("failed to clone compressed terminal page");
+-                };
+-
+                 break :owned .{ .owned = .{
+-                    .page = page_,
++                    .page = cloneCompressed(compressed, memory),
+                     .alloc = alloc,
+                 } };
+             },
+@@ -306,6 +289,71 @@ const Node = struct {
+     }
+ };
+ 
++fn cloneCompressed(
++    compressed: *const compression.Page,
++    memory: []align(std.heap.page_size_min) u8,
++) Page {
++    return compressed.cloneBuf(memory) catch |err| {
++        // This block was produced by our codec and is immutable. Any decode
++        // error is internal corruption, just as in Node.restore.
++        log.err("failed to clone compressed page err={}", .{err});
++        @panic("failed to clone compressed terminal page");
++    };
++}
++
++/// Read successive nodes with at most one reusable decode buffer and without
++/// touching their retained mappings. The returned view is valid only until
++/// the next read or deinit, and requires exclusive access to the list.
++pub const PageReadScratch = struct {
++    alloc: Allocator,
++    memory: ?[]align(std.heap.page_size_min) u8 = null,
++    decoded: Page = undefined,
++
++    pub const SparseRows = compression.Page.SparseRows;
++
++    pub const View = struct {
++        /// When sparse_rows is set, this is metadata only. The raw memory
++        /// must not be used; the sparse rows need no managed page lookups.
++        page: *const Page,
++        sparse_rows: ?SparseRows = null,
++    };
++
++    pub fn deinit(self: *PageReadScratch) void {
++        if (self.memory) |memory| self.alloc.free(memory);
++    }
++
++    pub fn read(self: *PageReadScratch, node: *const List.Node) Allocator.Error!View {
++        switch (node.data) {
++            .resident => |*page_| return .{ .page = page_ },
++            .compressed => |*compressed| {
++                if (compressed.sparseRows()) |rows_| return .{
++                    .page = &compressed.page,
++                    .sparse_rows = rows_,
++                };
++
++                const needed = compressed.page.memory.len;
++                if (self.memory == null or self.memory.?.len < needed) {
++                    // No borrowed page survives this call, so grow without
++                    // retaining or copying the previous decode buffer.
++                    if (self.memory) |memory| self.alloc.free(memory);
++                    self.memory = null;
++                    self.memory = try self.alloc.alignedAlloc(
++                        u8,
++                        .fromByteUnits(std.heap.page_size_min),
++                        needed,
++                    );
++                }
++                self.decoded = cloneCompressed(compressed, self.memory.?);
++                return .{ .page = &self.decoded };
++            },
++        }
++    }
++};
++
++pub fn pageReadScratch(self: *const PageList) PageReadScratch {
++    return .{ .alloc = self.pool.alloc };
++}
++
+ /// The memory pool we get page nodes from.
+ ///
+ /// We don't use a std memory pool here because it is backed by an arena
+@@ -5078,7 +5126,12 @@ fn compressPage(self: *PageList, node: *List.Node) bool {
+             error.OutputTooSmall,
+             => return false,
+         };
+-        if (result) |compressed| dirty_len = compressed.encoded.len;
++        // The optional sparse rows are written straight to the final
++        // allocation; only the LZ4 block was written to scratch.
++        if (result) |compressed| dirty_len = if (compressed.sparse_block_end == 0)
++            compressed.encoded.len
++        else
++            compressed.sparse_block_end;
+         break :candidate result;
+     };
+ 
+diff --git a/vendor/libghostty-vt/src/terminal/c/formatter.zig b/vendor/libghostty-vt/src/terminal/c/formatter.zig
+index 4ab41cd..a76ef32 100644
+--- a/vendor/libghostty-vt/src/terminal/c/formatter.zig
++++ b/vendor/libghostty-vt/src/terminal/c/formatter.zig
+@@ -206,7 +206,7 @@ pub fn format_buf(
+                 // On write failed we always report how much
+                 // space we actually needed.
+                 var discarding: std.Io.Writer.Discarding = .init(&.{});
+-                t.format(&discarding.writer) catch unreachable;
++                t.format(&discarding.writer) catch return .out_of_memory;
+                 out_written.* = @intCast(discarding.count);
+                 return .out_of_space;
+             },
+diff --git a/vendor/libghostty-vt/src/terminal/c/selection.zig b/vendor/libghostty-vt/src/terminal/c/selection.zig
+index 63873be..8adf6eb 100644
+--- a/vendor/libghostty-vt/src/terminal/c/selection.zig
++++ b/vendor/libghostty-vt/src/terminal/c/selection.zig
+@@ -228,7 +228,7 @@ pub fn format_buf(
+         formatSelection(t, opts, &discarding.writer) catch |err| return switch (err) {
+             error.InvalidValue => .invalid_value,
+             error.NoValue => .no_value,
+-            error.WriteFailed => unreachable,
++            error.WriteFailed => .out_of_memory,
+         };
+         out_written.* = @intCast(discarding.count);
+         return .out_of_space;
+@@ -240,7 +240,11 @@ pub fn format_buf(
+         error.NoValue => return .no_value,
+         error.WriteFailed => {
+             var discarding: std.Io.Writer.Discarding = .init(&.{});
+-            formatSelection(t, opts, &discarding.writer) catch unreachable;
++            formatSelection(t, opts, &discarding.writer) catch |count_err| return switch (count_err) {
++                error.InvalidValue => .invalid_value,
++                error.NoValue => .no_value,
++                error.WriteFailed => .out_of_memory,
++            };
+             out_written.* = @intCast(discarding.count);
+             return .out_of_space;
+         },
+diff --git a/vendor/libghostty-vt/src/terminal/compress/Page.zig b/vendor/libghostty-vt/src/terminal/compress/Page.zig
+index bd29bf6..0a60fbd 100644
+--- a/vendor/libghostty-vt/src/terminal/compress/Page.zig
++++ b/vendor/libghostty-vt/src/terminal/compress/Page.zig
+@@ -36,7 +36,9 @@ const Page = @This();
+ const std = @import("std");
+ const assert = std.debug.assert;
+ const Allocator = std.mem.Allocator;
+-const TerminalPage = @import("../page.zig").Page;
++const pagepkg = @import("../page.zig");
++const Cell = pagepkg.Cell;
++const TerminalPage = pagepkg.Page;
+ const lz4 = @import("lz4.zig");
+ 
+ /// Complete page metadata together with the retained resident mapping.
+@@ -46,8 +48,14 @@ const lz4 = @import("lz4.zig");
+ /// successfully decoded the page.
+ page: TerminalPage,
+ 
+-/// Exact raw LZ4 block for `page.memory`.
+-encoded: []u8,
++/// Raw LZ4 block for `page.memory`, optionally followed by aligned sparse
++/// rows. Both representations count toward the compressed memory budget.
++encoded: []align(@alignOf(u64)) u8,
++
++/// Nonzero only when `encoded` has a sparse row view after the LZ4 block.
++/// The view is valid until restoration: width-only page reuse changes only
++/// zero columns, and all content changes first restore the page.
++sparse_block_end: usize,
+ 
+ /// Computed before decommit. A compressed page can change width only if
+ /// both the removed and re-exposed columns are zero, so these facts remain
+@@ -132,20 +140,133 @@ pub fn init(
+         error.InputTooLarge => return err,
+     };
+ 
++    const sparse_start = std.mem.alignForward(usize, encoded_len, @alignOf(u64));
++    const sparse_len = if (sparse_start <= required) SparseRows.measure(
++        source,
++        @min(required - sparse_start, encoded_len, source.memory.len / 8),
++    ) else null;
++
+     // requiredScratch already accounts for the representation structs. The
+     // retained virtual range contributes no resident bytes after PageList
+     // decommits it.
+-    assert(@sizeOf(Page) + encoded_len <
++    const total_len = if (sparse_len) |len| sparse_start + len else encoded_len;
++    assert(@sizeOf(Page) + total_len <
+         @sizeOf(TerminalPage) + source.memory.len);
+ 
++    const encoded = try alloc.alignedAlloc(u8, .of(u64), total_len);
++    @memcpy(encoded[0..encoded_len], scratch[0..encoded_len]);
++    if (sparse_len != null) {
++        @memset(encoded[encoded_len..sparse_start], 0);
++        SparseRows.encode(source, encoded[sparse_start..]);
++    }
++
+     return .{
+         .page = source.*,
+-        .encoded = try alloc.dupe(u8, scratch[0..encoded_len]),
++        .encoded = encoded,
++        .sparse_block_end = if (sparse_len != null) encoded_len else 0,
+         .reflow_summary = source.reflowSummary(),
+         .alloc = alloc,
+     };
+ }
+ 
++/// Read-only row prefixes for sparse pages without managed cells. Rows
++/// missing from the index are entirely zero, as are the cells beyond any
++/// stored prefix; logical line lengths still come from the page width.
++pub const SparseRows = struct {
++    words: []const u64,
++
++    const Header = packed struct(u64) {
++        y: u16,
++        len: u16,
++        wrap: bool,
++        wrap_continuation: bool,
++        _padding: u30 = 0,
++    };
++
++    pub const Row = struct {
++        y: u16,
++        cells: []const Cell,
++        wrap: bool,
++        wrap_continuation: bool,
++    };
++
++    /// Skip rows before y and peek at the first remaining row.
++    pub fn find(self: *SparseRows, y: usize) ?Row {
++        while (self.words.len > 0) {
++            const header: Header = @bitCast(self.words[0]);
++            const end = 1 + @as(usize, header.len);
++            if (header.y < y) {
++                self.words = self.words[end..];
++                continue;
++            }
++
++            return .{
++                .y = header.y,
++                .cells = @ptrCast(self.words[1..end]),
++                .wrap = header.wrap,
++                .wrap_continuation = header.wrap_continuation,
++            };
++        }
++        return null;
++    }
++
++    /// Bound the extra bytes by both LZ4 size and a fraction of raw size.
++    /// Unusually dense or managed pages use only the regular LZ4 block.
++    fn measure(source: *const TerminalPage, limit: usize) ?usize {
++        var used: usize = 0;
++        for (0..source.size.rows) |y| {
++            const row = source.getRow(y);
++            if (row.grapheme or row.styled or row.hyperlink) return null;
++            const len = Cell.nonZeroEnd(source.getCells(row));
++            if (len == 0) continue;
++            const bytes = @sizeOf(Header) + len * @sizeOf(Cell);
++            if (bytes > limit - used) return null;
++            used += bytes;
++        }
++        return used;
++    }
++
++    fn encode(source: *const TerminalPage, output: []u8) void {
++        var dst = output;
++        for (0..source.size.rows) |y| {
++            const row = source.getRow(y);
++            const cells = source.getCells(row);
++            const len = Cell.nonZeroEnd(cells);
++            if (len == 0) continue;
++
++            const header: Header = .{
++                .y = @intCast(y),
++                .len = @intCast(len),
++                .wrap = row.wrap,
++                .wrap_continuation = row.wrap_continuation,
++            };
++            @memcpy(dst[0..@sizeOf(Header)], std.mem.asBytes(&header));
++            const bytes = std.mem.sliceAsBytes(cells[0..len]);
++            @memcpy(dst[@sizeOf(Header)..][0..bytes.len], bytes);
++            dst = dst[@sizeOf(Header) + bytes.len ..];
++        }
++        assert(dst.len == 0);
++    }
++};
++
++pub fn sparseRows(self: *const Page) ?SparseRows {
++    if (self.sparse_block_end == 0) return null;
++    const start = std.mem.alignForward(
++        usize,
++        self.sparse_block_end,
++        @alignOf(u64),
++    );
++    const bytes: []align(@alignOf(u64)) const u8 = @alignCast(self.encoded[start..]);
++    return .{ .words = std.mem.bytesAsSlice(u64, bytes) };
++}
++
++fn block(self: *const Page) []const u8 {
++    return if (self.sparse_block_end == 0)
++        self.encoded
++    else
++        self.encoded[0..@min(self.encoded.len, self.sparse_block_end)];
++}
++
+ /// Free the encoded block.
+ ///
+ /// This intentionally does not free `page.memory`. The PageList node which
+@@ -164,7 +285,7 @@ pub fn deinit(self: *Page) void {
+ /// it does not own a new allocation.
+ pub fn restore(self: *const Page) lz4.DecompressError!TerminalPage {
+     const result = self.page;
+-    _ = try lz4.decompress(self.encoded, result.memory);
++    _ = try lz4.decompress(self.block(), result.memory);
+     return result;
+ }
+ 
+@@ -185,7 +306,7 @@ pub fn cloneBuf(
+     // be copied verbatim when paired with an equally laid-out mapping.
+     var result = self.page;
+     result.memory = memory[0..self.page.memory.len];
+-    _ = try lz4.decompress(self.encoded, result.memory);
++    _ = try lz4.decompress(self.block(), result.memory);
+     return result;
+ }
+ 
+diff --git a/vendor/libghostty-vt/src/terminal/formatter.zig b/vendor/libghostty-vt/src/terminal/formatter.zig
+index 4feedda..a771637 100644
+--- a/vendor/libghostty-vt/src/terminal/formatter.zig
++++ b/vendor/libghostty-vt/src/terminal/formatter.zig
+@@ -16,7 +16,6 @@ const Coordinate = @import("point.zig").Coordinate;
+ const Page = @import("page.zig").Page;
+ const PageList = @import("PageList.zig");
+ const Pin = PageList.Pin;
+-const Row = @import("page.zig").Row;
+ const Selection = @import("Selection.zig");
+ const Style = @import("style.zig").Style;
+ 
+@@ -889,12 +888,15 @@ pub const PageListFormatter = struct {
+         const br: PageList.Pin = self.bottom_right orelse self.list.getBottomRight(.screen).?;
+ 
+         var page_state: ?PageFormatter.TrailingState = null;
++        var scratch = self.list.pageReadScratch();
++        defer scratch.deinit();
+         var iter = tl.pageIterator(.right_down, br);
+         while (iter.next()) |chunk| {
+             assert(chunk.start < chunk.end);
+             assert(chunk.end > 0);
+ 
+-            var formatter: PageFormatter = .init(chunk.node.page(), self.opts);
++            const view = scratch.read(chunk.node) catch return error.WriteFailed;
++            var formatter: PageFormatter = .init(view.page, self.opts);
+             formatter.start_y = chunk.start;
+             formatter.end_y = chunk.end - 1;
+             formatter.trailing_state = page_state;
+@@ -922,7 +924,7 @@ pub const PageListFormatter = struct {
+                 };
+             }
+ 
+-            page_state = try formatter.formatWithState(writer);
++            page_state = try formatter.formatWithRows(writer, view.sparse_rows);
+         }
+     }
+ };
+@@ -1025,11 +1027,21 @@ pub const PageFormatter = struct {
+     pub fn formatWithState(
+         self: PageFormatter,
+         writer: *std.Io.Writer,
++    ) std.Io.Writer.Error!TrailingState {
++        return self.formatWithRows(writer, null);
++    }
++
++    const SparseRows = PageList.PageReadScratch.SparseRows;
++
++    fn formatWithRows(
++        self: PageFormatter,
++        writer: *std.Io.Writer,
++        sparse_rows: ?SparseRows,
+     ) std.Io.Writer.Error!TrailingState {
+         // Specialize the hot path on the emitted format so that the
+         // per-cell loop contains no per-cell format dispatch.
+         switch (self.opts.emit) {
+-            inline else => |emit| return self.formatWithStateEmit(writer, emit),
++            inline else => |emit| return self.formatWithStateEmit(writer, emit, sparse_rows),
+         }
+     }
+ 
+@@ -1037,6 +1049,7 @@ pub const PageFormatter = struct {
+         self: PageFormatter,
+         writer: *std.Io.Writer,
+         comptime emit: Format,
++        sparse_rows_: ?SparseRows,
+     ) std.Io.Writer.Error!TrailingState {
+         var blank_rows: usize = 0;
+         var blank_cells: usize = 0;
+@@ -1068,9 +1081,14 @@ pub const PageFormatter = struct {
+         // Edge case: if our end x/y falls on a spacer head AND we're unwrapping,
+         // then we move the x/y to the start of the next row (if available).
+         if (self.opts.unwrap and !self.rectangle) {
+-            const final_row = self.page.getRow(end_y);
+-            const cells = self.page.getCells(final_row);
+-            switch (cells[end_x].wide) {
++            const cells: []const Cell = if (sparse_rows_) |rows_| cells: {
++                // Look ahead with a copy so row iteration still starts at
++                // the beginning of the selection.
++                var rows = rows_;
++                const row = rows.find(end_y) orelse break :cells &.{};
++                break :cells if (row.y == end_y) row.cells else &.{};
++            } else self.page.getCells(self.page.getRow(end_y));
++            switch (if (end_x < cells.len) cells[end_x].wide else .narrow) {
+                 .spacer_head => {
+                     // Move to next row if available
+                     //
+@@ -1176,42 +1194,63 @@ pub const PageFormatter = struct {
+         // when the hyperlink changes or ends.
+         var current_hyperlink_id: ?hyperlink.Id = null;
+ 
+-        for (start_y..end_y + 1) |y_usize| {
++        var sparse_rows = sparse_rows_;
++        const end_y_exclusive = @as(usize, end_y) + 1;
++        var y_usize: usize = start_y;
++        while (y_usize < end_y_exclusive) : (y_usize += 1) {
+             const y: size.CellCountInt = @intCast(y_usize);
+-            const row: *Row = self.page.getRow(y);
+-            const cells: []const Cell = self.page.getCells(row);
++            const cells, const wrap, const wrap_continuation = row: {
++                if (sparse_rows) |*rows| {
++                    const next = rows.find(y);
++                    const next_y = if (next) |row| @min(row.y, end_y_exclusive) else end_y_exclusive;
++                    if (next_y != y_usize) {
++                        // A missing sparse row is all zero, regardless of
++                        // selection bounds or wrap flags.
++                        blank_rows += next_y - y_usize;
++                        y_usize = next_y - 1;
++                        continue;
++                    }
++                    const row = next.?;
++                    break :row .{ row.cells, row.wrap, row.wrap_continuation };
++                }
++
++                const row = self.page.getRow(y);
++                break :row .{ @as([]const Cell, self.page.getCells(row)), row.wrap, row.wrap_continuation };
++            };
+ 
+             // Determine the x range for this row
+             // - First row: start_x to end of row (or end_x if single row)
+             // - Last row: start of row to end_x
+             // - Middle rows: full width
+-            const cells_subset, const row_start_x = cells_subset: {
+-                // The end is always straightforward
+-                const row_end_x: size.CellCountInt = if (self.rectangle or y == end_y)
+-                    end_x + 1
+-                else
+-                    self.page.size.cols;
++            const row_end_x: size.CellCountInt = if (self.rectangle or y == end_y)
++                end_x + 1
++            else
++                self.page.size.cols;
+ 
+-                // The first we have to check if our start X falls on the
+-                // tail of a wide character.
+-                const row_start_x: size.CellCountInt = if (start_x > 0 and
+-                    (self.rectangle or y == start_y))
+-                start_x: {
+-                    break :start_x switch (cells[start_x].wide) {
+-                        // Include the prior cell to get the full wide char
+-                        .spacer_tail => start_x - 1,
++            // Check if the first selected cell is a wide character spacer.
++            const row_start_x: size.CellCountInt = if (start_x > 0 and
++                (self.rectangle or y == start_y))
++            start_x: {
++                break :start_x switch (if (start_x < cells.len) cells[start_x].wide else .narrow) {
++                    // Include the prior cell to get the full wide char.
++                    .spacer_tail => start_x - 1,
+ 
+-                        // If we're a spacer head on our first row then we
+-                        // skip this whole row.
+-                        .spacer_head => continue,
++                    // Skip the row if starting on a spacer head.
++                    .spacer_head => continue,
+ 
+-                        .narrow, .wide => start_x,
+-                    };
+-                } else 0;
++                    .narrow, .wide => start_x,
++                };
++            } else 0;
+ 
+-                const subset = cells[row_start_x..row_end_x];
+-                break :cells_subset .{ subset, row_start_x };
+-            };
++            // Sparse rows omit their zero tails. For full pages find the
++            // same boundary with a bulk zero check instead of formatting
++            // each blank cell. Trailing zeros remain pending spaces so a
++            // later soft-wrapped row can still materialize them.
++            const clipped = cells[@min(row_start_x, cells.len)..@min(row_end_x, cells.len)];
++            const cells_subset = if (sparse_rows != null)
++                clipped
++            else
++                clipped[0..Cell.nonZeroEnd(clipped)];
+ 
+             // If this row is blank, accumulate to avoid a bunch of extra
+             // work later. If it isn't blank, make sure we dump all our
+@@ -1246,7 +1285,11 @@ pub const PageFormatter = struct {
+                     .html => "\n",
+                 };
+ 
+-                for (0..blank_rows) |_| try writer.writeAll(sequence);
++                if (comptime emit == .vt) {
++                    for (0..blank_rows) |_| try writer.writeAll(sequence);
++                } else {
++                    try writer.splatByteAll('\n', blank_rows);
++                }
+ 
+                 // \r and \n map to the row that ends with this newline.
+                 // If we're continuing (trailing state) then this will be
+@@ -1282,11 +1325,11 @@ pub const PageFormatter = struct {
+ 
+             // If we're not wrapped, we always add a newline so after
+             // the row is printed we can add a newline.
+-            if (!row.wrap or !self.opts.unwrap) blank_rows += 1;
++            if (!wrap or !self.opts.unwrap) blank_rows += 1;
+ 
+             // If the row doesn't continue a wrap then we need to reset
+             // our blank cell count.
+-            if (!row.wrap_continuation or !self.opts.unwrap) blank_cells = 0;
++            if (!wrap_continuation or !self.opts.unwrap) blank_cells = 0;
+ 
+             // Go through each cell and print it
+             var cell_i: usize = 0;
+@@ -1550,6 +1593,7 @@ pub const PageFormatter = struct {
+                     },
+                 }
+             }
++            blank_cells += @as(usize, row_end_x) - row_start_x - cells_subset.len;
+         }
+ 
+         // If the style is non-default, we need to close our style tag.
+@@ -4180,6 +4224,114 @@ test "PageList plain single line" {
+     );
+ }
+ 
++test "PageList sparse and managed compressed pages match resident formatting" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    const cols = 96;
++
++    var t = try Terminal.init(testing.io, alloc, .{
++        .cols = cols,
++        .rows = 3,
++        .max_scrollback_bytes = null,
++    });
++    defer t.deinit(alloc);
++
++    var s = t.vtStream();
++    defer s.deinit();
++
++    const pages = &t.screens.active.pages;
++    const first = pages.pages.last.?;
++    s.nextSlice("skip界 A\r\n B  ");
++    while (pages.pages.last.? == first) s.nextSlice("\r\n");
++
++    const second = pages.pages.last.?;
++    s.nextSlice("\x1b[?2027h\x1b]8;;https://example.org\x1b\\\x1b[1mCafe\u{0301}\x1b[0m\x1b]8;;\x1b\\");
++    while (pages.pages.last.? == second) s.nextSlice("\r\n");
++
++    const third = pages.pages.last.?;
++    s.nextSlice("\x1b[31mDistinct\x1b[0m");
++    while (pages.pages.last.? == third) s.nextSlice("\r\n");
++
++    const last = pages.pages.last.?;
++    s.nextSlice("yz outside selection\r\n\r\n");
++    try testing.expectEqual(last, pages.getTopLeft(.active).node);
++
++    // Model a soft-wrapped row whose tail was erased. The zeros are not
++    // general trailing whitespace: the continuation must still emit them.
++    first.page().getRow(0).wrap = true;
++    first.page().getRow(1).wrap_continuation = true;
++    try testing.expect(second.page().getRow(0).grapheme);
++    try testing.expect(second.page().getRow(0).hyperlink);
++    try testing.expect(third.page().getRow(0).styled);
++
++    const top_left: Pin = .{ .node = first, .x = 5 };
++    const bottom_right: Pin = .{ .node = last, .x = 1 };
++    const tracked = try pages.trackPin(top_left);
++    defer pages.untrackPin(tracked);
++
++    const options = [_]Options{
++        .{ .emit = .plain, .unwrap = true },
++        .{ .emit = .plain, .trim = false },
++        .vt,
++        .html,
++    };
++    var expected: [options.len]std.Io.Writer.Allocating = @splat(.init(alloc));
++    defer for (&expected) |*buf| buf.deinit();
++    var expected_maps: [options.len]PinMap.Map = @splat(.empty);
++    defer for (&expected_maps) |*map| map.deinit(alloc);
++
++    var actual: std.Io.Writer.Allocating = .init(alloc);
++    defer actual.deinit();
++    var actual_map: PinMap.Map = .empty;
++    defer actual_map.deinit(alloc);
++
++    for (options, &expected, &expected_maps, 0..) |opts, *buf, *map, i| {
++        var formatter: PageListFormatter = .init(pages, opts);
++        // Test both linear selection and the clipped start/end of each row
++        // in a rectangle, including an edge on the tail of a wide cell.
++        formatter.rectangle = i == 1;
++        formatter.top_left = if (formatter.rectangle) .{ .node = first, .x = 1 } else top_left;
++        formatter.bottom_right = if (formatter.rectangle) .{ .node = last, .x = 5 } else bottom_right;
++        formatter.pin_map = .{ .alloc = alloc, .map = map };
++        try formatter.format(&buf.writer);
++    }
++
++    const plain = expected[0].writer.buffered();
++    const first_break = std.mem.indexOfScalar(u8, plain, '\n').?;
++    try testing.expectEqualStrings("界 A" ++ (" " ** (cols - 7)) ++ "B", plain[0..first_break]);
++    try testing.expect(std.mem.indexOf(u8, plain, "Cafe\u{0301}") != null);
++    try testing.expect(std.mem.endsWith(u8, plain, "\nyz"));
++    try testing.expect(std.mem.indexOf(u8, expected[3].writer.buffered(), "https://example.org") != null);
++
++    _ = pages.compress(.full);
++    const stats = pages.memoryStats();
++    try testing.expectEqual(@as(usize, 3), stats.compressed_pages);
++    {
++        var scratch = pages.pageReadScratch();
++        defer scratch.deinit();
++        try testing.expect((try scratch.read(first)).sparse_rows != null);
++        try testing.expect((try scratch.read(second)).sparse_rows == null);
++    }
++
++    for (options, &expected, &expected_maps, 0..) |opts, *buf, *map, i| {
++        var formatter: PageListFormatter = .init(pages, opts);
++        formatter.rectangle = i == 1;
++        formatter.top_left = if (formatter.rectangle) .{ .node = first, .x = 1 } else top_left;
++        formatter.bottom_right = if (formatter.rectangle) .{ .node = last, .x = 5 } else bottom_right;
++        formatter.pin_map = .{ .alloc = alloc, .map = &actual_map };
++        try formatter.format(&actual.writer);
++
++        try testing.expectEqualStrings(buf.writer.buffered(), actual.writer.buffered());
++        try testing.expectEqualSlices(Coordinate, map.points.items, actual_map.points.items);
++        try testing.expectEqualSlices(PinMap.NodeRun, map.nodes.items, actual_map.nodes.items);
++        try testing.expectEqual(stats, pages.memoryStats());
++        try testing.expect(tracked.eql(top_left));
++
++        actual.writer.end = 0;
++        actual_map.clearRetainingCapacity();
++    }
++}
++
+ test "PageList plain spanning two pages" {
+     const testing = std.testing;
+     const alloc = testing.allocator;

@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::workspace::{GitSpaceMetadata, WorkspaceGitStatusSnapshot};
 
@@ -8,8 +9,8 @@ use super::{
     discovery::{
         automatic_workspace_label, canonicalize_best_effort_path, fallback_label_from_cwd,
         git_ref_storage_is_reftable, git_rev_parse_verify, git_space_metadata_from_info,
-        git_symbolic_head_full, git_worktree_info, read_git_ref_file, read_ref_oid,
-        GitWorktreeInfo,
+        git_symbolic_head_full, git_worktree_info, prepare_ref_oid, read_git_ref_file,
+        read_ref_oid, GitWorktreeInfo, PackedRefRequests, PackedRefsCache, RefInput,
     },
 };
 
@@ -42,23 +43,56 @@ pub struct GitStatusCacheEntry {
 pub struct GitStatusFingerprint {
     pub head: GitHeadIdentity,
     pub upstream: Option<GitUpstreamIdentity>,
-    repository_context: RepoContext,
+    repository_context: Arc<RepoContext>,
+    head_reusable: bool,
+    head_ref: RefInput,
+    upstream_ref: RefInput,
 }
 
-type RepoContext = (GitWorktreeInfo, bool, Vec<FileDep>, Option<ConfigCtx>);
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RepoContext {
+    info: GitWorktreeInfo,
+    reftable: bool,
+    standard_refs: bool,
+    deps: Vec<FileDep>,
+    config: Option<Arc<ConfigCtx>>,
+}
 
-fn repo_context(cwd: &Path) -> Option<RepoContext> {
+fn repo_context(cwd: &Path, now: SystemTime) -> Option<RepoContext> {
     let info = git_worktree_info(cwd)?;
     let reftable = git_ref_storage_is_reftable(&info.git_common_dir);
-    let mut paths = vec![info.repo_root.join(".git"), info.git_dir.join("commondir")];
-    paths.push(info.git_dir.join("HEAD"));
-    paths.push(info.git_common_dir.join("config"));
-    paths.extend((info.git_dir != info.git_common_dir).then(|| info.git_dir.join("config")));
+    let standard_refs = !reftable
+        && !info.is_bare
+        && info.git_common_dir.ends_with(".git")
+        && if info.is_linked_worktree {
+            info.git_dir.parent() == Some(info.git_common_dir.join("worktrees").as_path())
+        } else {
+            info.git_dir == info.repo_root.join(".git")
+        };
+    let mut paths = vec![
+        info.git_dir.join("HEAD"),
+        info.repo_root.join(".git"),
+        info.git_dir.join("commondir"),
+        info.git_common_dir.join("config"),
+    ];
+    paths.extend(info.is_linked_worktree.then(|| info.git_dir.join("config")));
     let mut deps: Vec<_> = paths.into_iter().map(|path| stamp(path, None)).collect();
     deps[0].2 &= git_worktree_info(cwd).as_ref() == Some(&info)
         && git_ref_storage_is_reftable(&info.git_common_dir) == reftable
         && deps_current(&deps);
-    Some((info, reftable, deps, None))
+    for dep in &mut deps[1..] {
+        dep.2 &= dep
+            .1
+            .as_ref()
+            .is_none_or(|stamp| !stamp.is_file || stamp.is_settled(now));
+    }
+    Some(RepoContext {
+        info,
+        reftable,
+        standard_refs,
+        deps,
+        config: None,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,26 +131,96 @@ pub fn git_status_snapshot_for_cwd(
     git_status_snapshot_for_cwd_with_demand(cwd, cached, GitStatusRefreshDemand::ALL)
 }
 
-pub fn git_status_snapshot_for_cwd_with_demand(
+#[cfg(test)]
+pub(crate) fn git_status_snapshot_for_cwd_with_demand(
     cwd: &Path,
     cached: Option<&GitStatusCacheEntry>,
     demand: GitStatusRefreshDemand,
-) -> (WorkspaceGitStatusSnapshot, Option<GitStatusCacheEntry>) {
-    if let Some(cached) = cached.filter(|entry| {
-        entry.fingerprint.is_none()
-            && entry
-                .retry_after
-                .is_some_and(|retry_after| retry_after > Instant::now())
-    }) {
-        return (cached.snapshot.clone(), Some(cached.clone()));
-    }
+) -> StatusUpdate {
+    git_status_snapshots_for_cwds(
+        std::iter::once((cwd, cached)),
+        demand,
+        &mut PackedRefsCache::default(),
+    )
+    .pop()
+    .expect("one checkout status")
+}
 
-    let repository_context = cached
+pub(crate) type StatusUpdate = (WorkspaceGitStatusSnapshot, Option<GitStatusCacheEntry>);
+
+pub(crate) fn git_status_snapshots_for_cwds<'a>(
+    checkouts: impl IntoIterator<Item = (&'a Path, Option<&'a GitStatusCacheEntry>)>,
+    demand: GitStatusRefreshDemand,
+    packed: &mut PackedRefsCache,
+) -> Vec<StatusUpdate> {
+    let time = SystemTime::now();
+    let mut requests = PackedRefRequests::default();
+    let instant = Instant::now();
+    let prepared: Vec<_> = checkouts
+        .into_iter()
+        .map(|(cwd, cached)| {
+            let cached_miss = cached.filter(|entry| {
+                entry.fingerprint.is_none()
+                    && entry
+                        .retry_after
+                        .is_some_and(|retry_after| retry_after > instant)
+            });
+            let repo = if cached_miss.is_none() {
+                prepare_checkout(cwd, cached, demand.ahead_behind, time, &mut requests)
+            } else {
+                None
+            };
+            (cwd, cached, cached_miss, repo)
+        })
+        .collect();
+
+    packed.resolve(requests, time);
+    let updates = prepared
+        .into_iter()
+        .map(|(cwd, cached, cached_miss, repo)| {
+            if let Some(cached) = cached_miss {
+                return (cached.snapshot.clone(), Some(cached.clone()));
+            }
+            finish_checkout(cwd, cached, demand, repo, packed)
+        })
+        .collect();
+    packed.retain_reusable();
+    updates
+}
+
+fn prepare_checkout(
+    cwd: &Path,
+    cached: Option<&GitStatusCacheEntry>,
+    include_upstream: bool,
+    now: SystemTime,
+    requests: &mut PackedRefRequests,
+) -> Option<(GitSpaceMetadata, Option<GitStatusFingerprint>)> {
+    let old = cached
         .and_then(|entry| entry.fingerprint.as_ref())
-        .map(|fingerprint| fingerprint.repository_context.clone())
-        .filter(|context| deps_current(&context.2))
-        .or_else(|| repo_context(cwd));
-    let Some(repository_context) = repository_context else {
+        .filter(|old| deps_current(&old.repository_context.deps));
+    let ctx = match old {
+        Some(old) => Arc::clone(&old.repository_context),
+        None => Arc::new(repo_context(cwd, now)?),
+    };
+    let space = if ctx.standard_refs && old.is_some() {
+        cached
+            .and_then(|entry| entry.snapshot.space.clone())
+            .unwrap_or_else(|| git_space_metadata_from_info(&ctx.info))
+    } else {
+        git_space_metadata_from_info(&ctx.info)
+    };
+    let fingerprint = prepare_fingerprint(ctx, old, include_upstream, now, requests);
+    Some((space, fingerprint))
+}
+
+fn finish_checkout(
+    cwd: &Path,
+    cached: Option<&GitStatusCacheEntry>,
+    demand: GitStatusRefreshDemand,
+    repo: Option<(GitSpaceMetadata, Option<GitStatusFingerprint>)>,
+    packed: &PackedRefsCache,
+) -> StatusUpdate {
+    let Some((space, mut fingerprint)) = repo else {
         let snapshot = WorkspaceGitStatusSnapshot {
             auto_label: fallback_label_from_cwd(cwd),
             branch: None,
@@ -132,75 +236,38 @@ pub fn git_status_snapshot_for_cwd_with_demand(
             }),
         );
     };
-    let auto_label = automatic_workspace_label(cwd, &repository_context.0.repo_root);
-    let space = git_space_metadata_from_info(&repository_context.0);
 
-    if !demand.ahead_behind {
-        let fingerprint = fingerprint(repository_context, false);
-        let branch = demand
-            .branch
-            .then(|| fingerprint.as_ref()?.branch_name())
-            .flatten()
-            .map(str::to_string);
-        let snapshot = WorkspaceGitStatusSnapshot {
-            auto_label,
-            branch,
-            ahead_behind: None,
-            space: Some(space),
-        };
-        return (
-            snapshot.clone(),
-            fingerprint.map(|fingerprint| GitStatusCacheEntry {
-                fingerprint: Some(fingerprint),
-                retry_after: None,
-                snapshot,
-            }),
-        );
-    }
-
-    let Some(fingerprint) = fingerprint(repository_context, true) else {
-        return (
-            WorkspaceGitStatusSnapshot {
-                auto_label,
-                branch: None,
-                ahead_behind: None,
-                space: Some(space),
-            },
-            None,
-        );
+    let ahead_behind = if demand.ahead_behind {
+        fingerprint.as_mut().and_then(|fingerprint| {
+            fingerprint.resolve_packed(packed);
+            if let Some(cached) = cached.filter(|entry| {
+                entry.fingerprint.as_ref().is_some_and(|previous| {
+                    previous.head == fingerprint.head
+                        && previous.upstream == fingerprint.upstream
+                        && previous.repository_context == fingerprint.repository_context
+                })
+            }) {
+                cached.snapshot.ahead_behind
+            } else {
+                let (head, upstream) = fingerprint.head_oid().zip(fingerprint.upstream_oid())?;
+                git_ahead_behind_between(cwd, head, upstream)
+            }
+        })
+    } else {
+        None
     };
-    let branch = fingerprint.branch_name().map(str::to_string);
-
-    if let Some(cached) = cached.filter(|entry| entry.fingerprint.as_ref() == Some(&fingerprint)) {
-        let snapshot = WorkspaceGitStatusSnapshot {
-            auto_label,
-            branch,
-            ahead_behind: cached.snapshot.ahead_behind,
-            space: Some(space),
-        };
-        return (
-            snapshot.clone(),
-            Some(GitStatusCacheEntry {
-                fingerprint: Some(fingerprint),
-                retry_after: None,
-                snapshot,
-            }),
-        );
-    }
-
-    let ahead_behind = fingerprint
-        .head_oid()
-        .zip(fingerprint.upstream_oid())
-        .and_then(|(head_oid, upstream_oid)| git_ahead_behind_between(cwd, head_oid, upstream_oid));
+    let branch = (demand.branch || demand.ahead_behind)
+        .then(|| fingerprint.as_ref()?.branch_name().map(str::to_string))
+        .flatten();
     let snapshot = WorkspaceGitStatusSnapshot {
-        auto_label,
+        auto_label: automatic_workspace_label(cwd, &space.repo_root),
         branch,
         ahead_behind,
         space: Some(space),
     };
     (
         snapshot.clone(),
-        Some(GitStatusCacheEntry {
+        fingerprint.map(|fingerprint| GitStatusCacheEntry {
             fingerprint: Some(fingerprint),
             retry_after: None,
             snapshot,
@@ -210,26 +277,104 @@ pub fn git_status_snapshot_for_cwd_with_demand(
 
 #[cfg(test)]
 pub(super) fn git_status_fingerprint(cwd: &Path) -> Option<GitStatusFingerprint> {
-    fingerprint(repo_context(cwd)?, true)
+    let now = SystemTime::now();
+    let mut requests = PackedRefRequests::default();
+    let (_, fingerprint) = prepare_checkout(cwd, None, true, now, &mut requests)?;
+    let mut fingerprint = fingerprint?;
+    let mut packed = PackedRefsCache::default();
+    packed.resolve(requests, now);
+    fingerprint.resolve_packed(&packed);
+    Some(fingerprint)
 }
 
-fn fingerprint(mut repo: RepoContext, include_upstream: bool) -> Option<GitStatusFingerprint> {
-    let head = read_head_identity(&repo.0, repo.1)?;
-    let upstream = match &head {
-        GitHeadIdentity::Branch { short_name, .. } if include_upstream => {
-            read_upstream(&mut repo, short_name)
-        }
-        _ => None,
+fn prepare_fingerprint(
+    mut repo: Arc<RepoContext>,
+    previous: Option<&GitStatusFingerprint>,
+    include_upstream: bool,
+    now: SystemTime,
+    requests: &mut PackedRefRequests,
+) -> Option<GitStatusFingerprint> {
+    let mut head = if let Some(previous) = previous.filter(|entry| entry.head_reusable) {
+        previous.head.clone()
+    } else if repo.reftable {
+        read_head_identity_from_git(&repo.info)?
+    } else {
+        read_head_identity_from_files(&repo.info)?
     };
+    // A cached HEAD is usable only if it was read after settling and all
+    // checkout discovery dependencies (including HEAD itself) still match.
+    let head_reusable = repo.standard_refs
+        && repo.deps[0].2
+        && repo.deps[0]
+            .1
+            .as_ref()
+            .is_some_and(|stamp| stamp.is_file && stamp.is_settled(now))
+        && (previous.is_some_and(|entry| entry.head_reusable) || deps_current(&repo.deps[..1]));
+    let mut head_ref = RefInput::Uncached;
+    let mut upstream_ref = RefInput::Uncached;
+    let mut upstream = None;
+    if let GitHeadIdentity::Branch {
+        full_ref,
+        short_name,
+        oid,
+    } = &mut head
+    {
+        if repo.standard_refs {
+            if include_upstream {
+                let old = previous
+                    .filter(|old| old.branch_name() == Some(short_name.as_str()))
+                    .map(|old| (&old.head_ref, old.head_oid()));
+                (head_ref, *oid) =
+                    prepare_ref_oid(&repo.info.git_common_dir, full_ref, old, now, requests);
+            } else {
+                *oid = None;
+            }
+        } else if !repo.reftable {
+            *oid = read_ref_oid(&repo.info.git_common_dir, full_ref);
+        }
+
+        if include_upstream {
+            upstream = read_upstream(&mut repo, short_name, previous);
+            if let Some(upstream) = upstream.as_mut().filter(|_| repo.standard_refs) {
+                let old = previous.and_then(|old| {
+                    let old_upstream = old.upstream.as_ref()?;
+                    (old_upstream.full_ref == upstream.full_ref)
+                        .then_some((&old.upstream_ref, old_upstream.oid.as_deref()))
+                });
+                (upstream_ref, upstream.oid) = prepare_ref_oid(
+                    &repo.info.git_common_dir,
+                    &upstream.full_ref,
+                    old,
+                    now,
+                    requests,
+                );
+            }
+        }
+    }
 
     Some(GitStatusFingerprint {
         head,
         upstream,
         repository_context: repo,
+        head_reusable,
+        head_ref,
+        upstream_ref,
     })
 }
 
 impl GitStatusFingerprint {
+    fn resolve_packed(&mut self, packed: &PackedRefsCache) {
+        let dir = &self.repository_context.info.git_common_dir;
+        if let (RefInput::Packed, GitHeadIdentity::Branch { full_ref, oid, .. }) =
+            (&self.head_ref, &mut self.head)
+        {
+            *oid = packed.oid(dir, full_ref).map(str::to_string);
+        }
+        if let (RefInput::Packed, Some(upstream)) = (&self.upstream_ref, &mut self.upstream) {
+            upstream.oid = packed.oid(dir, &upstream.full_ref).map(str::to_string);
+        }
+    }
+
     fn branch_name(&self) -> Option<&str> {
         match &self.head {
             GitHeadIdentity::Branch { short_name, .. } => Some(short_name.as_str()),
@@ -251,14 +396,6 @@ impl GitStatusFingerprint {
     }
 }
 
-fn read_head_identity(info: &GitWorktreeInfo, reftable: bool) -> Option<GitHeadIdentity> {
-    if reftable {
-        return read_head_identity_from_git(info);
-    }
-
-    read_head_identity_from_files(info)
-}
-
 fn read_head_identity_from_git(info: &GitWorktreeInfo) -> Option<GitHeadIdentity> {
     if let Some(full_ref) = git_symbolic_head_full(&info.repo_root) {
         let short_name = full_ref.strip_prefix("refs/heads/")?.to_string();
@@ -278,11 +415,10 @@ fn read_head_identity_from_files(info: &GitWorktreeInfo) -> Option<GitHeadIdenti
     let head = head.trim();
     if let Some(full_ref) = head.strip_prefix("ref: ") {
         let short_name = full_ref.strip_prefix("refs/heads/")?.to_string();
-        let oid = read_ref_oid(&info.git_common_dir, full_ref);
         return Some(GitHeadIdentity::Branch {
             full_ref: full_ref.to_string(),
             short_name,
-            oid,
+            oid: None,
         });
     }
 
@@ -291,24 +427,38 @@ fn read_head_identity_from_files(info: &GitWorktreeInfo) -> Option<GitHeadIdenti
     })
 }
 
-fn read_upstream(repo: &mut RepoContext, branch: &str) -> Option<GitUpstreamIdentity> {
+fn read_upstream(
+    repo: &mut Arc<RepoContext>,
+    branch: &str,
+    previous: Option<&GitStatusFingerprint>,
+) -> Option<GitUpstreamIdentity> {
     if repo
-        .3
+        .config
         .as_ref()
-        .is_none_or(|context| context.0 != branch || !deps_current(&context.2))
+        .is_some_and(|context| context.0 == branch && deps_current(&context.2))
     {
-        repo.3 = Some(read_config(&repo.0, branch));
-    }
-    let config = repo.3.as_ref()?.1.clone()?;
-    let full_ref = upstream_full_ref(&config)?;
-    let oid = if repo.1 {
-        git_rev_parse_verify(&repo.0.repo_root, &full_ref)
+        if let Some(upstream) = previous
+            .filter(|_| repo.standard_refs)
+            .and_then(|old| old.upstream.as_ref())
+        {
+            return Some(upstream.clone());
+        }
     } else {
-        read_ref_oid(&repo.0.git_common_dir, &full_ref)
+        let config = read_config(&repo.info, branch);
+        Arc::make_mut(repo).config = Some(Arc::new(config));
+    }
+    let config = repo.config.as_ref()?.1.as_ref()?;
+    let full_ref = upstream_full_ref(config)?;
+    let oid = if repo.reftable {
+        git_rev_parse_verify(&repo.info.repo_root, &full_ref)
+    } else if repo.standard_refs {
+        None
+    } else {
+        read_ref_oid(&repo.info.git_common_dir, &full_ref)
     };
     Some(GitUpstreamIdentity {
-        remote: config.remote,
-        merge_ref: config.merge_ref,
+        remote: config.remote.clone(),
+        merge_ref: config.merge_ref.clone(),
         full_ref,
         oid,
     })
@@ -553,6 +703,75 @@ mod tests {
         let upstream = updated.unwrap().fingerprint.unwrap().upstream.unwrap();
         assert_eq!(upstream.remote, "fork");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn linked_checkout_batch_refreshes_packed_refs_and_respects_loose_overrides() {
+        let (base, repo, checkout) =
+            crate::workspace::git::test_support::create_repo_with_linked_worktree("shared-packed");
+        let repo = std::fs::canonicalize(repo).unwrap();
+        let checkout = std::fs::canonicalize(checkout).unwrap();
+        let branch = git_symbolic_head_full(&repo).unwrap();
+        let branch = branch.strip_prefix("refs/heads/").unwrap();
+        let first = git_rev_parse_verify(&repo, "HEAD").unwrap();
+        run_git(
+            &checkout,
+            &["commit", "--quiet", "--allow-empty", "-m", "second"],
+        );
+        let second = git_rev_parse_verify(&checkout, "HEAD").unwrap();
+        for (branch, upstream) in [(branch, "first"), ("testr56", "second")] {
+            run_git(
+                &repo,
+                &["config", &format!("branch.{branch}.remote"), "origin"],
+            );
+            run_git(
+                &repo,
+                &[
+                    "config",
+                    &format!("branch.{branch}.merge"),
+                    &format!("refs/heads/{upstream}"),
+                ],
+            );
+        }
+        let packed_path = repo.join(".git/packed-refs");
+        std::fs::write(
+            &packed_path,
+            format!("{first} refs/remotes/origin/first\n{first} refs/remotes/origin/second\n"),
+        )
+        .unwrap();
+
+        let refresh = |packed: &mut PackedRefsCache, cached: &[StatusUpdate]| {
+            git_status_snapshots_for_cwds(
+                [repo.as_path(), checkout.as_path()]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, cwd)| (cwd, cached.get(i).and_then(|update| update.1.as_ref()))),
+                GitStatusRefreshDemand::ALL,
+                packed,
+            )
+        };
+        let mut packed = PackedRefsCache::default();
+        let initial = refresh(&mut packed, &[]);
+        assert_eq!(initial[0].0.ahead_behind, Some((0, 0)));
+        assert_eq!(initial[1].0.ahead_behind, Some((1, 0)));
+
+        let loose = repo.join(".git/refs/remotes/origin/second");
+        std::fs::create_dir_all(loose.parent().unwrap()).unwrap();
+        std::fs::write(&loose, " \n").unwrap();
+        let broken = refresh(&mut packed, &initial);
+        assert_eq!(broken[0].0.ahead_behind, Some((0, 0)));
+        assert_eq!(broken[1].0.ahead_behind, None);
+
+        std::fs::write(&loose, format!("{second}\n")).unwrap();
+        std::fs::write(
+            &packed_path,
+            format!("{second} refs/remotes/origin/first\n{first} refs/remotes/origin/second\n"),
+        )
+        .unwrap();
+        let moved = refresh(&mut packed, &broken);
+        assert_eq!(moved[0].0.ahead_behind, Some((0, 1)));
+        assert_eq!(moved[1].0.ahead_behind, Some((0, 0)));
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

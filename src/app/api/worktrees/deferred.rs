@@ -50,12 +50,7 @@ impl App {
         let Some(source_workspace_id) = api.source_workspace_id.as_ref() else {
             return self.find_parent_workspace_by_key(&api.repo_key);
         };
-        let Some(ws_idx) = self
-            .state
-            .workspaces
-            .iter()
-            .position(|ws| &ws.id == source_workspace_id)
-        else {
+        let Some(ws_idx) = self.parse_current_workspace_id(source_workspace_id) else {
             return self.find_parent_workspace_by_key(&api.repo_key);
         };
         let workspace = &self.state.workspaces[ws_idx];
@@ -67,24 +62,26 @@ impl App {
         }
 
         if let Some(current) = workspace.worktree_space() {
-            let expected = crate::workspace::WorktreeSpaceMembership {
-                key: api.repo_key.clone(),
-                label: api.repo_name.clone(),
-                repo_root: api.source_repo_root.clone(),
-                checkout_path: api.source_checkout_path.clone(),
-                is_linked_worktree: false,
-            };
-            if current == &expected {
+            if !current.is_linked_worktree
+                && current.key == api.repo_key
+                && current.label == api.repo_name
+                && current.repo_root == api.source_repo_root
+                && current.checkout_path == api.source_checkout_path
+            {
                 return Some(ws_idx);
             }
             return self.find_parent_workspace_by_key(&api.repo_key);
         }
-        let git_space = workspace.git_space().cloned().or_else(|| {
-            workspace
+        let discovered;
+        let git_space = if let Some(space) = workspace.git_space() {
+            Some(space)
+        } else {
+            discovered = workspace
                 .resolved_identity_cwd_from(&self.state.terminals, &self.terminal_runtimes)
                 .as_deref()
-                .and_then(crate::workspace::git_space_metadata)
-        });
+                .and_then(crate::workspace::git_space_metadata);
+            discovered.as_ref()
+        };
         if git_space.is_some_and(|space| {
             !space.is_linked_worktree
                 && space.key == api.repo_key
@@ -166,16 +163,12 @@ impl App {
             .insert(checkout_key.clone(), operation_id);
 
         let parent_dir = checkout_path.parent().map(Path::to_path_buf);
-        let source_workspace_id = source
+        let source_workspace = source
             .workspace_idx
-            .and_then(|idx| self.state.workspaces.get(idx).map(|ws| ws.id.clone()));
-        let source_existing_membership = source_workspace_id.as_ref().and_then(|workspace_id| {
-            self.state
-                .workspaces
-                .iter()
-                .find(|ws| &ws.id == workspace_id)
-                .and_then(|ws| ws.worktree_space().cloned())
-        });
+            .and_then(|idx| self.state.workspaces.get(idx));
+        let source_workspace_id = source_workspace.map(|ws| ws.id.clone());
+        let source_existing_membership =
+            source_workspace.and_then(|ws| ws.worktree_space().cloned());
         let api_request = ApiWorktreeAddRequest {
             id,
             operation_id,
@@ -302,14 +295,15 @@ impl App {
             || self
                 .pending_api_worktree_creates
                 .contains_key(&checkout_key)
-            || self
-                .state
-                .pane_ids_for_workspace(ws_idx)
-                .iter()
-                .any(|pane_id| {
-                    self.pending_worktree_remove_runtime_restores
-                        .contains_key(pane_id)
-                })
+            || (!self.pending_worktree_remove_runtime_restores.is_empty()
+                && self.state.workspaces[ws_idx]
+                    .tabs
+                    .iter()
+                    .flat_map(|tab| tab.panes.keys())
+                    .any(|pane_id| {
+                        self.pending_worktree_remove_runtime_restores
+                            .contains_key(pane_id)
+                    }))
         {
             Self::send_api_response(
                 respond_to,
@@ -422,10 +416,9 @@ impl App {
         let Some(api) = result.api_request.take() else {
             return;
         };
-        let checkout_key = api.checkout_key.clone();
         let operation_matches = self
             .pending_api_worktree_creates
-            .get(&checkout_key)
+            .get(&api.checkout_key)
             .is_some_and(|operation_id| *operation_id == api.operation_id);
         if !operation_matches {
             Self::send_api_response(
@@ -438,7 +431,7 @@ impl App {
             );
             return;
         }
-        self.pending_api_worktree_creates.remove(&checkout_key);
+        self.pending_api_worktree_creates.remove(&api.checkout_key);
 
         if let Err(err) = result.result {
             Self::send_api_response(
@@ -576,15 +569,10 @@ impl App {
             return pane_updates;
         }
 
-        let mut workspace_id = result.workspace_id.clone();
-        let mut workspace_snapshot = result.workspace.as_deref().cloned();
-        let mut worktree = result.worktree.as_deref().cloned();
-        if let Some(ws_idx) = self
-            .state
-            .workspaces
-            .iter()
-            .position(|ws| ws.id == result.workspace_id)
-        {
+        let mut workspace_id = result.workspace_id;
+        let mut workspace_snapshot = result.workspace.map(|snapshot| *snapshot);
+        let mut worktree = result.worktree.map(|info| *info);
+        if let Some(ws_idx) = self.parse_current_workspace_id(&workspace_id) {
             let current_matches =
                 self.state.workspaces[ws_idx]
                     .worktree_space()
@@ -597,8 +585,7 @@ impl App {
                 if worktree.is_none() {
                     worktree = self.state.workspaces[ws_idx]
                         .worktree_space()
-                        .cloned()
-                        .map(|space| self.worktree_info_for_membership(&space, None));
+                        .map(|space| self.worktree_info_for_membership(space, None));
                 }
                 self.close_removed_linked_worktree_workspace(ws_idx);
                 self.shutdown_detached_terminal_runtimes();

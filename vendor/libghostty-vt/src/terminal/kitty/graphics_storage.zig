@@ -121,6 +121,8 @@ pub const ImageStorage = struct {
     /// The set of placements for loaded images.
     placements: PlacementMap = .{},
 
+    render_placements: RenderPlacements = .{},
+
     /// Non-null if there is an in-progress loading image.
     loading: ?*LoadingImage = null,
 
@@ -172,6 +174,8 @@ pub const ImageStorage = struct {
     ) void {
         if (self.loading) |loading| loading.destroy(alloc);
 
+        self.render_placements.anchored.deinit(alloc);
+        self.render_placements.virtual.deinit(alloc);
         self.clearPlacements(s);
         self.placements.deinit(alloc);
 
@@ -397,6 +401,7 @@ pub const ImageStorage = struct {
             },
         };
 
+        self.render_placements.geometry = null;
         const gop = try self.placements.getOrPut(alloc, key);
         if (gop.found_existing) {
             gop.value_ptr.deinit(s);
@@ -579,6 +584,7 @@ pub const ImageStorage = struct {
         }
 
         if (mutated) {
+            self.render_placements.geometry = null;
             // Placements deleted by clipping may orphan relative placements.
             // Orphans have no pins so this never touches the restores.
             _ = self.removeOrphans(s, null);
@@ -673,6 +679,9 @@ pub const ImageStorage = struct {
         s: *terminal.Screen,
         image_id: u32,
     ) void {
+        const img = self.images.getPtr(image_id) orelse return;
+        if (img.metadata.placement_count == 0) return;
+
         var it = self.placements.iterator();
         while (it.next()) |entry| {
             if (entry.key_ptr.image_id != image_id) continue;
@@ -692,6 +701,7 @@ pub const ImageStorage = struct {
         const img = self.images.getPtr(entry.key_ptr.image_id).?;
         assert(img.metadata.placement_count > 0);
         img.metadata.placement_count -= 1;
+        self.render_placements.geometry = null;
         self.placements.removeByPtr(entry.key_ptr);
     }
 
@@ -911,6 +921,90 @@ pub const ImageStorage = struct {
                 },
             }
         }
+    }
+
+    /// The rendering scan reads only a dense array of live tracked pin
+    /// pointers until it encounters a page near the viewport.
+    pub const RenderPlacements = struct {
+        anchored: std.MultiArrayList(Anchored) = .empty,
+        virtual: std.ArrayList(PlacementMap.Entry) = .empty,
+        min_top: i64 = 0,
+        max_bottom: i64 = 0,
+
+        // Add/replace/remove (including possible map growth), margin clipping,
+        // and changes to cell pixel size invalidate this cache. Image
+        // replacement removes its placements. Pin movement, pruning and page
+        // changes need no invalidation: the scan reads the tracked pins live.
+        geometry: ?Geometry = null,
+
+        const Geometry = struct {
+            cell_width: u32,
+            cell_height: u32,
+        };
+
+        const Anchored = struct {
+            pin: *const PageList.Pin,
+            entry: PlacementMap.Entry,
+            col_offset: i32,
+            row_offset: i32,
+            cols: u32,
+            rows: u32,
+        };
+
+        /// Inclusive range of root-pin rows that could overlap the viewport.
+        pub fn anchorRange(self: *const RenderPlacements, viewport_rows: u32) struct { first: i64, last: i64 } {
+            return .{
+                .first = 1 - self.max_bottom,
+                .last = @as(i64, viewport_rows) - 1 - self.min_top,
+            };
+        }
+    };
+
+    pub fn renderPlacements(
+        self: *ImageStorage,
+        alloc: Allocator,
+        t: *const terminal.Terminal,
+    ) Allocator.Error!*const RenderPlacements {
+        const cache = &self.render_placements;
+        const geometry: RenderPlacements.Geometry = .{
+            .cell_width = t.width_px / t.cols,
+            .cell_height = t.height_px / t.rows,
+        };
+        if (cache.geometry) |prev| if (std.meta.eql(prev, geometry)) return cache;
+
+        cache.geometry = null;
+        cache.anchored.shrinkRetainingCapacity(0);
+        cache.virtual.clearRetainingCapacity();
+        cache.min_top = 0;
+        cache.max_bottom = 0;
+
+        var it = self.placements.iterator();
+        while (it.next()) |entry| {
+            const placement = entry.value_ptr;
+            if (placement.location == .virtual) {
+                try cache.virtual.append(alloc, entry);
+                continue;
+            }
+            const origin = placement.origin(self) orelse continue;
+            const image = self.images.getPtr(entry.key_ptr.image_id) orelse continue;
+            const grid = placement.gridSize(image.*, t);
+            try cache.anchored.append(alloc, .{
+                .pin = origin.pin,
+                .entry = entry,
+                .col_offset = origin.col_offset,
+                .row_offset = origin.row_offset,
+                .cols = grid.cols,
+                .rows = grid.rows,
+            });
+            cache.min_top = @min(cache.min_top, origin.row_offset);
+            cache.max_bottom = @max(cache.max_bottom, if (grid.rows > @as(u32, 1) << 31)
+                // A row saturated at minInt(i32) can still overlap.
+                std.math.maxInt(i64)
+            else
+                @as(i64, origin.row_offset) + grid.rows);
+        }
+        cache.geometry = geometry;
+        return cache;
     }
 
     /// Returns the placement that a unicode placeholder cell referencing
@@ -1674,79 +1768,129 @@ pub const ImageStorage = struct {
         exclude_id: ?u32,
     ) bool {
         assert(req <= self.total_limit);
+        if (req == 0) return true;
 
-        const Candidate = struct {
-            id: u32,
-            generation: u64,
-
-            // Lower values are evicted first:
-            // 0: transient, unused
-            // 1: not transient, unused
-            // 2: transient, used
-            // 3: not transient, used
-            priority: u2,
-
-            fn init(img: *const Image) @This() {
-                return .{
-                    .id = img.id,
-                    .generation = img.generation,
-                    .priority = (if (img.metadata.transient) @as(u2, 0) else @as(u2, 1)) +
-                        (if (img.metadata.placement_count > 0) @as(u2, 2) else @as(u2, 0)),
-                };
-            }
-
-            fn lessThan(lhs: @This(), rhs: @This()) bool {
-                if (lhs.priority != rhs.priority)
-                    return lhs.priority < rhs.priority;
-                if (lhs.generation != rhs.generation)
-                    return lhs.generation < rhs.generation;
-                return lhs.id < rhs.id;
-            }
-        };
-
-        // Evicting anything is a content mutation. This matters for the
-        // setLimit path in particular, which doesn't otherwise mark it.
-        // Evicted placements can also orphan relative placements of
-        // other images, which must be reaped along with them.
+        // Reap once, after all victims are gone, so orphaned placements
+        // retain their influence on priority for the whole eviction.
         const images_before = self.images.count();
+        const placements_before = self.placements.count();
         defer if (self.images.count() != images_before) {
-            _ = self.removeOrphans(s, null);
+            if (self.placements.count() != placements_before) _ = self.removeOrphans(s, null);
             self.markMutated(io);
         };
 
+        var stack = std.heap.stackFallback(1024, alloc);
+        const scratch = stack.get();
+        const candidates = scratch.alloc(EvictionCandidate, self.images.count()) catch {
+            // Lowering the limit must still make progress when the allocator
+            // cannot provide scratch space.
+            return self.evictWithoutScratch(alloc, s, req, exclude_id);
+        };
+        defer scratch.free(candidates);
+
+        var n: usize = 0;
+        var it = self.images.iterator();
+        while (it.next()) |entry| {
+            if (exclude_id) |id| if (entry.value_ptr.id == id) continue;
+            candidates[n] = .init(entry.value_ptr);
+            n += 1;
+        }
+        const ordered = candidates[0..n];
+        std.mem.sortUnstable(EvictionCandidate, ordered, {}, EvictionCandidate.lessThan);
+
         var evicted: usize = 0;
-        while (evicted < req) {
-            const c = candidate: {
-                var best: ?Candidate = null;
-                var it = self.images.iterator();
-                while (it.next()) |kv| {
-                    const img = kv.value_ptr;
-                    if (exclude_id != null and img.id == exclude_id.?) continue;
+        var count: usize = 0;
+        var first_used: ?usize = null;
+        for (ordered) |*candidate| {
+            candidate.bytes = self.images.getPtr(candidate.id).?.storageSize();
+            evicted += candidate.bytes;
+            if (candidate.priority >= 2 and first_used == null) first_used = count;
+            count += 1;
+            if (evicted >= req) break;
+        }
 
-                    const current = Candidate.init(img);
-                    if (best == null or current.lessThan(best.?)) best = current;
-                }
-                break :candidate best orelse return false;
-            };
-
-            var p_it = self.placements.iterator();
-            while (p_it.next()) |entry| {
-                if (entry.key_ptr.image_id == c.id) {
+        const victims = ordered[0..count];
+        if (first_used) |start| {
+            // Look up victims in one placement pass. The unused prefix never
+            // incurs placement work, even when it contains many images.
+            const used = victims[start..];
+            std.mem.sortUnstable(EvictionCandidate, used, {}, EvictionCandidate.lessById);
+            var placements = self.placements.iterator();
+            while (placements.next()) |entry| {
+                const id = entry.key_ptr.image_id;
+                if (std.sort.binarySearch(EvictionCandidate, used, id, EvictionCandidate.compareId) != null) {
                     self.removePlacement(s, entry);
                 }
             }
-
-            const entry = self.images.getEntry(c.id).?;
-            const image_len = entry.value_ptr.storageSize();
-            log.info("evicting image id={} bytes={}", .{ c.id, image_len });
-
-            evicted += image_len;
-            self.total_bytes -= image_len;
-
-            entry.value_ptr.deinit(alloc);
-            self.images.removeByPtr(entry.key_ptr);
+            std.mem.sortUnstable(EvictionCandidate, used, {}, EvictionCandidate.lessThan);
         }
 
+        for (victims) |candidate| self.evictOne(alloc, candidate.id, candidate.bytes);
+        return evicted >= req;
+    }
+
+    const EvictionCandidate = struct {
+        id: u32,
+        generation: u64,
+        bytes: usize = 0,
+
+        // Transient unused, persistent unused, transient used, persistent used.
+        priority: u2,
+
+        fn init(img: *const Image) EvictionCandidate {
+            return .{
+                .id = img.id,
+                .generation = img.generation,
+                .priority = (if (img.metadata.transient) @as(u2, 0) else @as(u2, 1)) +
+                    (if (img.metadata.placement_count > 0) @as(u2, 2) else @as(u2, 0)),
+            };
+        }
+
+        fn lessThan(_: void, lhs: EvictionCandidate, rhs: EvictionCandidate) bool {
+            if (lhs.priority != rhs.priority) return lhs.priority < rhs.priority;
+            if (lhs.generation != rhs.generation) return lhs.generation < rhs.generation;
+            return lhs.id < rhs.id;
+        }
+
+        fn lessById(_: void, lhs: EvictionCandidate, rhs: EvictionCandidate) bool {
+            return lhs.id < rhs.id;
+        }
+
+        fn compareId(id: u32, candidate: EvictionCandidate) std.math.Order {
+            return std.math.order(id, candidate.id);
+        }
+    };
+
+    fn evictOne(self: *ImageStorage, alloc: Allocator, id: u32, bytes: usize) void {
+        const entry = self.images.getEntry(id).?;
+        log.info("evicting image id={} bytes={}", .{ id, bytes });
+        self.total_bytes -= bytes;
+        entry.value_ptr.deinit(alloc);
+        self.images.removeByPtr(entry.key_ptr);
+    }
+
+    fn evictWithoutScratch(
+        self: *ImageStorage,
+        alloc: Allocator,
+        s: *terminal.Screen,
+        req: usize,
+        exclude_id: ?u32,
+    ) bool {
+        var evicted: usize = 0;
+        while (evicted < req) {
+            var best: ?EvictionCandidate = null;
+            var it = self.images.iterator();
+            while (it.next()) |entry| {
+                if (exclude_id) |id| if (entry.value_ptr.id == id) continue;
+                const c: EvictionCandidate = .init(entry.value_ptr);
+                if (best == null or EvictionCandidate.lessThan({}, c, best.?)) best = c;
+            }
+            const candidate = best orelse return false;
+            self.removePlacementsByImageId(s, candidate.id);
+            const bytes = self.images.getPtr(candidate.id).?.storageSize();
+            self.evictOne(alloc, candidate.id, bytes);
+            evicted += bytes;
+        }
         return true;
     }
 
@@ -1856,6 +2000,32 @@ pub const ImageStorage = struct {
             horizontal_offset: i32 = 0,
             vertical_offset: i32 = 0,
         };
+
+        pub const Origin = struct {
+            pin: *const PageList.Pin,
+            col_offset: i32 = 0,
+            row_offset: i32 = 0,
+        };
+
+        /// Virtual placements use placeholder cells instead of a tracked pin.
+        pub fn origin(self: *const Placement, storage: *const ImageStorage) ?Origin {
+            return switch (self.location) {
+                .pin => |pin| .{ .pin = pin },
+                .virtual => null,
+                .relative => |rel| relative: {
+                    const chain = storage.resolveChain(rel) orelse break :relative null;
+                    break :relative switch (chain.root.location) {
+                        .pin => |pin| .{
+                            .pin = pin,
+                            .col_offset = chain.horizontal_offset,
+                            .row_offset = chain.vertical_offset,
+                        },
+                        .virtual => null,
+                        .relative => unreachable,
+                    };
+                },
+            };
+        }
 
         pub fn deinit(
             self: *const Placement,
@@ -3680,6 +3850,77 @@ test "storage: evicts images in priority order" {
     try testing.expect(!s.images.contains(1));
     try testing.expect(s.images.contains(2));
     try testing.expect(!s.images.contains(3));
+}
+
+test "storage: batched eviction matches priority, age, and ID ordering at every cutoff" {
+    const testing = std.testing;
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var t = try terminal.Terminal.init(io, alloc, .{ .rows = 3, .cols = 3 });
+    defer t.deinit(alloc);
+    const screen = t.screens.active;
+
+    const fixtures = [_]struct { id: u32, bytes: usize, age: u64, transient: bool }{
+        .{ .id = 9, .bytes = 3, .age = 50, .transient = true },
+        .{ .id = 1, .bytes = 6, .age = 30, .transient = false },
+        .{ .id = 7, .bytes = 11, .age = 20, .transient = false },
+        .{ .id = 4, .bytes = 9, .age = 70, .transient = true },
+        .{ .id = 2, .bytes = 4, .age = 50, .transient = true },
+        .{ .id = 8, .bytes = 13, .age = 5, .transient = false },
+        .{ .id = 6, .bytes = 8, .age = 90, .transient = true },
+        .{ .id = 12, .bytes = 7, .age = 10, .transient = false },
+        .{ .id = 5, .bytes = 5, .age = 10, .transient = false },
+        .{ .id = 3, .bytes = 15, .age = 1, .transient = false },
+    };
+    // A relative descendant still counts as used until the batch ends.
+    // ID 3 would be the first persistent unused victim, but is protected.
+    const order = [_]u32{ 2, 9, 5, 1, 4, 6, 8, 12, 7 };
+
+    var evicted_bytes: usize = 0;
+    for (order, 0..) |last, index| {
+        var s: ImageStorage = .{};
+        defer s.deinit(alloc, screen);
+        for (fixtures) |fixture| {
+            _ = try s.addPendingImage(io, alloc, screen, .{
+                .id = fixture.id,
+                .data = .{ .pending = fixture.bytes },
+                .metadata = .{ .transient = fixture.transient },
+            });
+            s.images.getPtr(fixture.id).?.generation = fixture.age;
+        }
+        for ([_]u32{ 4, 6, 7 }) |id| {
+            try s.addPlacement(io, alloc, screen, id, 1, .{ .location = .virtual });
+        }
+        for ([_]u32{ 12, 8 }, [_]u32{ 4, 12 }) |id, parent| {
+            try s.addPlacement(io, alloc, screen, id, 1, .{ .location = .{ .relative = .{
+                .parent = .{
+                    .image_id = parent,
+                    .placement_id = .{ .tag = .external, .id = 1 },
+                },
+            } } });
+        }
+
+        const total = s.total_bytes;
+        const last_bytes = s.images.getPtr(last).?.storageSize();
+        try testing.expect(s.evictImageExcept(io, alloc, screen, evicted_bytes + 1, 3));
+        evicted_bytes += last_bytes;
+        try testing.expectEqual(total - evicted_bytes, s.total_bytes);
+        for (fixtures) |fixture| {
+            const evicted = std.mem.indexOfScalar(u32, order[0 .. index + 1], fixture.id) != null;
+            try testing.expectEqual(!evicted, s.images.contains(fixture.id));
+        }
+        if (!s.images.contains(4)) {
+            for ([_]u32{ 8, 12 }) |id| {
+                if (s.images.getPtr(id)) |survivor| {
+                    try testing.expectEqual(@as(u30, 0), survivor.metadata.placement_count);
+                    try testing.expect(!s.placements.contains(.{
+                        .image_id = id,
+                        .placement_id = .{ .tag = .external, .id = 1 },
+                    }));
+                }
+            }
+        }
+    }
 }
 
 test "storage: eviction releases placement pins" {

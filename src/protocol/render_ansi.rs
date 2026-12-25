@@ -141,6 +141,7 @@ impl BlitEncoder {
         self.last_frame.as_ref() == Some(frame)
     }
 
+    /// Patch cells use the last frame's hyperlink IDs; a different table requires a full frame.
     pub(crate) fn encode_patch(
         &self,
         rows: &[PaneSurfacePatchRow],
@@ -487,14 +488,9 @@ fn build_sgr(fg: u32, bg: u32, modifier: u16) -> String {
 // Cell comparison
 // ---------------------------------------------------------------------------
 
-/// Checks if two cells are visually identical.
-fn cells_equal(a: &CellData, b: &CellData) -> bool {
-    a.symbol == b.symbol
-        && a.fg == b.fg
-        && a.bg == b.bg
-        && a.modifier == b.modifier
-        && a.hyperlink == b.hyperlink
-    // Skip flag is only for ratatui internal use, not visual.
+/// Checks the text and styling. Skip is bookkeeping, not a visual attribute.
+fn same_text_and_style(a: &CellData, b: &CellData) -> bool {
+    a.symbol == b.symbol && a.fg == b.fg && a.bg == b.bg && a.modifier == b.modifier
 }
 
 // ---------------------------------------------------------------------------
@@ -591,18 +587,15 @@ fn patch_row_fits(frame: &FrameData, row: &PaneSurfacePatchRow) -> bool {
     let Ok(len) = u16::try_from(row.cells.len()) else {
         return false;
     };
-    if row.y >= frame.height
-        || row.x.saturating_add(len) > frame.width
-        || row.cells.iter().any(|cell| cell.hyperlink.is_some())
-    {
+    if row.y >= frame.height || row.x.checked_add(len).is_none_or(|end| end > frame.width) {
         return false;
     }
     let start = usize::from(row.y) * usize::from(frame.width) + usize::from(row.x);
-    let end = start + row.cells.len();
-    frame
-        .cells
-        .get(start..end)
-        .is_some_and(|cells| cells.iter().all(|cell| cell.hyperlink.is_none()))
+    frame.cells.get(start..start + row.cells.len()).is_some()
+        && row.cells.iter().all(|cell| {
+            cell.hyperlink
+                .is_none_or(|id| (id as usize) < frame.hyperlinks.len())
+        })
 }
 
 /// Writes the changed cells of `rows`, which must be in screen order.
@@ -642,7 +635,12 @@ fn blit_patch_to(
             let col = row.x + offset as u16;
             let idx = usize::from(row.y) * usize::from(frame.width) + usize::from(col);
             let prev_cell = &frame.cells[idx];
-            if !cell.skip && (!cells_equal(cell, prev_cell) || invalidated > 0) && to_skip == 0 {
+            if !cell.skip
+                && to_skip == 0
+                && (invalidated > 0
+                    || !same_text_and_style(cell, prev_cell)
+                    || !patch_hyperlinks_equal(frame, cell, prev_cell))
+            {
                 let cursor_position =
                     (next_inline_col != Some(col) || invalidated > 0).then_some((col, row.y));
                 write_cell(
@@ -932,6 +930,16 @@ fn sanitized_hyperlink_uri(uri: &str) -> Option<String> {
     (!sanitized.is_empty()).then_some(sanitized)
 }
 
+fn patch_hyperlinks_equal(frame: &FrameData, cell: &CellData, prev: &CellData) -> bool {
+    if cell.hyperlink == prev.hyperlink {
+        return true;
+    }
+    let uri = cell_hyperlink_uri(frame, cell);
+    let prev_uri = cell_hyperlink_uri(frame, prev);
+    uri == prev_uri
+        || uri.and_then(sanitized_hyperlink_uri) == prev_uri.and_then(sanitized_hyperlink_uri)
+}
+
 fn sanitized_frame_hyperlinks(frame: &FrameData) -> Vec<Option<String>> {
     frame
         .hyperlinks
@@ -1011,13 +1019,9 @@ fn cells_visually_equal(
     prev_sanitized_hyperlinks: &[Option<String>],
     prev_cell: &CellData,
 ) -> bool {
-    cell.symbol == prev_cell.symbol
-        && cell.fg == prev_cell.fg
-        && cell.bg == prev_cell.bg
-        && cell.modifier == prev_cell.modifier
+    same_text_and_style(cell, prev_cell)
         && sanitized_cell_hyperlink_uri(sanitized_hyperlinks, cell)
             == sanitized_cell_hyperlink_uri(prev_sanitized_hyperlinks, prev_cell)
-    // Skip flag is only for ratatui internal use, not visual.
 }
 
 fn write_changed_cells(writer: &mut impl Write, frame: &FrameData, prev: &FrameData) {
@@ -1220,24 +1224,24 @@ mod tests {
     }
 
     #[test]
-    fn cells_equal_identical() {
+    fn same_text_and_style_identical() {
         let a = make_cell("A", 2, 1, 0);
         let b = make_cell("A", 2, 1, 0);
-        assert!(cells_equal(&a, &b));
+        assert!(same_text_and_style(&a, &b));
     }
 
     #[test]
-    fn cells_equal_different_symbol() {
+    fn same_text_and_style_different_symbol() {
         let a = make_cell("A", 2, 1, 0);
         let b = make_cell("B", 2, 1, 0);
-        assert!(!cells_equal(&a, &b));
+        assert!(!same_text_and_style(&a, &b));
     }
 
     #[test]
-    fn cells_equal_different_color() {
+    fn same_text_and_style_different_color() {
         let a = make_cell("A", 2, 1, 0);
         let b = make_cell("A", 3, 1, 0);
-        assert!(!cells_equal(&a, &b));
+        assert!(!same_text_and_style(&a, &b));
     }
 
     #[test]
@@ -1863,6 +1867,38 @@ mod tests {
         assert_eq!(patch.bytes, full_diff.bytes);
         assert!(encoder.commit_patch(&rows, cursor, patch));
         assert!(encoder.is_current(&expected));
+    }
+
+    #[test]
+    fn retained_patch_diffs_sanitized_link_targets_and_rejects_unknown_ids() {
+        let mut previous = make_frame(3, 1, vec![make_cell("x", 0, 0, 0); 3]);
+        previous.hyperlinks = vec![
+            "https://example.test/\n".into(),
+            "https://example.test/".into(),
+            "https://example.test/other".into(),
+        ];
+        previous.cells[0].hyperlink = Some(0);
+        previous.cells[1].hyperlink = Some(0);
+        let mut encoder = BlitEncoder::new();
+        let initial = encoder.encode(&previous, false);
+        encoder.commit(previous.clone(), initial);
+
+        let mut next = previous;
+        next.cells[0].hyperlink = Some(1); // Same URI after sanitizing.
+        next.cells[1].hyperlink = None;
+        next.cells[2].hyperlink = Some(2);
+        let mut rows = [PaneSurfacePatchRow {
+            x: 0,
+            y: 0,
+            cells: next.cells.clone(),
+        }];
+        rows[0].cells[2].hyperlink = Some(3);
+        assert!(encoder.encode_patch(&rows, None, false).is_none());
+        rows[0].cells[2].hyperlink = Some(2);
+        let patch = encoder.encode_patch(&rows, None, false).unwrap();
+        assert_eq!(patch.bytes, encoder.encode(&next, false).bytes);
+        assert!(encoder.commit_patch(&rows, None, patch));
+        assert!(encoder.is_current(&next));
     }
 
     #[test]

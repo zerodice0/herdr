@@ -43,11 +43,137 @@ const PlacementIteratorWrapper = if (build_options.kitty_graphics)
     struct {
         alloc: std.mem.Allocator,
         inner: PlacementMap.Iterator = undefined,
+        render: ?RenderIterator = null,
         entry: ?PlacementMap.Entry = null,
+        viewport_pos: ?ViewportPosition = null,
         layer_filter: PlacementLayer = .all,
+
+        fn reset(self: *@This()) void {
+            if (self.render) |*render| render.page_rows.deinit(self.alloc);
+            self.render = null;
+            self.entry = null;
+            self.viewport_pos = null;
+        }
     }
 else
     void;
+
+const ViewportPosition = struct {
+    col: i32,
+    row: i32,
+    visible: bool,
+
+    const hidden: ViewportPosition = .{ .col = 0, .row = 0, .visible = false };
+
+    fn init(
+        col: i32,
+        row: i32,
+        grid_cols: u32,
+        grid_rows: u32,
+        viewport_cols: u32,
+        viewport_rows: u32,
+    ) ViewportPosition {
+        return .{
+            .col = col,
+            .row = row,
+            .visible = @as(i64, row) + grid_rows > 0 and row < @as(i64, viewport_rows) and
+                @as(i64, col) + grid_cols > 0 and col < @as(i64, viewport_cols),
+        };
+    }
+};
+
+const ViewportPageRows = struct {
+    node: *PageList.List.Node,
+    row: i64,
+    other: std.AutoHashMapUnmanaged(*PageList.List.Node, i64) = .{},
+
+    fn cover(
+        self: *ViewportPageRows,
+        alloc: std.mem.Allocator,
+        first: i64,
+        last: i64,
+    ) std.mem.Allocator.Error!void {
+        // Base rows are relative to the viewport, not the start of history.
+        // Page row counts are available even when a page is compressed.
+        var node = self.node.prev;
+        var end_row = self.row;
+        while (node) |p| : (node = p.prev) {
+            if (end_row <= first) break;
+            end_row -= p.rows();
+            try self.other.put(alloc, p, end_row);
+        }
+
+        node = self.node.next;
+        var row = self.row + self.node.rows();
+        while (node) |p| : (node = p.next) {
+            if (row > last) break;
+            try self.other.put(alloc, p, row);
+            row += p.rows();
+        }
+    }
+
+    fn deinit(self: *ViewportPageRows, alloc: std.mem.Allocator) void {
+        self.other.deinit(alloc);
+    }
+
+    inline fn baseRow(self: *const ViewportPageRows, node: *PageList.List.Node) ?i64 {
+        if (self.node == node) return self.row;
+        return self.other.get(node);
+    }
+};
+
+const RenderIterator = struct {
+    placements: *const kitty_storage.ImageStorage.RenderPlacements,
+    page_rows: ViewportPageRows,
+    cols: u32,
+    rows: u32,
+    anchored_index: usize = 0,
+    virtual_index: usize = 0,
+
+    fn next(self: *RenderIterator, iter: *PlacementIteratorWrapper) bool {
+        const anchored = self.placements.anchored.slice();
+        const pins = anchored.items(.pin);
+        while (self.anchored_index < pins.len) {
+            const index = self.anchored_index;
+            self.anchored_index += 1;
+            const pin = pins[index];
+            const base_row = self.page_rows.baseRow(pin.node) orelse continue;
+            if (pin.garbage) continue;
+
+            const placement = anchored.get(index);
+            if (!iter.layer_filter.matches(placement.entry.value_ptr.z)) continue;
+
+            const row: i32 = @intCast(std.math.clamp(
+                base_row + pin.y + placement.row_offset,
+                std.math.minInt(i32),
+                std.math.maxInt(i32),
+            ));
+            const pos: ViewportPosition = .init(
+                @as(i32, pin.x) +| placement.col_offset,
+                row,
+                placement.cols,
+                placement.rows,
+                self.cols,
+                self.rows,
+            );
+            if (!pos.visible) continue;
+            iter.entry = placement.entry;
+            iter.viewport_pos = pos;
+            return true;
+        }
+
+        const virtual = self.placements.virtual.items;
+        while (self.virtual_index < virtual.len) {
+            const entry = virtual[self.virtual_index];
+            self.virtual_index += 1;
+            if (!iter.layer_filter.matches(entry.value_ptr.z)) continue;
+            iter.entry = entry;
+            iter.viewport_pos = null;
+            return true;
+        }
+        return false;
+    }
+};
 
 /// C: GhosttyKittyGraphicsData
 pub const Data = enum(c_int) {
@@ -126,11 +252,8 @@ fn getTyped(
         .invalid => return .invalid_value,
         .placement_iterator => {
             const it = out.* orelse return .invalid_value;
-            it.* = .{
-                .alloc = it.alloc,
-                .inner = storage.placements.iterator(),
-                .layer_filter = it.layer_filter,
-            };
+            it.reset();
+            it.inner = storage.placements.iterator();
         },
         .generation => out.* = storage.generation,
     }
@@ -318,7 +441,43 @@ pub fn placement_iterator_new(
 pub fn placement_iterator_free(iter_: PlacementIterator) callconv(lib.calling_conv) void {
     if (comptime !build_options.kitty_graphics) return;
     const iter = iter_ orelse return;
+    iter.reset();
     iter.alloc.destroy(iter);
+}
+
+pub fn placement_iterator_render(
+    iter_: PlacementIterator,
+    terminal_: terminal_c.Terminal,
+) callconv(lib.calling_conv) Result {
+    if (comptime !build_options.kitty_graphics) return .no_value;
+
+    const iter = iter_ orelse return .invalid_value;
+    const wrapper = terminal_ orelse return .invalid_value;
+    const t = wrapper.terminal;
+    const screen = t.screens.active;
+    const storage = &screen.kitty_images;
+    iter.reset();
+    iter.inner = storage.placements.iterator();
+    if (storage.placements.count() == 0) return .no_value;
+
+    const placements = storage.renderPlacements(screen.alloc, t) catch return .out_of_memory;
+    const top = screen.pages.getTopLeft(.viewport);
+    var page_rows: ViewportPageRows = .{ .node = top.node, .row = -@as(i64, top.y) };
+    if (placements.anchored.len != 0) {
+        const range = placements.anchorRange(t.rows);
+        page_rows.cover(iter.alloc, range.first, range.last) catch {
+            page_rows.deinit(iter.alloc);
+            return .out_of_memory;
+        };
+    }
+
+    iter.render = .{
+        .placements = placements,
+        .page_rows = page_rows,
+        .cols = t.cols,
+        .rows = t.rows,
+    };
+    return .success;
 }
 
 pub fn placement_iterator_set(
@@ -359,6 +518,7 @@ pub fn placement_iterator_next(iter_: PlacementIterator) callconv(lib.calling_co
     if (comptime !build_options.kitty_graphics) return false;
 
     const iter = iter_ orelse return false;
+    if (iter.render) |*render| return render.next(iter);
     while (iter.inner.next()) |entry| {
         if (iter.layer_filter.matches(entry.value_ptr.z)) {
             iter.entry = entry;
@@ -520,7 +680,7 @@ pub fn placement_viewport_pos(
     const iter = iter_ orelse return .invalid_value;
     const entry = iter.entry orelse return .invalid_value;
 
-    const vp = computeViewportPos(entry.value_ptr, image, wrapper.terminal);
+    const vp = iter.viewport_pos orelse computeViewportPos(entry.value_ptr, image, wrapper.terminal);
     if (!vp.visible) return .no_value;
 
     out_col.* = vp.col;
@@ -595,7 +755,7 @@ pub fn placement_render_info(
     out.grid_cols = gs.cols;
     out.grid_rows = gs.rows;
 
-    const vp = computeViewportPos(p, image, wrapper.terminal);
+    const vp = iter.viewport_pos orelse computeViewportPos(p, image, wrapper.terminal);
     out.viewport_col = vp.col;
     out.viewport_row = vp.row;
     out.viewport_visible = vp.visible;
@@ -625,49 +785,18 @@ fn computeViewportPos(
     p: *const kitty_storage.ImageStorage.Placement,
     image: *const Image,
     t: *Terminal,
-) struct { col: i32, row: i32, visible: bool } {
-    // Virtual placements use unicode placeholders and don't have a
-    // screen position — they are rendered inline by the text layout.
-    // Relative placements are anchored at the root of their parent
-    // chain, offset by the accumulated chain offsets. A chain rooted
-    // at a virtual placement has no resolvable position here: its
-    // origin is the parent's placeholder cells, which only a renderer
-    // scanning the screen can locate.
-    const origin: struct {
-        pin: *const PageList.Pin,
-        col_offset: i32 = 0,
-        row_offset: i32 = 0,
-    } = switch (p.location) {
-        .pin => |pin| .{ .pin = pin },
-        .virtual => return .{ .col = 0, .row = 0, .visible = false },
-        .relative => |rel| origin: {
-            const storage = &t.screens.active.kitty_images;
-            const chain = storage.resolveChain(rel) orelse
-                return .{ .col = 0, .row = 0, .visible = false };
-            switch (chain.root.location) {
-                .pin => |root_pin| break :origin .{
-                    .pin = root_pin,
-                    .col_offset = chain.horizontal_offset,
-                    .row_offset = chain.vertical_offset,
-                },
-                .virtual => return .{ .col = 0, .row = 0, .visible = false },
-                .relative => unreachable, // resolveChain roots are never relative
-            }
-        },
-    };
-
+) ViewportPosition {
+    const origin = p.origin(&t.screens.active.kitty_images) orelse return .hidden;
     const pin = origin.pin;
-    if (pin.garbage) return .{ .col = 0, .row = 0, .visible = false };
+    if (pin.garbage) return .hidden;
 
     // Convert both the placement's pin and the viewport's top-left
     // corner to screen-absolute coordinates so we can subtract them
     // to get viewport-relative coordinates.
     const pages = &t.screens.active.pages;
-    const pin_screen = pages.pointFromPin(.screen, pin.*) orelse
-        return .{ .col = 0, .row = 0, .visible = false };
+    const pin_screen = pages.pointFromPin(.screen, pin.*) orelse return .hidden;
     const vp_tl = pages.getTopLeft(.viewport);
-    const vp_screen = pages.pointFromPin(.screen, vp_tl) orelse
-        return .{ .col = 0, .row = 0, .visible = false };
+    const vp_screen = pages.pointFromPin(.screen, vp_tl) orelse return .hidden;
 
     // Subtracting viewport origin from the pin gives us viewport-
     // relative coordinates. The row can be negative when the
@@ -684,12 +813,7 @@ fn computeViewportPos(
     // in bounds, but a relative placement's offsets can push it fully
     // off either side.
     const grid_size = p.gridSize(image.*, t);
-    const bottom_row = @as(i64, vp_row) + @as(i64, grid_size.rows);
-    const right_col = @as(i64, vp_col) + @as(i64, grid_size.cols);
-    const visible = bottom_row > 0 and vp_row < @as(i32, t.rows) and
-        right_col > 0 and vp_col < @as(i32, t.cols);
-
-    return .{ .col = vp_col, .row = vp_row, .visible = visible };
+    return .init(vp_col, vp_row, grid_size.cols, grid_size.rows, t.cols, t.rows);
 }
 
 test "placement_iterator new/free" {
@@ -1777,6 +1901,163 @@ test "placement_render_info off-screen sets viewport_visible false" {
     try testing.expectEqual(1, ri.grid_rows);
     try testing.expectEqual(1, ri.source_width);
     try testing.expectEqual(2, ri.source_height);
+}
+
+test "render iterator agrees with screen-absolute layout across page boundaries" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+
+    const Storage = kitty_storage.ImageStorage;
+    const Fixture = struct {
+        fn check(
+            terminal_handle: terminal_c.Terminal,
+            storage: KittyGraphics,
+            full: PlacementIterator,
+            visible: PlacementIterator,
+        ) !void {
+            try testing.expectEqual(Result.success, placement_iterator_render(visible, terminal_handle));
+
+            // The old iterator walks all placements in map order. Its screen-
+            // absolute geometry is a reference for viewport-relative filtering.
+            for ([_]bool{ false, true }) |want_virtual| {
+                var reference = full;
+                try testing.expectEqual(Result.success, get(storage, .placement_iterator, @ptrCast(&reference)));
+                while (placement_iterator_next(full)) {
+                    const entry = full.?.entry.?;
+                    const is_virtual = entry.value_ptr.location == .virtual;
+                    if (is_virtual != want_virtual) continue;
+
+                    const image = image_get_handle(storage, entry.key_ptr.image_id);
+                    var expected: PlacementRenderInfo = .{};
+                    try testing.expectEqual(Result.success, placement_render_info(full, image, terminal_handle, &expected));
+                    if (!is_virtual and !expected.viewport_visible) continue;
+
+                    try testing.expect(placement_iterator_next(visible));
+                    try testing.expectEqualDeep(entry.key_ptr.*, visible.?.entry.?.key_ptr.*);
+                    var actual: PlacementRenderInfo = .{};
+                    try testing.expectEqual(Result.success, placement_render_info(visible, image, terminal_handle, &actual));
+                    try testing.expectEqualDeep(expected, actual);
+                }
+            }
+            try testing.expect(!placement_iterator_next(visible));
+        }
+
+        fn relative(parent: u32, x: i32, y: i32) Storage.Placement.Location {
+            return .{ .relative = .{
+                .parent = .{
+                    .image_id = 1,
+                    .placement_id = .{ .tag = .external, .id = parent },
+                },
+                .horizontal_offset = x,
+                .vertical_offset = y,
+            } };
+        }
+    };
+
+    var t: terminal_c.Terminal = null;
+    try testing.expectEqual(Result.success, terminal_c.new(&lib.alloc.test_allocator, &t, 200, 5));
+    defer terminal_c.free(t);
+    try testing.expectEqual(Result.success, terminal_c.resize(t, 200, 5, 10, 20));
+    try testing.expectEqual(Result.success, terminal_c.set(t, .scrollback_max_bytes, null));
+
+    const term = t.?.terminal;
+    const screen = term.screens.active;
+    const storage = &screen.kitty_images;
+    const pages = &screen.pages;
+    const newlines = "\n" ** 256;
+    terminal_c.vt_write(t, newlines.ptr, newlines.len);
+    for (0..16) |_| {
+        if (pages.getTopLeft(.screen).node.next != null) break;
+        terminal_c.vt_write(t, newlines.ptr, newlines.len);
+    }
+    terminal_c.vt_write(t, newlines.ptr, newlines.len);
+    const top = pages.getTopLeft(.screen);
+    try testing.expect(top.node.next != null);
+    const boundary: u32 = top.node.rows();
+
+    const alloc = screen.alloc;
+    const io = testing.io;
+    try storage.addImage(io, alloc, screen, .{ .id = 1, .width = 20, .height = 120 });
+
+    for ([_]struct { row: u32, id: u32, cols: u32, rows: u32 }{
+        .{ .row = boundary - 9, .id = 1, .cols = 2, .rows = 14 },
+        .{ .row = boundary + 4, .id = 2, .cols = 2, .rows = 2 },
+        .{ .row = boundary - 2, .id = 3, .cols = 1, .rows = 1 },
+        .{ .row = boundary - 7, .id = 9, .cols = 0, .rows = 0 },
+    }) |fixture| {
+        const pin = try pages.trackPin(pages.pin(.{ .screen = .{ .x = 1, .y = fixture.row } }).?);
+        errdefer pages.untrackPin(pin);
+        try storage.addPlacement(io, alloc, screen, 1, fixture.id, .{
+            .location = .{ .pin = pin },
+            .columns = fixture.cols,
+            .rows = fixture.rows,
+        });
+    }
+    try storage.addPlacement(io, alloc, screen, 1, 4, .{
+        .location = Fixture.relative(1, 0, 11),
+        .columns = 2,
+        .rows = 2,
+    });
+    try storage.addPlacement(io, alloc, screen, 1, 5, .{
+        .location = Fixture.relative(2, -2, -6),
+        .columns = 2,
+        .rows = 2,
+    });
+    try storage.addPlacement(io, alloc, screen, 1, 6, .{
+        .location = Fixture.relative(5, -5, 1),
+        .columns = 2,
+        .rows = 2,
+    });
+    try storage.addPlacement(io, alloc, screen, 1, 7, .{
+        .location = .virtual,
+        .columns = 2,
+        .rows = 2,
+    });
+    try storage.addPlacement(io, alloc, screen, 1, 8, .{
+        .location = Fixture.relative(7, 0, 0),
+        .columns = 2,
+        .rows = 2,
+    });
+
+    var full: PlacementIterator = null;
+    try testing.expectEqual(Result.success, placement_iterator_new(&lib.alloc.test_allocator, &full));
+    defer placement_iterator_free(full);
+    var visible: PlacementIterator = null;
+    try testing.expectEqual(Result.success, placement_iterator_new(&lib.alloc.test_allocator, &visible));
+    defer placement_iterator_free(visible);
+
+    term.scrollViewport(.bottom);
+    try Fixture.check(t, storage, full, visible);
+    for ([_]u32{ boundary + 7, boundary + 2, boundary, boundary - 3, boundary - 5, 0, boundary }) |row| {
+        term.scrollViewport(.{ .row = row });
+        try Fixture.check(t, storage, full, visible);
+    }
+
+    // Pixel-only resize changes the intrinsic placement's grid extent.
+    try testing.expectEqual(Result.success, terminal_c.resize(t, 200, 5, 10, 40));
+    term.scrollViewport(.{ .row = boundary - 3 });
+    try Fixture.check(t, storage, full, visible);
+
+    // Replacing the anchored parent invalidates the cached origins of its
+    // relative descendants as well as the placement itself.
+    const new_pin = try pages.trackPin(pages.pin(.{ .screen = .{ .y = boundary - 9 } }).?);
+    storage.addPlacement(io, alloc, screen, 1, 2, .{
+        .location = .{ .pin = new_pin },
+        .columns = 2,
+        .rows = 2,
+    }) catch |err| {
+        pages.untrackPin(new_pin);
+        return err;
+    };
+    term.scrollViewport(.{ .row = boundary - 12 });
+    try Fixture.check(t, storage, full, visible);
+
+    // The PageList can change a tracked pin without a Kitty mutation.
+    new_pin.* = pages.pin(.{ .screen = .{ .y = boundary + 4 } }).?;
+    try Fixture.check(t, storage, full, visible);
+    term.scrollViewport(.{ .row = boundary });
+    try Fixture.check(t, storage, full, visible);
+    new_pin.garbage = true;
+    try Fixture.check(t, storage, full, visible);
 }
 
 test "placement_render_info null returns invalid_value" {

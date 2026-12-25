@@ -443,6 +443,56 @@ pub(crate) fn replace_file(
     }
 }
 
+pub(crate) fn file_stamp(path: &std::path::Path) -> std::io::Result<super::FileStamp> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    file_stamp_from_file(&file)
+}
+
+pub(crate) fn file_stamp_from_file(file: &std::fs::File) -> std::io::Result<super::FileStamp> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
+    };
+
+    let (device, inode) = file_identity(file)?;
+    let metadata = file.metadata()?;
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: The handle stays open and the buffer matches FileBasicInfo.
+    let has_basic_info = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&mut basic as *mut FILE_BASIC_INFO).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } != 0;
+    let changed = has_basic_info
+        .then_some(basic.ChangeTime)
+        .filter(|&ticks| ticks > 0)
+        .and_then(|ticks| {
+            let ticks = ticks - 116_444_736_000_000_000;
+            super::unix_file_time(
+                ticks.div_euclid(10_000_000),
+                (ticks.rem_euclid(10_000_000) * 100) as u32,
+            )
+        });
+    Ok(super::FileStamp {
+        device,
+        inode,
+        size: metadata.len(),
+        modified: metadata.modified()?,
+        changed,
+        is_file: metadata.is_file(),
+    })
+}
+
 pub(crate) fn config_file_link_count(path: &std::path::Path) -> std::io::Result<u64> {
     let info = file_information(&std::fs::File::open(path)?)?;
     Ok(u64::from(info.nNumberOfLinks))

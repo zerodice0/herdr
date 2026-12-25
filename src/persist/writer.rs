@@ -327,7 +327,8 @@ mod tests {
         writer.save(&snapshot, Some(&sources), 1);
         let formats = HISTORY_FORMATS.get() - before;
         let saved =
-            load_history_from_path(&writer.path.with_file_name("session-history.json")).unwrap();
+            load_history_from_path(&writer.path.with_file_name("session-history.json"), None)
+                .unwrap();
         let expected = capture_history(&snapshot, workspaces, runtimes);
         assert_eq!(
             serde_json::to_value(saved).unwrap(),
@@ -464,7 +465,7 @@ mod tests {
         let sources = capture_history_sources(&workspaces, &runtimes);
         let history = |writer: &SessionWriter| {
             let path = writer.path.with_file_name("session-history.json");
-            serde_json::to_value(load_history_from_path(&path).unwrap()).unwrap()
+            serde_json::to_value(load_history_from_path(&path, None).unwrap()).unwrap()
         };
         serial.save(&snapshot, Some(&sources), 1);
         let expected = history(&serial);

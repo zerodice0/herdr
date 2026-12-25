@@ -206,7 +206,7 @@ pub fn format_buf(
                 // On write failed we always report how much
                 // space we actually needed.
                 var discarding: std.Io.Writer.Discarding = .init(&.{});
-                t.format(&discarding.writer) catch unreachable;
+                t.format(&discarding.writer) catch return .out_of_memory;
                 out_written.* = @intCast(discarding.count);
                 return .out_of_space;
             },

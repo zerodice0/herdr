@@ -16,7 +16,6 @@ const Coordinate = @import("point.zig").Coordinate;
 const Page = @import("page.zig").Page;
 const PageList = @import("PageList.zig");
 const Pin = PageList.Pin;
-const Row = @import("page.zig").Row;
 const Selection = @import("Selection.zig");
 const Style = @import("style.zig").Style;
 
@@ -889,12 +888,15 @@ pub const PageListFormatter = struct {
         const br: PageList.Pin = self.bottom_right orelse self.list.getBottomRight(.screen).?;
 
         var page_state: ?PageFormatter.TrailingState = null;
+        var scratch = self.list.pageReadScratch();
+        defer scratch.deinit();
         var iter = tl.pageIterator(.right_down, br);
         while (iter.next()) |chunk| {
             assert(chunk.start < chunk.end);
             assert(chunk.end > 0);
 
-            var formatter: PageFormatter = .init(chunk.node.page(), self.opts);
+            const view = scratch.read(chunk.node) catch return error.WriteFailed;
+            var formatter: PageFormatter = .init(view.page, self.opts);
             formatter.start_y = chunk.start;
             formatter.end_y = chunk.end - 1;
             formatter.trailing_state = page_state;
@@ -922,7 +924,7 @@ pub const PageListFormatter = struct {
                 };
             }
 
-            page_state = try formatter.formatWithState(writer);
+            page_state = try formatter.formatWithRows(writer, view.sparse_rows);
         }
     }
 };
@@ -1026,10 +1028,20 @@ pub const PageFormatter = struct {
         self: PageFormatter,
         writer: *std.Io.Writer,
     ) std.Io.Writer.Error!TrailingState {
+        return self.formatWithRows(writer, null);
+    }
+
+    const SparseRows = PageList.PageReadScratch.SparseRows;
+
+    fn formatWithRows(
+        self: PageFormatter,
+        writer: *std.Io.Writer,
+        sparse_rows: ?SparseRows,
+    ) std.Io.Writer.Error!TrailingState {
         // Specialize the hot path on the emitted format so that the
         // per-cell loop contains no per-cell format dispatch.
         switch (self.opts.emit) {
-            inline else => |emit| return self.formatWithStateEmit(writer, emit),
+            inline else => |emit| return self.formatWithStateEmit(writer, emit, sparse_rows),
         }
     }
 
@@ -1037,6 +1049,7 @@ pub const PageFormatter = struct {
         self: PageFormatter,
         writer: *std.Io.Writer,
         comptime emit: Format,
+        sparse_rows_: ?SparseRows,
     ) std.Io.Writer.Error!TrailingState {
         var blank_rows: usize = 0;
         var blank_cells: usize = 0;
@@ -1068,9 +1081,14 @@ pub const PageFormatter = struct {
         // Edge case: if our end x/y falls on a spacer head AND we're unwrapping,
         // then we move the x/y to the start of the next row (if available).
         if (self.opts.unwrap and !self.rectangle) {
-            const final_row = self.page.getRow(end_y);
-            const cells = self.page.getCells(final_row);
-            switch (cells[end_x].wide) {
+            const cells: []const Cell = if (sparse_rows_) |rows_| cells: {
+                // Look ahead with a copy so row iteration still starts at
+                // the beginning of the selection.
+                var rows = rows_;
+                const row = rows.find(end_y) orelse break :cells &.{};
+                break :cells if (row.y == end_y) row.cells else &.{};
+            } else self.page.getCells(self.page.getRow(end_y));
+            switch (if (end_x < cells.len) cells[end_x].wide else .narrow) {
                 .spacer_head => {
                     // Move to next row if available
                     //
@@ -1176,42 +1194,63 @@ pub const PageFormatter = struct {
         // when the hyperlink changes or ends.
         var current_hyperlink_id: ?hyperlink.Id = null;
 
-        for (start_y..end_y + 1) |y_usize| {
+        var sparse_rows = sparse_rows_;
+        const end_y_exclusive = @as(usize, end_y) + 1;
+        var y_usize: usize = start_y;
+        while (y_usize < end_y_exclusive) : (y_usize += 1) {
             const y: size.CellCountInt = @intCast(y_usize);
-            const row: *Row = self.page.getRow(y);
-            const cells: []const Cell = self.page.getCells(row);
+            const cells, const wrap, const wrap_continuation = row: {
+                if (sparse_rows) |*rows| {
+                    const next = rows.find(y);
+                    const next_y = if (next) |row| @min(row.y, end_y_exclusive) else end_y_exclusive;
+                    if (next_y != y_usize) {
+                        // A missing sparse row is all zero, regardless of
+                        // selection bounds or wrap flags.
+                        blank_rows += next_y - y_usize;
+                        y_usize = next_y - 1;
+                        continue;
+                    }
+                    const row = next.?;
+                    break :row .{ row.cells, row.wrap, row.wrap_continuation };
+                }
+
+                const row = self.page.getRow(y);
+                break :row .{ @as([]const Cell, self.page.getCells(row)), row.wrap, row.wrap_continuation };
+            };
 
             // Determine the x range for this row
             // - First row: start_x to end of row (or end_x if single row)
             // - Last row: start of row to end_x
             // - Middle rows: full width
-            const cells_subset, const row_start_x = cells_subset: {
-                // The end is always straightforward
-                const row_end_x: size.CellCountInt = if (self.rectangle or y == end_y)
-                    end_x + 1
-                else
-                    self.page.size.cols;
+            const row_end_x: size.CellCountInt = if (self.rectangle or y == end_y)
+                end_x + 1
+            else
+                self.page.size.cols;
 
-                // The first we have to check if our start X falls on the
-                // tail of a wide character.
-                const row_start_x: size.CellCountInt = if (start_x > 0 and
-                    (self.rectangle or y == start_y))
-                start_x: {
-                    break :start_x switch (cells[start_x].wide) {
-                        // Include the prior cell to get the full wide char
-                        .spacer_tail => start_x - 1,
+            // Check if the first selected cell is a wide character spacer.
+            const row_start_x: size.CellCountInt = if (start_x > 0 and
+                (self.rectangle or y == start_y))
+            start_x: {
+                break :start_x switch (if (start_x < cells.len) cells[start_x].wide else .narrow) {
+                    // Include the prior cell to get the full wide char.
+                    .spacer_tail => start_x - 1,
 
-                        // If we're a spacer head on our first row then we
-                        // skip this whole row.
-                        .spacer_head => continue,
+                    // Skip the row if starting on a spacer head.
+                    .spacer_head => continue,
 
-                        .narrow, .wide => start_x,
-                    };
-                } else 0;
+                    .narrow, .wide => start_x,
+                };
+            } else 0;
 
-                const subset = cells[row_start_x..row_end_x];
-                break :cells_subset .{ subset, row_start_x };
-            };
+            // Sparse rows omit their zero tails. For full pages find the
+            // same boundary with a bulk zero check instead of formatting
+            // each blank cell. Trailing zeros remain pending spaces so a
+            // later soft-wrapped row can still materialize them.
+            const clipped = cells[@min(row_start_x, cells.len)..@min(row_end_x, cells.len)];
+            const cells_subset = if (sparse_rows != null)
+                clipped
+            else
+                clipped[0..Cell.nonZeroEnd(clipped)];
 
             // If this row is blank, accumulate to avoid a bunch of extra
             // work later. If it isn't blank, make sure we dump all our
@@ -1246,7 +1285,11 @@ pub const PageFormatter = struct {
                     .html => "\n",
                 };
 
-                for (0..blank_rows) |_| try writer.writeAll(sequence);
+                if (comptime emit == .vt) {
+                    for (0..blank_rows) |_| try writer.writeAll(sequence);
+                } else {
+                    try writer.splatByteAll('\n', blank_rows);
+                }
 
                 // \r and \n map to the row that ends with this newline.
                 // If we're continuing (trailing state) then this will be
@@ -1282,11 +1325,11 @@ pub const PageFormatter = struct {
 
             // If we're not wrapped, we always add a newline so after
             // the row is printed we can add a newline.
-            if (!row.wrap or !self.opts.unwrap) blank_rows += 1;
+            if (!wrap or !self.opts.unwrap) blank_rows += 1;
 
             // If the row doesn't continue a wrap then we need to reset
             // our blank cell count.
-            if (!row.wrap_continuation or !self.opts.unwrap) blank_cells = 0;
+            if (!wrap_continuation or !self.opts.unwrap) blank_cells = 0;
 
             // Go through each cell and print it
             var cell_i: usize = 0;
@@ -1550,6 +1593,7 @@ pub const PageFormatter = struct {
                     },
                 }
             }
+            blank_cells += @as(usize, row_end_x) - row_start_x - cells_subset.len;
         }
 
         // If the style is non-default, we need to close our style tag.
@@ -4178,6 +4222,114 @@ test "PageList plain single line" {
         Pin{ .node = node, .x = @intCast(i), .y = 0 },
         pin_map.get(i).?,
     );
+}
+
+test "PageList sparse and managed compressed pages match resident formatting" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const cols = 96;
+
+    var t = try Terminal.init(testing.io, alloc, .{
+        .cols = cols,
+        .rows = 3,
+        .max_scrollback_bytes = null,
+    });
+    defer t.deinit(alloc);
+
+    var s = t.vtStream();
+    defer s.deinit();
+
+    const pages = &t.screens.active.pages;
+    const first = pages.pages.last.?;
+    s.nextSlice("skip界 A\r\n B  ");
+    while (pages.pages.last.? == first) s.nextSlice("\r\n");
+
+    const second = pages.pages.last.?;
+    s.nextSlice("\x1b[?2027h\x1b]8;;https://example.org\x1b\\\x1b[1mCafe\u{0301}\x1b[0m\x1b]8;;\x1b\\");
+    while (pages.pages.last.? == second) s.nextSlice("\r\n");
+
+    const third = pages.pages.last.?;
+    s.nextSlice("\x1b[31mDistinct\x1b[0m");
+    while (pages.pages.last.? == third) s.nextSlice("\r\n");
+
+    const last = pages.pages.last.?;
+    s.nextSlice("yz outside selection\r\n\r\n");
+    try testing.expectEqual(last, pages.getTopLeft(.active).node);
+
+    // Model a soft-wrapped row whose tail was erased. The zeros are not
+    // general trailing whitespace: the continuation must still emit them.
+    first.page().getRow(0).wrap = true;
+    first.page().getRow(1).wrap_continuation = true;
+    try testing.expect(second.page().getRow(0).grapheme);
+    try testing.expect(second.page().getRow(0).hyperlink);
+    try testing.expect(third.page().getRow(0).styled);
+
+    const top_left: Pin = .{ .node = first, .x = 5 };
+    const bottom_right: Pin = .{ .node = last, .x = 1 };
+    const tracked = try pages.trackPin(top_left);
+    defer pages.untrackPin(tracked);
+
+    const options = [_]Options{
+        .{ .emit = .plain, .unwrap = true },
+        .{ .emit = .plain, .trim = false },
+        .vt,
+        .html,
+    };
+    var expected: [options.len]std.Io.Writer.Allocating = @splat(.init(alloc));
+    defer for (&expected) |*buf| buf.deinit();
+    var expected_maps: [options.len]PinMap.Map = @splat(.empty);
+    defer for (&expected_maps) |*map| map.deinit(alloc);
+
+    var actual: std.Io.Writer.Allocating = .init(alloc);
+    defer actual.deinit();
+    var actual_map: PinMap.Map = .empty;
+    defer actual_map.deinit(alloc);
+
+    for (options, &expected, &expected_maps, 0..) |opts, *buf, *map, i| {
+        var formatter: PageListFormatter = .init(pages, opts);
+        // Test both linear selection and the clipped start/end of each row
+        // in a rectangle, including an edge on the tail of a wide cell.
+        formatter.rectangle = i == 1;
+        formatter.top_left = if (formatter.rectangle) .{ .node = first, .x = 1 } else top_left;
+        formatter.bottom_right = if (formatter.rectangle) .{ .node = last, .x = 5 } else bottom_right;
+        formatter.pin_map = .{ .alloc = alloc, .map = map };
+        try formatter.format(&buf.writer);
+    }
+
+    const plain = expected[0].writer.buffered();
+    const first_break = std.mem.indexOfScalar(u8, plain, '\n').?;
+    try testing.expectEqualStrings("界 A" ++ (" " ** (cols - 7)) ++ "B", plain[0..first_break]);
+    try testing.expect(std.mem.indexOf(u8, plain, "Cafe\u{0301}") != null);
+    try testing.expect(std.mem.endsWith(u8, plain, "\nyz"));
+    try testing.expect(std.mem.indexOf(u8, expected[3].writer.buffered(), "https://example.org") != null);
+
+    _ = pages.compress(.full);
+    const stats = pages.memoryStats();
+    try testing.expectEqual(@as(usize, 3), stats.compressed_pages);
+    {
+        var scratch = pages.pageReadScratch();
+        defer scratch.deinit();
+        try testing.expect((try scratch.read(first)).sparse_rows != null);
+        try testing.expect((try scratch.read(second)).sparse_rows == null);
+    }
+
+    for (options, &expected, &expected_maps, 0..) |opts, *buf, *map, i| {
+        var formatter: PageListFormatter = .init(pages, opts);
+        formatter.rectangle = i == 1;
+        formatter.top_left = if (formatter.rectangle) .{ .node = first, .x = 1 } else top_left;
+        formatter.bottom_right = if (formatter.rectangle) .{ .node = last, .x = 5 } else bottom_right;
+        formatter.pin_map = .{ .alloc = alloc, .map = &actual_map };
+        try formatter.format(&actual.writer);
+
+        try testing.expectEqualStrings(buf.writer.buffered(), actual.writer.buffered());
+        try testing.expectEqualSlices(Coordinate, map.points.items, actual_map.points.items);
+        try testing.expectEqualSlices(PinMap.NodeRun, map.nodes.items, actual_map.nodes.items);
+        try testing.expectEqual(stats, pages.memoryStats());
+        try testing.expect(tracked.eql(top_left));
+
+        actual.writer.end = 0;
+        actual_map.clearRetainingCapacity();
+    }
 }
 
 test "PageList plain spanning two pages" {

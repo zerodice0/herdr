@@ -1,0 +1,95 @@
+diff --git a/vendor/libghostty-vt/include/ghostty/vt/grid_ref.h b/vendor/libghostty-vt/include/ghostty/vt/grid_ref.h
+index c43791d..e2cc820 100644
+--- a/vendor/libghostty-vt/include/ghostty/vt/grid_ref.h
++++ b/vendor/libghostty-vt/include/ghostty/vt/grid_ref.h
+@@ -8,6 +8,7 @@
+ #ifndef GHOSTTY_VT_GRID_REF_H
+ #define GHOSTTY_VT_GRID_REF_H
+ 
++#include <stdbool.h>
+ #include <stddef.h>
+ #include <stdint.h>
+ #include <ghostty/vt/types.h>
+@@ -137,6 +138,21 @@ GHOSTTY_API GhosttyResult ghostty_grid_ref_cell(const GhosttyGridRef *ref,
+ GHOSTTY_API GhosttyResult ghostty_grid_ref_row(const GhosttyGridRef *ref,
+                                    GhosttyRow *out_row);
+ 
++/**
++ * Borrow the cells of the row at the signed offset from ref, updating ref
++ * on success. All outputs are required.
++ * The cells remain valid only until the next terminal mutation; hold the
++ * same terminal lock throughout access. Stepping past either edge returns
++ * GHOSTTY_INVALID_VALUE.
++ *
++ * @ingroup grid_ref
++ */
++GHOSTTY_API GhosttyResult ghostty_grid_ref_row_view(GhosttyGridRef *ref,
++                                         int32_t row_offset,
++                                         const GhosttyCell **out_cells,
++                                         uint16_t *out_len,
++                                         bool *out_wrapped);
++
+ /**
+  * Get the grapheme cluster codepoints for the cell at the grid reference's
+  * position.
+diff --git a/vendor/libghostty-vt/src/lib_vt.zig b/vendor/libghostty-vt/src/lib_vt.zig
+index 41ad25e..dc7f385 100644
+--- a/vendor/libghostty-vt/src/lib_vt.zig
++++ b/vendor/libghostty-vt/src/lib_vt.zig
+@@ -409,6 +409,7 @@ comptime {
+         if (features.grid_introspection) {
+             @export(&c.grid_ref_cell, .{ .name = "ghostty_grid_ref_cell" });
+             @export(&c.grid_ref_row, .{ .name = "ghostty_grid_ref_row" });
++            @export(&c.grid_ref_row_view, .{ .name = "ghostty_grid_ref_row_view" });
+             @export(&c.grid_ref_graphemes, .{ .name = "ghostty_grid_ref_graphemes" });
+             @export(&c.grid_ref_hyperlink_uri, .{ .name = "ghostty_grid_ref_hyperlink_uri" });
+             @export(&c.grid_ref_style, .{ .name = "ghostty_grid_ref_style" });
+diff --git a/vendor/libghostty-vt/src/terminal/c/grid_ref.zig b/vendor/libghostty-vt/src/terminal/c/grid_ref.zig
+index 20f49be..3446116 100644
+--- a/vendor/libghostty-vt/src/terminal/c/grid_ref.zig
++++ b/vendor/libghostty-vt/src/terminal/c/grid_ref.zig
+@@ -58,6 +58,32 @@ pub fn grid_ref_row(
+     return .success;
+ }
+ 
++pub fn grid_ref_row_view(
++    ref: *CGridRef,
++    row_offset: i32,
++    out_cells: *[*]const cell_c.CCell,
++    out_len: *u16,
++    out_wrapped: *bool,
++) callconv(lib.calling_conv) Result {
++    const current = ref.toPin() orelse return .invalid_value;
++    const pin = if (row_offset < 0)
++        current.up(@abs(row_offset)) orelse return .invalid_value
++    else if (row_offset > 0)
++        current.down(@abs(row_offset)) orelse return .invalid_value
++    else
++        current;
++    // Like grid_ref_cell, accessing the row restores compressed page memory.
++    const terminal_page = pin.node.page();
++    if (pin.x >= terminal_page.size.cols) return .invalid_value;
++    const row = terminal_page.getRow(pin.y);
++    const cells = terminal_page.getCells(row);
++    ref.* = .fromPin(pin);
++    out_cells.* = @ptrCast(cells.ptr);
++    out_len.* = @intCast(cells.len);
++    out_wrapped.* = row.wrap;
++    return .success;
++}
++
+ pub fn grid_ref_graphemes(
+     ref: *const CGridRef,
+     out_buf: ?[*]u32,
+diff --git a/vendor/libghostty-vt/src/terminal/c/main.zig b/vendor/libghostty-vt/src/terminal/c/main.zig
+index 5bbe984..fc8cf91 100644
+--- a/vendor/libghostty-vt/src/terminal/c/main.zig
++++ b/vendor/libghostty-vt/src/terminal/c/main.zig
+@@ -253,6 +253,7 @@ pub const unicode_grapheme_width = unicode.grapheme_width;
+ 
+ pub const grid_ref_cell = grid_ref.grid_ref_cell;
+ pub const grid_ref_row = grid_ref.grid_ref_row;
++pub const grid_ref_row_view = grid_ref.grid_ref_row_view;
+ pub const grid_ref_graphemes = grid_ref.grid_ref_graphemes;
+ pub const grid_ref_hyperlink_uri = grid_ref.grid_ref_hyperlink_uri;
+ pub const grid_ref_style = grid_ref.grid_ref_style;

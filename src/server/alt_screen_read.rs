@@ -1,11 +1,14 @@
-use std::sync::mpsc;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use crossterm::event::{KeyModifiers, MouseEventKind};
 use tracing::debug;
 
-use crate::api::schema::{PaneReadResult, ResponseResult, SuccessResponse};
+use crate::api::schema::{PaneReadResult, ReadSource, ResponseResult, SuccessResponse};
+use crate::pane::TerminalReadSnapshot;
 use crate::terminal::{ScreenSnapshot, TerminalId, TerminalRuntime, UpwardMerge};
 
 const INITIAL_QUIET: Duration = Duration::from_millis(10);
@@ -24,6 +27,8 @@ enum Phase {
     Restore,
 }
 
+type FrozenReads = HashMap<(ReadSource, Option<usize>), Arc<TerminalReadSnapshot>>;
+
 pub(crate) struct PendingAltScreenRead {
     pub(crate) terminal_id: TerminalId,
     request_id: String,
@@ -33,6 +38,7 @@ pub(crate) struct PendingAltScreenRead {
     lines: usize,
     unwrap: bool,
     initial: ScreenSnapshot,
+    frozen_reads: RefCell<FrozenReads>,
     previous: ScreenSnapshot,
     history: Vec<crate::ghostty::ScreenTextRow>,
     phase: Phase,
@@ -73,6 +79,7 @@ impl PendingAltScreenRead {
             previous: initial.clone(),
             history: initial.rows.clone(),
             initial,
+            frozen_reads: RefCell::default(),
             phase: Phase::SettleInitial,
             next_poll_at: now + INITIAL_QUIET,
             step_deadline: now + INITIAL_QUIET,
@@ -94,22 +101,35 @@ impl PendingAltScreenRead {
 
     pub(crate) fn frozen_snapshot(
         &self,
-        source: crate::api::schema::ReadSource,
+        source: ReadSource,
         lines: Option<u32>,
-    ) -> crate::pane::TerminalReadSnapshot {
+    ) -> Arc<TerminalReadSnapshot> {
         let line_limit = lines.map(|lines| lines.min(1000) as usize);
+        let line_limit = match source {
+            ReadSource::Recent | ReadSource::RecentUnwrapped => Some(line_limit.unwrap_or(80)),
+            _ => line_limit,
+        };
+        // The frozen view belongs to the initial frame, not the live terminal.
+        let mut reads = self.frozen_reads.borrow_mut();
+        Arc::clone(
+            reads
+                .entry((source, line_limit))
+                .or_insert_with(|| Arc::new(self.read_initial(source, line_limit))),
+        )
+    }
+
+    fn read_initial(&self, source: ReadSource, line_limit: Option<usize>) -> TerminalReadSnapshot {
         match source {
-            crate::api::schema::ReadSource::Recent
-            | crate::api::schema::ReadSource::RecentUnwrapped => {
+            ReadSource::Recent | ReadSource::RecentUnwrapped => {
                 let limit = line_limit.unwrap_or(80);
                 crate::terminal::snapshot_text(
                     &self.initial.rows,
                     limit,
-                    source == crate::api::schema::ReadSource::RecentUnwrapped,
+                    source == ReadSource::RecentUnwrapped,
                     self.initial.rows.len() > limit,
                 )
             }
-            crate::api::schema::ReadSource::Visible | crate::api::schema::ReadSource::Detection => {
+            ReadSource::Visible | ReadSource::Detection => {
                 let snapshot = crate::terminal::snapshot_text(
                     &self.initial.rows,
                     self.initial.rows.len(),
@@ -214,6 +234,7 @@ impl PendingAltScreenRead {
             Phase::SettleInitial => {
                 if output_observed || !snapshot.similar_text(&self.initial) {
                     self.initial = snapshot.clone();
+                    self.frozen_reads.get_mut().clear();
                     self.previous = snapshot.clone();
                     self.history = snapshot.rows;
                     self.observed_content_seq = snapshot_seq;

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::ops::ControlFlow;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
@@ -15,6 +16,7 @@ use tracing::{debug, error, warn};
 use unicode_width::UnicodeWidthStr;
 
 use crate::detect::ProgramStatus;
+use crate::ghostty::CellWide;
 use crate::layout::PaneId;
 use crate::protocol::CellData;
 
@@ -407,68 +409,108 @@ impl PaneTerminal {
         col: u16,
         motion: TerminalWordMotion,
     ) -> Option<TerminalTextPoint> {
-        let core = self.ghostty.core.lock().ok()?;
-        let total_rows = core.terminal.total_rows().ok()?;
-        let row = usize::try_from(row).ok()?;
-        if row >= total_rows {
+        let mut core = self.ghostty.core.lock().ok()?;
+        let last = u32::try_from(core.terminal.total_rows().ok()?.checked_sub(1)?).ok()?;
+        if row > last {
             return None;
         }
 
-        let mut window_rows = 64usize;
-        loop {
-            let (start_row, end_row) = match motion {
-                TerminalWordMotion::PreviousStart => {
-                    (row.saturating_sub(window_rows.saturating_sub(1)), row + 1)
+        let backward = matches!(
+            motion,
+            TerminalWordMotion::PreviousStart | TerminalWordMotion::PreviousBigStart
+        );
+        let next_start = matches!(
+            motion,
+            TerminalWordMotion::NextStart | TerminalWordMotion::NextBigStart
+        );
+        let big = matches!(
+            motion,
+            TerminalWordMotion::NextBigStart
+                | TerminalWordMotion::PreviousBigStart
+                | TerminalWordMotion::NextBigEnd
+        );
+        let mut scan = WordScan::Seeking;
+        let mut preceding = TextClass::Whitespace;
+        core.terminal
+            .visit_screen_row_views(row, if backward { 0 } else { last }, |y, view| {
+                let mut cols = 0..view.cols();
+                if y == row {
+                    // A wide cell covers both columns. An orphan tail has no atom.
+                    let x = if col > 0
+                        && col <= cols.end
+                        && view.cell(col - 1).wide() == CellWide::Wide
+                    {
+                        col - 1
+                    } else if col < cols.end && view.cell(col).wide() != CellWide::SpacerTail {
+                        col
+                    } else {
+                        return Ok(ControlFlow::Break(()));
+                    };
+                    if backward {
+                        cols.end = x;
+                    } else {
+                        let cell = view.cell(x);
+                        preceding = if cell.wide() == CellWide::SpacerHead {
+                            // A forward scan starts on the origin row, so a
+                            // leading spacer has no earlier atom to inherit.
+                            view.cells(0..x)
+                                .rfind(|(_, cell)| {
+                                    !matches!(
+                                        cell.wide(),
+                                        CellWide::SpacerHead | CellWide::SpacerTail
+                                    )
+                                })
+                                .map_or(TextClass::Whitespace, |(_, cell)| {
+                                    word_cell_class(cell.codepoint(), big)
+                                })
+                        } else {
+                            word_cell_class(cell.codepoint(), big)
+                        };
+                        if next_start && preceding != TextClass::Whitespace {
+                            scan = WordScan::Skipping(preceding);
+                        }
+                        cols.start = x + 1;
+                    }
                 }
-                TerminalWordMotion::NextStart | TerminalWordMotion::NextEnd => {
-                    (row, row.saturating_add(window_rows).min(total_rows))
-                }
-                TerminalWordMotion::PreviousBigStart => {
-                    (row.saturating_sub(window_rows.saturating_sub(1)), row + 1)
-                }
-                TerminalWordMotion::NextBigStart | TerminalWordMotion::NextBigEnd => {
-                    (row, row.saturating_add(window_rows).min(total_rows))
-                }
-            };
-            let rows = core
-                .terminal
-                .screen_text_rows_range(start_row, end_row)
-                .ok()?;
-            let starts_in_continuation = rows
-                .first()
-                .is_some_and(|row| row.wrap_continuation && start_row > 0);
-            let ends_in_continuation = rows
-                .last()
-                .is_some_and(|row| row.soft_wrapped && end_row < total_rows);
-            let buffer = RetainedTextBuffer::new_words(rows, u32::try_from(start_row).ok()?);
-            let target = buffer.word_motion(u32::try_from(row).ok()?, col, motion);
-            let needs_more_history = (motion == TerminalWordMotion::PreviousStart
-                || motion == TerminalWordMotion::PreviousBigStart)
-                && target
-                    .is_some_and(|target| starts_in_continuation && target.row == start_row as u32);
-            let needs_more_future = (motion == TerminalWordMotion::NextEnd
-                || motion == TerminalWordMotion::NextBigEnd)
-                && ends_in_continuation
-                && target.is_some_and(|target| buffer.point_is_final_atom(target));
-            if target.is_some() && !needs_more_history && !needs_more_future {
-                return target;
-            }
 
-            let reached_edge = match motion {
-                TerminalWordMotion::PreviousStart => start_row == 0,
-                TerminalWordMotion::NextStart | TerminalWordMotion::NextEnd => {
-                    end_row == total_rows
+                if backward {
+                    if y != row && !view.soft_wrapped && scan.target().is_some() {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    for (col, cell) in view.cells(cols).rev() {
+                        // A spacer head inherits an earlier atom's class, so
+                        // it cannot be the start of a run read backwards.
+                        if matches!(cell.wide(), CellWide::SpacerHead | CellWide::SpacerTail) {
+                            continue;
+                        }
+                        let class = word_cell_class(cell.codepoint(), big);
+                        if scan.accept(class, TerminalTextPoint { row: y, col }, false) {
+                            return Ok(ControlFlow::Break(()));
+                        }
+                    }
+                } else {
+                    for (col, cell) in view.cells(cols) {
+                        match cell.wide() {
+                            CellWide::SpacerTail => continue,
+                            CellWide::SpacerHead => {}
+                            _ => preceding = word_cell_class(cell.codepoint(), big),
+                        }
+                        if scan.accept(preceding, TerminalTextPoint { row: y, col }, next_start) {
+                            return Ok(ControlFlow::Break(()));
+                        }
+                    }
+                    if !view.soft_wrapped {
+                        if scan.target().is_some() {
+                            return Ok(ControlFlow::Break(()));
+                        }
+                        scan = WordScan::Seeking;
+                        preceding = TextClass::Whitespace;
+                    }
                 }
-                TerminalWordMotion::PreviousBigStart => start_row == 0,
-                TerminalWordMotion::NextBigStart | TerminalWordMotion::NextBigEnd => {
-                    end_row == total_rows
-                }
-            };
-            if reached_edge {
-                return target;
-            }
-            window_rows = window_rows.saturating_mul(2).min(total_rows);
-        }
+                Ok(ControlFlow::Continue(()))
+            })
+            .ok()?;
+        scan.target()
     }
 
     pub(crate) fn dimensions(&self) -> Option<(u16, u16)> {
@@ -481,41 +523,31 @@ impl PaneTerminal {
         row: u32,
         direction: i8,
     ) -> Option<TerminalTextPoint> {
-        let core = self.ghostty.core.lock().ok()?;
-        let total_rows = core.terminal.total_rows().ok()?;
-        let current = usize::try_from(row).ok()?;
-        if current >= total_rows || direction == 0 {
+        let mut core = self.ghostty.core.lock().ok()?;
+        let last = u32::try_from(core.terminal.total_rows().ok()?.checked_sub(1)?).ok()?;
+        if row > last || direction == 0 {
             return None;
         }
-        let limit = total_rows.min(1000);
-        for distance in 1..limit {
-            let candidate = if direction < 0 {
-                current.checked_sub(distance)?
-            } else {
-                let candidate = current.saturating_add(distance);
-                if candidate >= total_rows {
-                    return None;
+        // The 1,000-row window counts the origin, which is not a candidate.
+        let (start, end) = if direction < 0 {
+            (row.checked_sub(1)?, row.saturating_sub(999))
+        } else if row < last {
+            (row + 1, row.saturating_add(999).min(last))
+        } else {
+            return None;
+        };
+        let mut target = None;
+        core.terminal
+            .visit_screen_row_views(start, end, |row, view| {
+                if view.is_text_blank()? {
+                    target = Some(TerminalTextPoint { row, col: 0 });
+                    Ok(ControlFlow::Break(()))
+                } else {
+                    Ok(ControlFlow::Continue(()))
                 }
-                candidate
-            };
-            let rows = core
-                .terminal
-                .screen_text_rows_range(candidate, candidate.saturating_add(1))
-                .ok()?;
-            let row = rows.first()?;
-            let is_blank = row.cells.iter().all(|cell| {
-                terminal_cell_text(&cell.graphemes)
-                    .chars()
-                    .all(char::is_whitespace)
-            });
-            if is_blank {
-                return Some(TerminalTextPoint {
-                    row: u32::try_from(candidate).ok()?,
-                    col: 0,
-                });
-            }
-        }
-        None
+            })
+            .ok()?;
+        target
     }
 
     pub(crate) fn refresh_copy_search(
@@ -618,6 +650,14 @@ impl PaneTerminal {
 
     pub fn detection_text(&self) -> String {
         self.ghostty.detection_text()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn recent_fallback_pending(&self) -> bool {
+        self.ghostty
+            .core
+            .lock()
+            .is_ok_and(|core| core.recent_fallback.needs_refresh)
     }
 
     /// The flag permits reuse only when a later read cannot refresh Windows fallback text.
@@ -853,6 +893,75 @@ enum TextClass {
     Word,
 }
 
+const ASCII_WORD_CLASSES: [TextClass; 128] = {
+    let mut classes = [TextClass::Word; 128];
+    classes[0] = TextClass::Whitespace;
+    classes[b' ' as usize] = TextClass::Whitespace;
+    let mut i = 9;
+    while i <= 13 {
+        classes[i] = TextClass::Whitespace;
+        i += 1;
+    }
+    let separators = COPY_MODE_WORD_SEPARATORS.as_bytes();
+    let mut j = 0;
+    while j < separators.len() {
+        classes[separators[j] as usize] = TextClass::Separator;
+        j += 1;
+    }
+    classes
+};
+
+fn word_cell_class(codepoint: u32, big: bool) -> TextClass {
+    let class = if codepoint < 128 {
+        ASCII_WORD_CLASSES[codepoint as usize]
+    } else if codepoint == crate::ghostty::KITTY_UNICODE_PLACEHOLDER
+        || char::from_u32(codepoint).is_some_and(char::is_whitespace)
+    {
+        TextClass::Whitespace
+    } else {
+        TextClass::Word
+    };
+    if big && class == TextClass::Separator {
+        TextClass::Word
+    } else {
+        class
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WordScan {
+    Seeking,
+    Skipping(TextClass),
+    Run(TextClass, TerminalTextPoint),
+}
+
+impl WordScan {
+    // Next-start skips the origin run and stops at the first new run.
+    // End/previous-start keep the last point seen in their direction.
+    fn accept(&mut self, class: TextClass, point: TerminalTextPoint, next_start: bool) -> bool {
+        match *self {
+            Self::Skipping(skip) if skip == class => false,
+            Self::Run(run, _) if run != class => true,
+            _ if class == TextClass::Whitespace => {
+                *self = Self::Seeking;
+                false
+            }
+            _ => {
+                *self = Self::Run(class, point);
+                next_start
+            }
+        }
+    }
+
+    fn target(&self) -> Option<TerminalTextPoint> {
+        match *self {
+            Self::Run(_, point) => Some(point),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
 #[derive(Debug)]
 struct TextAtom {
     point: Option<TerminalTextPoint>,
@@ -883,22 +992,20 @@ struct RetainedTextMatch {
     end_span: usize,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 struct RetainedTextBuffer {
-    #[cfg(test)]
     lines: Vec<LogicalTextLine>,
-    #[cfg(test)]
     spans: Vec<TextSpan>,
     atoms: Vec<TextAtom>,
 }
 
+#[cfg(test)]
 impl RetainedTextBuffer {
-    #[cfg(test)]
     fn new(_cols: u16, rows: Vec<crate::ghostty::ScreenTextRow>) -> Self {
         Self::build(rows, 0, true, true)
     }
 
-    #[cfg(test)]
     fn new_search(_cols: u16, rows: Vec<crate::ghostty::ScreenTextRow>) -> Self {
         Self::build(rows, 0, true, false)
     }
@@ -910,14 +1017,11 @@ impl RetainedTextBuffer {
     fn build(
         rows: Vec<crate::ghostty::ScreenTextRow>,
         row_offset: u32,
-        _build_lines: bool,
+        build_lines: bool,
         build_atoms: bool,
     ) -> Self {
-        #[cfg(test)]
         let mut lines = Vec::new();
-        #[cfg(test)]
         let mut line = LogicalTextLine::default();
-        #[cfg(test)]
         let mut spans = Vec::new();
         let mut atoms: Vec<TextAtom> = Vec::new();
 
@@ -956,8 +1060,7 @@ impl RetainedTextBuffer {
                     row: row_idx,
                     col: col.saturating_add(width - 1),
                 };
-                #[cfg(test)]
-                if _build_lines {
+                if build_lines {
                     let byte_start = line.text.len();
                     line.text.push_str(&text);
                     let byte_end = line.text.len();
@@ -981,8 +1084,7 @@ impl RetainedTextBuffer {
                 continue;
             }
 
-            #[cfg(test)]
-            if _build_lines {
+            if build_lines {
                 let trimmed_len = line.text.trim_end().len();
                 while spans.len() > line.span_start
                     && spans
@@ -1004,21 +1106,17 @@ impl RetainedTextBuffer {
             }
         }
 
-        #[cfg(test)]
-        if _build_lines && !line.text.is_empty() {
+        if build_lines && !line.text.is_empty() {
             lines.push(line);
         }
 
         Self {
-            #[cfg(test)]
             lines,
-            #[cfg(test)]
             spans,
             atoms,
         }
     }
 
-    #[cfg(test)]
     fn find_matches(&self, query: &str, case_sensitive: bool) -> Vec<RetainedTextMatch> {
         if query.is_empty() {
             return Vec::new();
@@ -1055,7 +1153,6 @@ impl RetainedTextBuffer {
         matches
     }
 
-    #[cfg(test)]
     fn search_window(
         &self,
         offsets: &[RetainedTextMatch],
@@ -1270,19 +1367,9 @@ impl RetainedTextBuffer {
             index = index.checked_sub(1)?;
         }
     }
-
-    fn point_is_final_atom(&self, point: TerminalTextPoint) -> bool {
-        // Word motion targets are atom start points, so compare against the
-        // final atom's start point. Comparing against `end_col` would never
-        // match a wide glyph, whose end column is one past its start.
-        self.atoms
-            .iter()
-            .rev()
-            .find(|atom| atom.point.is_some())
-            .is_some_and(|atom| atom.point == Some(point))
-    }
 }
 
+#[cfg(test)]
 fn terminal_cell_text(graphemes: &[u32]) -> String {
     if graphemes.is_empty()
         || graphemes.first().copied() == Some(crate::ghostty::KITTY_UNICODE_PLACEHOLDER)
@@ -1295,6 +1382,7 @@ fn terminal_cell_text(graphemes: &[u32]) -> String {
         .collect()
 }
 
+#[cfg(test)]
 fn text_class(text: &str) -> TextClass {
     let Some(ch) = text.chars().next() else {
         return TextClass::Whitespace;
@@ -4922,6 +5010,93 @@ mod tests {
     }
 
     #[test]
+    fn live_copy_motions_match_the_retained_text_reference() {
+        let contents =
+            "abcdefghij界.e\u{301} a_b\r\n x-y_— \r\n \u{a0}\u{2003}\r\n \u{301}\r\n\u{10eeee}\r\n";
+        let motions = [
+            TerminalWordMotion::NextStart,
+            TerminalWordMotion::NextEnd,
+            TerminalWordMotion::PreviousStart,
+            TerminalWordMotion::NextBigStart,
+            TerminalWordMotion::NextBigEnd,
+            TerminalWordMotion::PreviousBigStart,
+        ];
+        let cols = 11;
+        for alternate in [false, true] {
+            let (tx, _rx) = mpsc::channel(4);
+            let mut terminal = crate::ghostty::Terminal::new(cols, 8, 200).unwrap();
+            if alternate {
+                terminal.write(b"\x1b[?1049h");
+            } else {
+                terminal.write(b"old\r\n".repeat(8).as_slice());
+            }
+            terminal.write(contents.as_bytes());
+            let rows = terminal.screen_text_rows().unwrap();
+            let pane = PaneTerminal::new(GhosttyPaneTerminal::new(terminal, tx).unwrap());
+            let is_blank = |index: &usize| {
+                rows[*index].cells.iter().all(|cell| {
+                    terminal_cell_text(&cell.graphemes)
+                        .chars()
+                        .all(char::is_whitespace)
+                })
+            };
+            for index in 0..rows.len() {
+                let row = index as u32;
+                // Each direction uses the same origin-side bound as the old
+                // window scan. This fixture fits in a single 64-row window.
+                let before = RetainedTextBuffer::new_words(rows[..=index].to_vec(), 0);
+                let after = RetainedTextBuffer::new_words(rows[index..].to_vec(), row);
+                for col in 0..=cols {
+                    for motion in motions {
+                        let reference = match motion {
+                            TerminalWordMotion::PreviousStart
+                            | TerminalWordMotion::PreviousBigStart => &before,
+                            _ => &after,
+                        };
+                        assert_eq!(
+                            pane.word_motion_target(row, col, motion),
+                            reference.word_motion(row, col, motion),
+                            "alternate={alternate} row={row} col={col} motion={motion:?}"
+                        );
+                    }
+                }
+                for (dir, target) in [
+                    (-1, (0..index).rev().find(is_blank)),
+                    (1, (index + 1..rows.len()).find(is_blank)),
+                ] {
+                    assert_eq!(
+                        pane.paragraph_motion_target(row, dir),
+                        target.map(|row| TerminalTextPoint {
+                            row: row as u32,
+                            col: 0
+                        })
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_paragraph_motion_counts_the_origin_in_the_search_limit() {
+        let (tx, _rx) = mpsc::channel(4);
+        let mut terminal = crate::ghostty::Terminal::new(400, 4, 16 * 1024 * 1024).unwrap();
+        terminal.write(b"\r\n");
+        terminal.write(b"x\r\n".repeat(1000).as_slice());
+        let pane = PaneTerminal::new(GhosttyPaneTerminal::new(terminal, tx).unwrap());
+
+        assert_eq!(
+            pane.paragraph_motion_target(999, -1),
+            Some(TerminalTextPoint { row: 0, col: 0 })
+        );
+        assert_eq!(pane.paragraph_motion_target(1000, -1), None);
+        assert_eq!(
+            pane.paragraph_motion_target(2, 1),
+            Some(TerminalTextPoint { row: 1001, col: 0 })
+        );
+        assert_eq!(pane.paragraph_motion_target(1, 1), None);
+    }
+
+    #[test]
     fn live_terminal_word_motion_expands_across_long_blank_history() {
         let (tx, _rx) = mpsc::channel(4);
         let mut terminal = crate::ghostty::Terminal::new(10, 3, 200).unwrap();
@@ -4984,8 +5159,8 @@ mod tests {
             )
             .matches[0];
 
-        // The word end sits on the head cell of the final wide glyph, past the
-        // initial read window, so the window has to expand to reach it.
+        // The word end sits on the first cell of the final wide glyph,
+        // even when the scan crosses many soft-wrapped rows.
         assert_eq!(
             pane.word_motion_target(
                 text_match.start.row,

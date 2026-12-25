@@ -1,4 +1,5 @@
 use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use memchr::memmem;
 use std::time::{Duration, Instant};
 
 /// Parse raw terminal input bytes into a list of `RawInputEvent`s.
@@ -59,14 +60,12 @@ const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
 
 /// Returns the UTF-8 payload when `data` is exactly one complete bracketed paste.
 pub(crate) fn complete_text_bracketed_paste(data: &[u8]) -> Option<&str> {
-    if !data.starts_with(BRACKETED_PASTE_START) {
+    let body = data.strip_prefix(BRACKETED_PASTE_START)?;
+    let payload = body.strip_suffix(BRACKETED_PASTE_END)?;
+    if memmem::find(payload, BRACKETED_PASTE_END).is_some() {
         return None;
     }
-    let end = find_subsequence(data, BRACKETED_PASTE_END)?;
-    if end + BRACKETED_PASTE_END.len() != data.len() {
-        return None;
-    }
-    std::str::from_utf8(&data[BRACKETED_PASTE_START.len()..end]).ok()
+    std::str::from_utf8(payload).ok()
 }
 
 /// Client transport uses this to distinguish recoverable oversized interactive
@@ -196,9 +195,16 @@ fn events_from_framed_chunks(chunks: Vec<Vec<u8>>) -> Vec<RawInputEvent> {
         .collect()
 }
 
+enum BracketedPasteScan {
+    SearchingFrom(usize),
+    InvalidUtf8,
+}
+
 #[derive(Default)]
 pub(crate) struct RawInputByteFramer {
     buffer: Vec<u8>,
+    // Applies only to the paste at the head of buffer; taking or dropping that paste resets it.
+    bracketed_paste_scan: Option<BracketedPasteScan>,
     discard_until: Option<ControlStringFamily>,
     discarded_tail_bytes: usize,
     // Keep the discarded prefix separate from continuation bytes awaiting validation.
@@ -469,12 +475,19 @@ impl RawInputByteFramer {
 
     #[cfg(any(windows, test))]
     pub(crate) fn has_pending_bracketed_paste(&self) -> bool {
-        self.buffer.starts_with(BRACKETED_PASTE_START)
-            && find_subsequence(&self.buffer, BRACKETED_PASTE_END).is_none()
+        matches!(
+            self.bracketed_paste_scan,
+            Some(BracketedPasteScan::SearchingFrom(_))
+        )
     }
 
     pub(crate) fn flush_timeout(&mut self) -> Vec<Vec<u8>> {
-        let mut chunks = self.drain_available_chunks();
+        // Paste completion only changes when push adds bytes, not on an idle tick.
+        let mut chunks = if self.bracketed_paste_scan.is_some() {
+            Vec::new()
+        } else {
+            self.drain_available_chunks()
+        };
         self.expire_unanswered_host_queries();
 
         #[cfg(windows)]
@@ -563,14 +576,19 @@ impl RawInputByteFramer {
             return chunks;
         }
 
-        if self.buffer.starts_with(BRACKETED_PASTE_START)
-            && find_subsequence(&self.buffer, BRACKETED_PASTE_END).is_none()
-        {
-            tracing::trace!(
-                len = self.buffer.len(),
-                "waiting for bracketed paste terminator"
-            );
-            return chunks;
+        match self.bracketed_paste_scan {
+            Some(BracketedPasteScan::SearchingFrom(_)) => return chunks,
+            Some(BracketedPasteScan::InvalidUtf8) => {
+                tracing::debug!(
+                    len = self.buffer.len(),
+                    "dropping invalid UTF-8 paste after timeout"
+                );
+                self.bracketed_paste_scan = None;
+                self.lone_escape_recently_flushed = false;
+                self.buffer.clear();
+                return chunks;
+            }
+            None => {}
         }
 
         #[cfg(windows)]
@@ -750,6 +768,36 @@ impl RawInputByteFramer {
         .then_some(prefix);
     }
 
+    fn take_bracketed_paste(&mut self) -> Option<Vec<u8>> {
+        let body_start = BRACKETED_PASTE_START.len();
+        let search_from = match self.bracketed_paste_scan {
+            Some(BracketedPasteScan::SearchingFrom(offset)) => offset,
+            Some(BracketedPasteScan::InvalidUtf8) => return None,
+            None => body_start,
+        };
+        let Some(relative_end) = memmem::find(&self.buffer[search_from..], BRACKETED_PASTE_END)
+        else {
+            // Only starts in the last marker-length-minus-one bytes can match
+            // across the next read. Never search the opening marker itself.
+            let overlap = BRACKETED_PASTE_END.len() - 1;
+            let next_start = self.buffer.len().saturating_sub(overlap).max(body_start);
+            self.bracketed_paste_scan = Some(BracketedPasteScan::SearchingFrom(next_start));
+            return None;
+        };
+        let end = search_from + relative_end;
+        if std::str::from_utf8(&self.buffer[body_start..end]).is_err() {
+            // Keep the malformed frame until timeout, as before. More bytes
+            // cannot change the validity of the payload before the first end marker.
+            self.bracketed_paste_scan = Some(BracketedPasteScan::InvalidUtf8);
+            return None;
+        }
+
+        self.bracketed_paste_scan = None;
+        let tail = self.buffer.split_off(end + BRACKETED_PASTE_END.len());
+        // Move the paste's allocation out; only the following input may need copying.
+        Some(std::mem::replace(&mut self.buffer, tail))
+    }
+
     fn drain_available_chunks(&mut self) -> Vec<Vec<u8>> {
         let mut chunks = Vec::new();
 
@@ -857,6 +905,16 @@ impl RawInputByteFramer {
             {
                 chunks.push(vec![ESC]);
                 self.buffer.drain(..1);
+                continue;
+            }
+
+            if self.bracketed_paste_scan.is_some() || self.buffer.starts_with(BRACKETED_PASTE_START)
+            {
+                let Some(paste) = self.take_bracketed_paste() else {
+                    break;
+                };
+                self.held_pending_host_reply_esc = false;
+                chunks.push(paste);
                 continue;
             }
 
@@ -1010,12 +1068,12 @@ fn extract_one_event(buffer: &[u8]) -> Option<(RawInputEvent, usize)> {
         return None;
     }
 
-    if buffer.starts_with(BRACKETED_PASTE_START) {
-        let end = find_subsequence(buffer, BRACKETED_PASTE_END)?;
-        let content = std::str::from_utf8(&buffer[BRACKETED_PASTE_START.len()..end]).ok()?;
+    if let Some(body) = buffer.strip_prefix(BRACKETED_PASTE_START) {
+        let end = memmem::find(body, BRACKETED_PASTE_END)?;
+        let content = std::str::from_utf8(&body[..end]).ok()?;
         return Some((
             RawInputEvent::Paste(content.to_string()),
-            end + BRACKETED_PASTE_END.len(),
+            BRACKETED_PASTE_START.len() + end + BRACKETED_PASTE_END.len(),
         ));
     }
 
@@ -2808,6 +2866,60 @@ mod tests {
             panic!("expected paste");
         };
         assert_eq!(text, "hello");
+    }
+
+    #[test]
+    fn bracketed_paste_markers_and_utf8_survive_split_reads() {
+        let payload = "a\u{1b}[201\u{1b}🦀";
+        let crab_start = payload.len() - '🦀'.len_utf8();
+        for start_split in 0..=BRACKETED_PASTE_START.len() {
+            for end_split in 0..=BRACKETED_PASTE_END.len() {
+                let mut framer = RawInputFramer::default();
+                assert!(framer
+                    .push(&BRACKETED_PASTE_START[..start_split])
+                    .is_empty());
+
+                let mut body = BRACKETED_PASTE_START[start_split..].to_vec();
+                body.extend_from_slice(&payload.as_bytes()[..crab_start + 1]);
+                assert!(framer.push(&body).is_empty());
+                assert!(framer.flush_timeout().is_empty());
+
+                let mut middle = payload.as_bytes()[crab_start + 1..].to_vec();
+                middle.extend_from_slice(&BRACKETED_PASTE_END[..end_split]);
+                let mut events = framer.push(&middle);
+                assert_eq!(
+                    events.len(),
+                    usize::from(end_split == BRACKETED_PASTE_END.len())
+                );
+                assert!(framer.flush_timeout().is_empty());
+
+                let mut tail = BRACKETED_PASTE_END[end_split..].to_vec();
+                tail.push(b'x');
+                events.extend(framer.push(&tail));
+                let [RawInputEvent::Paste(text), RawInputEvent::Key(key)] = events.as_slice()
+                else {
+                    panic!("paste and trailing key must stay separate: {events:?}");
+                };
+                assert_eq!(text, payload);
+                assert_eq!(key.code, KeyCode::Char('x'));
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_bracketed_paste_recovers_after_timeout() {
+        let mut framer = RawInputFramer::default();
+        assert!(framer.push(b"\x1b[200~\xf0").is_empty());
+        assert!(framer.has_pending_bracketed_paste());
+        assert!(framer.push(b"\x1b[201~x").is_empty());
+        assert!(!framer.has_pending_bracketed_paste());
+        assert!(framer.push(b"y").is_empty());
+        assert!(framer.flush_timeout().is_empty());
+        let events = framer.push(b"z");
+        let [RawInputEvent::Key(key)] = events.as_slice() else {
+            panic!("the next key must survive an invalid paste");
+        };
+        assert_eq!(key.code, KeyCode::Char('z'));
     }
 
     #[test]

@@ -36,7 +36,9 @@ const Page = @This();
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const TerminalPage = @import("../page.zig").Page;
+const pagepkg = @import("../page.zig");
+const Cell = pagepkg.Cell;
+const TerminalPage = pagepkg.Page;
 const lz4 = @import("lz4.zig");
 
 /// Complete page metadata together with the retained resident mapping.
@@ -46,8 +48,14 @@ const lz4 = @import("lz4.zig");
 /// successfully decoded the page.
 page: TerminalPage,
 
-/// Exact raw LZ4 block for `page.memory`.
-encoded: []u8,
+/// Raw LZ4 block for `page.memory`, optionally followed by aligned sparse
+/// rows. Both representations count toward the compressed memory budget.
+encoded: []align(@alignOf(u64)) u8,
+
+/// Nonzero only when `encoded` has a sparse row view after the LZ4 block.
+/// The view is valid until restoration: width-only page reuse changes only
+/// zero columns, and all content changes first restore the page.
+sparse_block_end: usize,
 
 /// Computed before decommit. A compressed page can change width only if
 /// both the removed and re-exposed columns are zero, so these facts remain
@@ -132,18 +140,131 @@ pub fn init(
         error.InputTooLarge => return err,
     };
 
+    const sparse_start = std.mem.alignForward(usize, encoded_len, @alignOf(u64));
+    const sparse_len = if (sparse_start <= required) SparseRows.measure(
+        source,
+        @min(required - sparse_start, encoded_len, source.memory.len / 8),
+    ) else null;
+
     // requiredScratch already accounts for the representation structs. The
     // retained virtual range contributes no resident bytes after PageList
     // decommits it.
-    assert(@sizeOf(Page) + encoded_len <
+    const total_len = if (sparse_len) |len| sparse_start + len else encoded_len;
+    assert(@sizeOf(Page) + total_len <
         @sizeOf(TerminalPage) + source.memory.len);
+
+    const encoded = try alloc.alignedAlloc(u8, .of(u64), total_len);
+    @memcpy(encoded[0..encoded_len], scratch[0..encoded_len]);
+    if (sparse_len != null) {
+        @memset(encoded[encoded_len..sparse_start], 0);
+        SparseRows.encode(source, encoded[sparse_start..]);
+    }
 
     return .{
         .page = source.*,
-        .encoded = try alloc.dupe(u8, scratch[0..encoded_len]),
+        .encoded = encoded,
+        .sparse_block_end = if (sparse_len != null) encoded_len else 0,
         .reflow_summary = source.reflowSummary(),
         .alloc = alloc,
     };
+}
+
+/// Read-only row prefixes for sparse pages without managed cells. Rows
+/// missing from the index are entirely zero, as are the cells beyond any
+/// stored prefix; logical line lengths still come from the page width.
+pub const SparseRows = struct {
+    words: []const u64,
+
+    const Header = packed struct(u64) {
+        y: u16,
+        len: u16,
+        wrap: bool,
+        wrap_continuation: bool,
+        _padding: u30 = 0,
+    };
+
+    pub const Row = struct {
+        y: u16,
+        cells: []const Cell,
+        wrap: bool,
+        wrap_continuation: bool,
+    };
+
+    /// Skip rows before y and peek at the first remaining row.
+    pub fn find(self: *SparseRows, y: usize) ?Row {
+        while (self.words.len > 0) {
+            const header: Header = @bitCast(self.words[0]);
+            const end = 1 + @as(usize, header.len);
+            if (header.y < y) {
+                self.words = self.words[end..];
+                continue;
+            }
+
+            return .{
+                .y = header.y,
+                .cells = @ptrCast(self.words[1..end]),
+                .wrap = header.wrap,
+                .wrap_continuation = header.wrap_continuation,
+            };
+        }
+        return null;
+    }
+
+    /// Bound the extra bytes by both LZ4 size and a fraction of raw size.
+    /// Unusually dense or managed pages use only the regular LZ4 block.
+    fn measure(source: *const TerminalPage, limit: usize) ?usize {
+        var used: usize = 0;
+        for (0..source.size.rows) |y| {
+            const row = source.getRow(y);
+            if (row.grapheme or row.styled or row.hyperlink) return null;
+            const len = Cell.nonZeroEnd(source.getCells(row));
+            if (len == 0) continue;
+            const bytes = @sizeOf(Header) + len * @sizeOf(Cell);
+            if (bytes > limit - used) return null;
+            used += bytes;
+        }
+        return used;
+    }
+
+    fn encode(source: *const TerminalPage, output: []u8) void {
+        var dst = output;
+        for (0..source.size.rows) |y| {
+            const row = source.getRow(y);
+            const cells = source.getCells(row);
+            const len = Cell.nonZeroEnd(cells);
+            if (len == 0) continue;
+
+            const header: Header = .{
+                .y = @intCast(y),
+                .len = @intCast(len),
+                .wrap = row.wrap,
+                .wrap_continuation = row.wrap_continuation,
+            };
+            @memcpy(dst[0..@sizeOf(Header)], std.mem.asBytes(&header));
+            const bytes = std.mem.sliceAsBytes(cells[0..len]);
+            @memcpy(dst[@sizeOf(Header)..][0..bytes.len], bytes);
+            dst = dst[@sizeOf(Header) + bytes.len ..];
+        }
+        assert(dst.len == 0);
+    }
+};
+
+pub fn sparseRows(self: *const Page) ?SparseRows {
+    if (self.sparse_block_end == 0) return null;
+    const start = std.mem.alignForward(
+        usize,
+        self.sparse_block_end,
+        @alignOf(u64),
+    );
+    const bytes: []align(@alignOf(u64)) const u8 = @alignCast(self.encoded[start..]);
+    return .{ .words = std.mem.bytesAsSlice(u64, bytes) };
+}
+
+fn block(self: *const Page) []const u8 {
+    return if (self.sparse_block_end == 0)
+        self.encoded
+    else
+        self.encoded[0..@min(self.encoded.len, self.sparse_block_end)];
 }
 
 /// Free the encoded block.
@@ -164,7 +285,7 @@ pub fn deinit(self: *Page) void {
 /// it does not own a new allocation.
 pub fn restore(self: *const Page) lz4.DecompressError!TerminalPage {
     const result = self.page;
-    _ = try lz4.decompress(self.encoded, result.memory);
+    _ = try lz4.decompress(self.block(), result.memory);
     return result;
 }
 
@@ -185,7 +306,7 @@ pub fn cloneBuf(
     // be copied verbatim when paired with an equally laid-out mapping.
     var result = self.page;
     result.memory = memory[0..self.page.memory.len];
-    _ = try lz4.decompress(self.encoded, result.memory);
+    _ = try lz4.decompress(self.block(), result.memory);
     return result;
 }
 

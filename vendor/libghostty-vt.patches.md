@@ -433,3 +433,110 @@ just test-one bulk_row_render_matches_per_cell_for_randomized_styles_and_symbols
 just test-one blank_row_render_uses_only_row_ffi_calls
 just maintenance-test
 ```
+
+## 0013 bound kitty image work
+
+status: active
+
+patch: `vendor/patches/libghostty-vt/0013-bound-kitty-image-work.patch`
+
+herdr issue: none; found while profiling panes with thousands of images
+
+upstream discussion: none
+
+upstream pr: none
+
+vendored base: `44f2a44df7e8c4a0c6df3f7d872ef3d7ead88e51`
+
+local files:
+
+- `vendor/libghostty-vt/include/ghostty/vt/kitty_graphics.h`
+- `vendor/libghostty-vt/src/lib_vt.zig`
+- `vendor/libghostty-vt/src/terminal/c/kitty_graphics.zig`
+- `vendor/libghostty-vt/src/terminal/c/main.zig`
+- `vendor/libghostty-vt/src/terminal/kitty/graphics_storage.zig`
+
+reason: Reaching the storage limit rescanned every image and placement for
+each evicted image, and drawing a frame located every placement from the start
+of history. Eviction now orders its candidates once, and a frame reads only the
+pages around the viewport.
+
+remove when: upstream evicts and lists visible placements without those scans and
+the tests below pass without this patch.
+
+verification:
+
+```sh
+(cd vendor/libghostty-vt && zig build test-lib-vt -Dtest-filter=kitty -Dtest-filter=graphics)
+just maintenance-test
+```
+
+## 0014 read compressed history in place
+
+status: active
+
+patch: `vendor/patches/libghostty-vt/0014-read-compressed-history-in-place.patch`
+
+herdr issue: none; found while profiling copying and editing long scrollback
+
+upstream discussion: none
+
+upstream pr: none
+
+vendored base: `44f2a44df7e8c4a0c6df3f7d872ef3d7ead88e51`
+
+local files:
+
+- `vendor/libghostty-vt/src/terminal/PageList.zig`
+- `vendor/libghostty-vt/src/terminal/c/formatter.zig`
+- `vendor/libghostty-vt/src/terminal/c/selection.zig`
+- `vendor/libghostty-vt/src/terminal/compress/Page.zig`
+- `vendor/libghostty-vt/src/terminal/formatter.zig`
+
+reason: Formatting restored every compressed page and left it resident, and it
+visited each blank cell. Sparse pages now keep an index of their row prefixes,
+other pages are decoded into one reused buffer, and blank tails are skipped.
+
+remove when: upstream formats compressed pages without restoring them and the
+tests below pass without this patch.
+
+verification:
+
+```sh
+(cd vendor/libghostty-vt && zig build test-lib-vt -Dtest-filter=formatter -Dtest-filter=compress -Dtest-filter=PageList)
+just maintenance-test
+```
+
+## 0015 borrow grid rows
+
+status: active
+
+patch: `vendor/patches/libghostty-vt/0015-borrow-grid-rows.patch`
+
+herdr issue: none; found while profiling copy-mode motions over long wrapped lines
+
+upstream discussion: none
+
+upstream pr: none
+
+vendored base: `44f2a44df7e8c4a0c6df3f7d872ef3d7ead88e51`
+
+local files:
+
+- `vendor/libghostty-vt/include/ghostty/vt/grid_ref.h`
+- `vendor/libghostty-vt/src/lib_vt.zig`
+- `vendor/libghostty-vt/src/terminal/c/grid_ref.zig`
+- `vendor/libghostty-vt/src/terminal/c/main.zig`
+
+reason: `ghostty_grid_ref_row_view` lends the cells of one row, so a motion can
+scan them without one call and one copy per cell.
+
+remove when: upstream offers an equivalent row view and the tests below pass
+without this patch.
+
+verification:
+
+```sh
+cargo nextest run copy_motion borrowed_rows
+just maintenance-test
+```

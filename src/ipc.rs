@@ -3,6 +3,11 @@ use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
+use std::sync::{
+    atomic::{AtomicU8, Ordering},
+    Arc, Condvar, Mutex, MutexGuard,
+};
+use std::time::Instant;
 
 #[cfg(unix)]
 use interprocess::local_socket::traits::Stream as _;
@@ -166,6 +171,311 @@ pub(crate) fn local_stream_peer_closed(stream: &mut LocalStream) -> io::Result<b
     probe_stream_closed(stream)
 }
 
+/// A connection's event sources and disconnect monitor share this notification.
+#[derive(Debug, Default)]
+pub(crate) struct WaitSignal {
+    generation: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl WaitSignal {
+    fn lock(&self) -> MutexGuard<'_, u64> {
+        self.generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        *self.lock()
+    }
+
+    pub(crate) fn notify(&self) {
+        *self.lock() += 1;
+        self.changed.notify_one();
+    }
+
+    /// The caller takes `seen` before checking its work and stop predicates.
+    pub(crate) fn wait_after(&self, seen: u64, deadline: Option<Instant>) {
+        let generation = self.lock();
+        if let Some(deadline) = deadline {
+            let _ = self.changed.wait_timeout_while(
+                generation,
+                deadline.saturating_duration_since(Instant::now()),
+                |generation| *generation == seen,
+            );
+        } else {
+            let _guard = self
+                .changed
+                .wait_while(generation, |generation| *generation == seen);
+        }
+    }
+}
+
+const CHECK_PEER: u8 = 0;
+#[cfg(unix)]
+const MONITOR_PEER: u8 = 1;
+const PEER_CLOSED: u8 = 2;
+
+struct WaitingPeer {
+    signal: Arc<WaitSignal>,
+    mode: AtomicU8,
+    #[cfg(unix)]
+    fd: Option<std::os::fd::OwnedFd>,
+}
+
+#[derive(Default)]
+struct WaitConnectionsState {
+    stopped: bool,
+    peers: std::collections::HashMap<usize, Arc<WaitingPeer>>,
+    #[cfg(unix)]
+    wake_monitor: Option<std::os::unix::net::UnixStream>,
+    #[cfg(unix)]
+    monitor_failed: bool,
+}
+
+#[cfg(unix)]
+impl WaitConnectionsState {
+    fn wake_monitor(&mut self) -> bool {
+        let Some(wake) = &self.wake_monitor else {
+            return false;
+        };
+        if wake_peer_monitor(wake).is_ok() {
+            return true;
+        }
+        self.disable_monitor();
+        false
+    }
+
+    fn disable_monitor(&mut self) {
+        self.monitor_failed = true;
+        drop(self.wake_monitor.take());
+        for peer in self.peers.values() {
+            if peer
+                .mode
+                .compare_exchange(
+                    MONITOR_PEER,
+                    CHECK_PEER,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                peer.signal.notify();
+            }
+        }
+    }
+}
+
+/// One lazily started monitor per API listener. A stopped listener wakes every
+/// connection, including those for which the OS cannot monitor disconnects.
+#[derive(Default)]
+pub(crate) struct WaitConnections(Arc<Mutex<WaitConnectionsState>>);
+
+impl WaitConnections {
+    pub(crate) fn stop(&self) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.stopped = true;
+        #[cfg(unix)]
+        drop(state.wake_monitor.take());
+        for peer in state.peers.values() {
+            peer.signal.notify();
+        }
+    }
+}
+
+impl Drop for WaitConnections {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Drops the registration before the connection releases its stream.
+pub(crate) struct PeerWatch<'a> {
+    connections: Option<&'a WaitConnections>,
+    peer: Arc<WaitingPeer>,
+}
+
+impl<'a> PeerWatch<'a> {
+    pub(crate) fn register(connections: Option<&'a WaitConnections>, stream: &LocalStream) -> Self {
+        #[cfg(windows)]
+        let _ = stream;
+        let peer = Arc::new(WaitingPeer {
+            signal: Arc::new(WaitSignal::default()),
+            mode: AtomicU8::new(CHECK_PEER),
+            // A poll snapshot owns this duplicate until poll returns, even if
+            // the worker concurrently deregisters and closes the original fd.
+            #[cfg(unix)]
+            fd: connections.and_then(|_| unix_stream_fd(stream).try_clone_to_owned().ok()),
+        });
+        if let Some(connections) = connections {
+            let mut state = connections
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.stopped {
+                #[cfg(unix)]
+                if peer.fd.is_some() {
+                    if state.wake_monitor.is_none() && !state.monitor_failed {
+                        state.wake_monitor = start_peer_monitor(Arc::clone(&connections.0)).ok();
+                    }
+                    if state.wake_monitor() {
+                        peer.mode.store(MONITOR_PEER, Ordering::Release);
+                    }
+                }
+                // The monitor cannot take a snapshot until this insert releases the lock.
+                state
+                    .peers
+                    .insert(Arc::as_ptr(&peer) as usize, Arc::clone(&peer));
+            }
+        }
+        Self { connections, peer }
+    }
+
+    pub(crate) fn signal(&self) -> &Arc<WaitSignal> {
+        &self.peer.signal
+    }
+
+    pub(crate) fn needs_poll(&self) -> bool {
+        self.peer.mode.load(Ordering::Acquire) == CHECK_PEER
+    }
+
+    pub(crate) fn closed(&self) -> bool {
+        self.peer.mode.load(Ordering::Acquire) == PEER_CLOSED
+    }
+}
+
+impl Drop for PeerWatch<'_> {
+    fn drop(&mut self) {
+        if let Some(connections) = self.connections {
+            let mut state = connections
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.peers.remove(&(Arc::as_ptr(&self.peer) as usize));
+            #[cfg(unix)]
+            if self.peer.mode.load(Ordering::Acquire) == MONITOR_PEER {
+                state.wake_monitor();
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn unix_stream_fd(stream: &LocalStream) -> std::os::fd::BorrowedFd<'_> {
+    use std::os::fd::AsFd as _;
+    let LocalStream::UdSocket(stream) = stream;
+    stream.as_fd()
+}
+
+#[cfg(unix)]
+fn start_peer_monitor(
+    state: Arc<Mutex<WaitConnectionsState>>,
+) -> io::Result<std::os::unix::net::UnixStream> {
+    let (reader, writer) = std::os::unix::net::UnixStream::pair()?;
+    reader.set_nonblocking(true)?;
+    writer.set_nonblocking(true)?;
+    crate::thread_spawn::spawn_named("herdr-api-peer-watch", move || {
+        monitor_peers(&state, reader);
+    })?;
+    Ok(writer)
+}
+
+#[cfg(unix)]
+fn wake_peer_monitor(mut wake: &std::os::unix::net::UnixStream) -> io::Result<()> {
+    use std::io::Write as _;
+    // A full socket is already readable; don't wait for the monitor under the lock.
+    match wake.write_all(&[1]) {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(unix)]
+fn monitor_peers(state: &Mutex<WaitConnectionsState>, mut wake: std::os::unix::net::UnixStream) {
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    let mut fds = Vec::new();
+    let mut peers = Vec::<Arc<WaitingPeer>>::new();
+    loop {
+        fds.clear();
+        peers.clear();
+        fds.push(libc::pollfd {
+            fd: wake.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        {
+            let state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.stopped || state.wake_monitor.is_none() {
+                return;
+            }
+            for peer in state.peers.values() {
+                if peer.mode.load(Ordering::Relaxed) == MONITOR_PEER {
+                    if let Some(fd) = &peer.fd {
+                        fds.push(libc::pollfd {
+                            fd: fd.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        });
+                        peers.push(Arc::clone(peer));
+                    }
+                }
+            }
+        }
+        // The wake stream and every peer fd remain owned until poll returns.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if ready < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .disable_monitor();
+            return;
+        }
+        if fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            // The wake stream is normally closed only on stop.
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .disable_monitor();
+            return;
+        }
+        if fds[0].revents != 0 {
+            let _ = wake.read(&mut [0; 256]);
+        }
+        for (fd, peer) in fds[1..].iter().zip(&peers) {
+            if fd.revents == 0 {
+                continue;
+            }
+            let mode = if fd.revents & libc::POLLHUP != 0 {
+                PEER_CLOSED
+            } else if let Some(socket) = &peer.fd {
+                match unix_peer_readiness(socket.as_fd()) {
+                    Ok(PeerReadiness::Closed) => PEER_CLOSED,
+                    // Whatever keeps this socket ready would wake every poll.
+                    // Check it on the timer instead.
+                    _ => CHECK_PEER,
+                }
+            } else {
+                CHECK_PEER
+            };
+            if peer
+                .mode
+                .compare_exchange(MONITOR_PEER, mode, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                peer.signal.notify();
+            }
+        }
+    }
+}
+
 pub(crate) fn set_local_stream_polling(stream: &mut LocalStream, enabled: bool) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -266,21 +576,69 @@ pub(crate) fn poll_local_stream_read_line(
 }
 
 #[cfg(unix)]
-fn probe_stream_closed(stream: &mut LocalStream) -> io::Result<bool> {
-    let mut probe = [0u8; 1];
-    match crate::platform::peek_stream(stream, &mut probe) {
-        Ok(0) => Ok(true),
-        Ok(_) => Ok(true),
-        Err(err)
+enum PeerReadiness {
+    Closed,
+    Pending,
+    Data,
+}
+
+#[cfg(unix)]
+fn unix_peer_readiness(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<PeerReadiness> {
+    use std::os::fd::AsRawFd as _;
+    let mut byte = 0u8;
+    let read = unsafe {
+        libc::recv(
+            fd.as_raw_fd(),
+            (&mut byte as *mut u8).cast(),
+            1,
+            libc::MSG_DONTWAIT | libc::MSG_PEEK,
+        )
+    };
+    match read {
+        0 => Ok(PeerReadiness::Closed),
+        1 => Ok(PeerReadiness::Data),
+        _ => {
+            let error = io::Error::last_os_error();
             if matches!(
-                err.kind(),
+                error.kind(),
                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            ) =>
-        {
-            Ok(false)
+            ) {
+                Ok(PeerReadiness::Pending)
+            } else if is_connection_closed_error(&error) {
+                Ok(PeerReadiness::Closed)
+            } else {
+                Err(error)
+            }
         }
-        Err(err) if is_connection_closed_error(&err) => Ok(true),
-        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+fn probe_stream_closed(stream: &mut LocalStream) -> io::Result<bool> {
+    use std::os::fd::AsRawFd as _;
+    let fd = unix_stream_fd(stream);
+    match unix_peer_readiness(fd)? {
+        PeerReadiness::Closed => Ok(true),
+        PeerReadiness::Pending => Ok(false),
+        PeerReadiness::Data => {
+            // With unread data, only a hang-up (not POLLIN) means the peer closed.
+            let mut pollfd = libc::pollfd {
+                fd: fd.as_raw_fd(),
+                // Darwin needs a read filter to report hang-up here.
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            loop {
+                let ready = unsafe { libc::poll(&mut pollfd, 1, 0) };
+                if ready >= 0 {
+                    return Ok(pollfd.revents & libc::POLLHUP != 0);
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
     }
 }
 

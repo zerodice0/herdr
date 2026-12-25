@@ -1,16 +1,20 @@
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
 
-use crate::api::event_hub::EventHistoryError;
 use crate::api::schema::{
-    ErrorBody, ErrorResponse, EventKind, Method, PaneAgentStatusChangedEvent,
-    PaneOutputMatchedEvent, PaneReadParams, PaneReadResult, PaneScrollChangedEvent, PaneScrollInfo,
-    ReadIntent, Request, Subscription, SubscriptionEventData, SubscriptionEventEnvelope,
-    SubscriptionEventKind,
+    ErrorBody, ErrorResponse, EventData, EventEnvelope, EventKind, Method,
+    PaneAgentStatusChangedEvent, PaneOutputMatchedEvent, PaneReadParams, PaneScrollChangedEvent,
+    PaneScrollInfo, ReadIntent, Request, Subscription, SubscriptionEventData,
+    SubscriptionEventEnvelope, SubscriptionEventKind,
 };
-use crate::api::server::{dispatch_to_app_with_timeout, APP_RESPONSE_TIMEOUT};
-use crate::api::{ApiRequestSender, EventHub};
+use crate::api::server::{
+    dispatch_to_app_with_timeout, dispatch_watched_read, APP_RESPONSE_TIMEOUT,
+};
+use crate::api::{ApiRequestSender, EventHub, WatchedPaneRead};
+use crate::ipc::WaitSignal;
 use crate::pane::OutputWaitSlot;
 
 pub(super) fn output_match_read_source(
@@ -22,21 +26,18 @@ pub(super) fn output_match_read_source(
     }
 }
 
-pub(super) fn match_output(
-    text: &str,
+pub(super) fn match_output<'a>(
+    text: &'a str,
     matcher: &crate::api::schema::OutputMatch,
     regex: Option<&Regex>,
-) -> Option<String> {
+) -> Option<&'a str> {
     match matcher {
-        crate::api::schema::OutputMatch::Substring { value } => text
-            .lines()
-            .find(|line| line.contains(value))
-            .map(|line| line.to_string()),
-        crate::api::schema::OutputMatch::Regex { .. } => regex.and_then(|re| {
-            text.lines()
-                .find(|line| re.is_match(line))
-                .map(|line| line.to_string())
-        }),
+        crate::api::schema::OutputMatch::Substring { value } => {
+            text.lines().find(|line| line.contains(value))
+        }
+        crate::api::schema::OutputMatch::Regex { .. } => {
+            regex.and_then(|re| text.lines().find(|line| re.is_match(line)))
+        }
     }
 }
 
@@ -49,7 +50,7 @@ pub(super) struct ActiveOutputMatchedSubscription {
     strip_ansi: bool,
     currently_matching: bool,
     output: OutputWaitSlot,
-    initial_read: Option<PaneReadResult>,
+    initial_read: Option<WatchedPaneRead>,
     retry_read: bool,
     request_prefix: String,
 }
@@ -133,7 +134,188 @@ pub(super) enum ActiveSubscription {
     ScrollChanged(ActiveScrollChangedSubscription),
 }
 
+/// Routes one history suffix to the connection's filters. Only matching kinds
+/// and panes get a shared handle; each filter retains its own start cursor.
+pub(super) struct SubscriptionBatch {
+    by_kind: HashMap<EventKind, Vec<usize>>,
+    pending: Vec<Vec<Arc<EventEnvelope>>>,
+    cursor: Option<u64>,
+    boundary: Option<(u64, u64)>,
+}
+
+impl SubscriptionBatch {
+    pub(super) fn new(subscriptions: &[ActiveSubscription]) -> Self {
+        let mut by_kind = HashMap::<EventKind, Vec<usize>>::new();
+        let mut cursor = None::<u64>;
+        for (index, subscription) in subscriptions.iter().enumerate() {
+            if let Some((kind, sequence)) = subscription.history_filter() {
+                by_kind.entry(kind).or_default().push(index);
+                cursor = Some(cursor.map_or(sequence, |other| other.min(sequence)));
+            }
+        }
+        Self {
+            by_kind,
+            pending: vec![Vec::new(); subscriptions.len()],
+            cursor,
+            boundary: None,
+        }
+    }
+
+    pub(super) fn has_history(&self) -> bool {
+        self.cursor.is_some()
+    }
+
+    pub(super) fn collect(&mut self, subscriptions: &[ActiveSubscription], event_hub: &EventHub) {
+        let Some(cursor) = self.cursor else {
+            return;
+        };
+        self.boundary = event_hub.with_history(cursor, |history| {
+            for (sequence, event) in history.events {
+                let Some(indices) = self.by_kind.get(&event.event) else {
+                    continue;
+                };
+                for &index in indices {
+                    let subscription = &subscriptions[index];
+                    if subscription.matches_history(history.oldest_cursor, *sequence, event) {
+                        self.pending[index].push(Arc::clone(event));
+                    }
+                }
+            }
+            self.cursor = Some(history.sequence);
+            (history.oldest_cursor, history.sequence)
+        });
+    }
+
+    pub(super) fn poll(
+        &mut self,
+        index: usize,
+        subscription: &mut ActiveSubscription,
+        api_tx: &ApiRequestSender,
+        event_hub: &EventHub,
+        sample_due: bool,
+    ) -> Result<Vec<serde_json::Value>, ErrorBody> {
+        if let Some((_, cursor)) = subscription.history_filter() {
+            let (oldest, newest) = self.boundary.ok_or_else(history_unavailable)?;
+            if cursor < oldest {
+                return Err(events_lost());
+            }
+            match subscription {
+                ActiveSubscription::Event(subscription) => subscription.last_sequence = newest,
+                ActiveSubscription::AgentStatusChanged(subscription) => {
+                    subscription.last_sequence = newest;
+                }
+                _ => {}
+            }
+        }
+
+        let events = self.pending[index].drain(..);
+        match subscription {
+            ActiveSubscription::Event(_) => events
+                .map(|event| serde_json::to_value(event.as_ref()).map_err(event_encoding_error))
+                .collect(),
+            ActiveSubscription::AgentStatusChanged(subscription) => {
+                let mut matching = events
+                    .filter_map(|event| subscription.event_from_history(&event))
+                    .map(|event| serde_json::to_value(event).map_err(event_encoding_error))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if matching.is_empty() && sample_due {
+                    // Earlier subscriptions may have made app round trips since
+                    // collect(). Replay this filter's suffix before its snapshot.
+                    let missed = event_hub
+                        .with_history(subscription.last_sequence, |history| {
+                            if subscription.last_sequence < history.oldest_cursor {
+                                return Err(events_lost());
+                            }
+                            subscription.last_sequence = history.sequence;
+                            Ok(history
+                                .events
+                                .iter()
+                                .filter(|(_, event)| subscription.is_history_target(event))
+                                .map(|(_, event)| Arc::clone(event))
+                                .collect::<Vec<_>>())
+                        })
+                        .ok_or_else(history_unavailable)??;
+                    for event in missed {
+                        if let Some(event) = subscription.event_from_history(&event) {
+                            matching
+                                .push(serde_json::to_value(event).map_err(event_encoding_error)?);
+                        }
+                    }
+                    if matching.is_empty() {
+                        if let Some(event) = subscription
+                            .poll_snapshot(api_tx, event_hub, true)
+                            .ok()
+                            .flatten()
+                        {
+                            matching
+                                .push(serde_json::to_value(event).map_err(event_encoding_error)?);
+                        }
+                    }
+                }
+                Ok(matching)
+            }
+            // Output and scroll subscriptions sample current state at their existing cadence.
+            ActiveSubscription::OutputMatched(subscription) if sample_due => Ok(subscription
+                .poll(api_tx)
+                .and_then(|event| serde_json::to_value(event).ok())
+                .into_iter()
+                .collect()),
+            ActiveSubscription::ScrollChanged(subscription) if sample_due => Ok(subscription
+                .poll(api_tx, event_hub)
+                .and_then(|event| serde_json::to_value(event).ok())
+                .into_iter()
+                .collect()),
+            _ => Ok(Vec::new()),
+        }
+    }
+}
+
 impl ActiveSubscription {
+    fn history_filter(&self) -> Option<(EventKind, u64)> {
+        match self {
+            Self::Event(subscription) => {
+                Some((subscription.event_kind, subscription.last_sequence))
+            }
+            Self::AgentStatusChanged(subscription) => Some((
+                EventKind::PaneAgentStatusChanged,
+                subscription.last_sequence,
+            )),
+            _ => None,
+        }
+    }
+
+    fn matches_history(&self, oldest: u64, sequence: u64, event: &EventEnvelope) -> bool {
+        match self {
+            Self::Event(subscription) => (oldest..sequence).contains(&subscription.last_sequence),
+            Self::AgentStatusChanged(subscription) => {
+                (oldest..sequence).contains(&subscription.last_sequence)
+                    && subscription.is_history_target(event)
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn watches_layout(&self) -> bool {
+        matches!(self, Self::ScrollChanged(_))
+    }
+
+    pub(super) fn needs_sample(&self, event_hub: &EventHub) -> bool {
+        match self {
+            Self::Event(_) => false,
+            Self::OutputMatched(subscription) => {
+                subscription.initial_read.is_some()
+                    || subscription.retry_read
+                    || subscription.output.has_changed()
+            }
+            Self::AgentStatusChanged(_) => true,
+            Self::ScrollChanged(subscription) => {
+                subscription.retry_read
+                    || subscription.output.change_pending() != Some(false)
+                    || subscription.sampled.revision != event_hub.pane_layout_revision()
+            }
+        }
+    }
+
     pub(super) fn new(
         subscription: Subscription,
         request_id: &str,
@@ -141,7 +323,10 @@ impl ActiveSubscription {
         api_tx: &ApiRequestSender,
         event_hub: &EventHub,
         event_start_sequence: u64,
+        output_signal: Option<&Arc<WaitSignal>>,
     ) -> Result<Self, ErrorResponse> {
+        let output_wait =
+            || output_signal.map_or_else(OutputWaitSlot::default, OutputWaitSlot::new);
         let event_subscription = |event_kind| {
             Self::Event(ActiveEventSubscription {
                 event_kind,
@@ -219,13 +404,13 @@ impl ActiveSubscription {
                     regex,
                     strip_ansi,
                     currently_matching: false,
-                    output: OutputWaitSlot::default(),
+                    output: output_wait(),
                     initial_read: None,
                     retry_read: false,
                     request_prefix: format!("{request_id}:sub:{index}"),
                 };
                 let probe = subscription.read("probe", api_tx)?;
-                subscription.pane_id.clone_from(&probe.pane_id);
+                subscription.pane_id.clone_from(&probe.read.pane_id);
                 subscription.initial_read = Some(probe);
                 Ok(Self::OutputMatched(subscription))
             }
@@ -264,7 +449,7 @@ impl ActiveSubscription {
                 )))
             }
             Subscription::PaneScrollChanged { pane_id } => {
-                let output = OutputWaitSlot::default();
+                let output = output_wait();
                 let revision = event_hub.pane_layout_revision();
                 let probe = scroll_watch(
                     format!("{request_id}:sub:{index}:probe"),
@@ -285,104 +470,58 @@ impl ActiveSubscription {
         }
     }
 
-    pub(super) fn poll(
+    #[cfg(test)]
+    fn poll(
         &mut self,
         api_tx: &ApiRequestSender,
         event_hub: &EventHub,
     ) -> Option<serde_json::Value> {
-        match self {
-            Self::Event(subscription) => subscription.poll(event_hub),
-            Self::OutputMatched(subscription) => {
-                serde_json::to_value(subscription.poll(api_tx)?).ok()
-            }
-            Self::AgentStatusChanged(subscription) => {
-                serde_json::to_value(subscription.poll(api_tx, event_hub)?).ok()
-            }
-            Self::ScrollChanged(subscription) => {
-                serde_json::to_value(subscription.poll(api_tx, event_hub)?).ok()
-            }
-        }
+        self.poll_batch(api_tx, event_hub, true)
+            .ok()?
+            .into_iter()
+            .next()
     }
 
-    /// `sample_due` limits app round trips to the polling cadence; retained events
-    /// are checked on every call.
+    /// Retained status changes are checked every time, with app probes on cadence.
     pub(super) fn poll_for_wait(
         &mut self,
         api_tx: &ApiRequestSender,
         event_hub: &EventHub,
         sample_due: bool,
-    ) -> Result<Option<serde_json::Value>, ErrorResponse> {
+    ) -> Result<Option<SubscriptionEventEnvelope>, ErrorResponse> {
         match self {
-            Self::AgentStatusChanged(subscription) => Ok(subscription
-                .poll_result(api_tx, event_hub, sample_due)?
-                .and_then(|event| serde_json::to_value(event).ok())),
-            _ => Ok(self.poll(api_tx, event_hub)),
+            Self::AgentStatusChanged(subscription) => {
+                subscription.poll_result(api_tx, event_hub, sample_due)
+            }
+            _ => Ok(None),
         }
     }
 
-    /// See [`Self::poll_for_wait`] for `sample_due`.
-    pub(super) fn poll_batch(
+    #[cfg(test)]
+    fn poll_batch(
         &mut self,
         api_tx: &ApiRequestSender,
         event_hub: &EventHub,
         sample_due: bool,
     ) -> Result<Vec<serde_json::Value>, ErrorBody> {
-        match self {
-            Self::Event(subscription) => {
-                let events = subscription_events_after(event_hub, subscription.last_sequence)?;
-                let mut matching = Vec::new();
-                for (sequence, event) in events {
-                    subscription.last_sequence = sequence;
-                    if event.event == subscription.event_kind {
-                        matching.push(serde_json::to_value(event).map_err(event_encoding_error)?);
-                    }
-                }
-                Ok(matching)
-            }
-            Self::AgentStatusChanged(subscription) => {
-                let events = subscription_events_after(event_hub, subscription.last_sequence)?;
-                let mut matching = Vec::new();
-                for (sequence, event) in events {
-                    subscription.last_sequence = sequence;
-                    if let Some(event) = subscription.event_from_history(event) {
-                        matching.push(serde_json::to_value(event).map_err(event_encoding_error)?);
-                    }
-                }
-                if matching.is_empty() && sample_due {
-                    if let Some(event) = subscription
-                        .poll_snapshot(api_tx, event_hub, true)
-                        .ok()
-                        .flatten()
-                    {
-                        matching.push(serde_json::to_value(event).map_err(event_encoding_error)?);
-                    }
-                }
-                Ok(matching)
-            }
-            // These subscriptions sample current state, not retained event history.
-            // Keep their existing cadence even when a lifecycle batch was nonempty.
-            Self::OutputMatched(_) | Self::ScrollChanged(_) if sample_due => {
-                Ok(self.poll(api_tx, event_hub).into_iter().collect())
-            }
-            Self::OutputMatched(_) | Self::ScrollChanged(_) => Ok(Vec::new()),
-        }
+        let mut batch = SubscriptionBatch::new(std::slice::from_ref(self));
+        batch.collect(std::slice::from_ref(self), event_hub);
+        batch.poll(0, self, api_tx, event_hub, sample_due)
     }
 }
 
-fn subscription_events_after(
-    event_hub: &EventHub,
-    sequence: u64,
-) -> Result<Vec<(u64, crate::api::schema::EventEnvelope)>, ErrorBody> {
-    event_hub.events_after_checked(sequence).map_err(|error| match error {
-        EventHistoryError::Lost => ErrorBody {
-            code: "events_lost".into(),
-            message: "event subscription fell behind retained history; resubscribe and resync with session.snapshot".into(),
-        },
-        EventHistoryError::Unavailable => ErrorBody {
-            code: "server_unavailable".into(),
-            message: "event history is unavailable".into(),
-        },
-    })
+fn history_unavailable() -> ErrorBody {
+    ErrorBody {
+        code: "server_unavailable".into(),
+        message: "event history is unavailable".into(),
+    }
+}
+
+fn events_lost() -> ErrorBody {
+    ErrorBody {
+        code: "events_lost".into(),
+        message: "event subscription fell behind retained history; resubscribe and resync with session.snapshot".into(),
+    }
 }
 
 fn event_encoding_error(error: serde_json::Error) -> ErrorBody {
@@ -392,71 +531,25 @@ fn event_encoding_error(error: serde_json::Error) -> ErrorBody {
     }
 }
 
-impl ActiveEventSubscription {
-    fn poll(&mut self, event_hub: &EventHub) -> Option<serde_json::Value> {
-        for (sequence, event) in event_hub.events_after(self.last_sequence) {
-            self.last_sequence = sequence;
-            if event.event == self.event_kind {
-                return serde_json::to_value(event).ok();
-            }
-        }
-        None
-    }
-}
-
 impl ActiveOutputMatchedSubscription {
     fn read(
         &self,
         suffix: &str,
         api_tx: &ApiRequestSender,
-    ) -> Result<PaneReadResult, ErrorResponse> {
-        let request_id = format!("{}:{suffix}", self.request_prefix);
-        let response = dispatch_to_app_with_timeout(
-            Request {
-                id: request_id.clone(),
-                method: Method::PaneRead(crate::api::schema::PaneReadParams {
-                    pane_id: self.pane_id.clone(),
-                    source: self.source,
-                    lines: self.lines,
-                    format: crate::api::schema::ReadFormat::Text,
-                    strip_ansi: self.strip_ansi,
-                    intent: crate::api::schema::ReadIntent::Watch(self.output.clone()),
-                }),
+    ) -> Result<WatchedPaneRead, ErrorResponse> {
+        dispatch_watched_read(
+            format!("{}:{suffix}", self.request_prefix),
+            PaneReadParams {
+                pane_id: self.pane_id.clone(),
+                source: self.source,
+                lines: self.lines,
+                format: crate::api::schema::ReadFormat::Text,
+                strip_ansi: self.strip_ansi,
+                intent: ReadIntent::Interactive,
             },
+            &self.output,
             api_tx,
-            Some(APP_RESPONSE_TIMEOUT),
-        );
-        let mut value: serde_json::Value =
-            serde_json::from_str(&response).map_err(|_| ErrorResponse {
-                id: request_id.clone(),
-                error: ErrorBody {
-                    code: "internal_error".into(),
-                    message: "failed to decode pane read response".into(),
-                },
-            })?;
-        if value.get("error").is_some() {
-            return Err(
-                serde_json::from_value(value).unwrap_or_else(|_| ErrorResponse {
-                    id: request_id,
-                    error: ErrorBody {
-                        code: "internal_error".into(),
-                        message: "failed to decode pane read error".into(),
-                    },
-                }),
-            );
-        }
-        let read = value
-            .get_mut("result")
-            .and_then(|result| result.get_mut("read"))
-            .map(serde_json::Value::take)
-            .unwrap_or_default();
-        serde_json::from_value(read).map_err(|_| ErrorResponse {
-            id: request_id,
-            error: ErrorBody {
-                code: "internal_error".into(),
-                message: "failed to decode pane read result".into(),
-            },
-        })
+        )
     }
 
     fn poll(&mut self, api_tx: &ApiRequestSender) -> Option<SubscriptionEventEnvelope> {
@@ -478,7 +571,7 @@ impl ActiveOutputMatchedSubscription {
             initial?
         };
 
-        let matched_line = match_output(&read.text, &self.matcher, self.regex.as_ref());
+        let matched_line = match_output(&read.snapshot.text, &self.matcher, self.regex.as_ref());
         match matched_line {
             Some(matched_line) => {
                 if self.currently_matching {
@@ -488,9 +581,9 @@ impl ActiveOutputMatchedSubscription {
                 Some(SubscriptionEventEnvelope {
                     event: SubscriptionEventKind::PaneOutputMatched,
                     data: SubscriptionEventData::PaneOutputMatched(PaneOutputMatchedEvent {
-                        pane_id: read.pane_id.clone(),
-                        matched_line,
-                        read,
+                        pane_id: read.read.pane_id.clone(),
+                        matched_line: matched_line.to_owned(),
+                        read: read.into_wire(),
                     }),
                 })
             }
@@ -503,6 +596,7 @@ impl ActiveOutputMatchedSubscription {
 }
 
 impl ActiveAgentStatusChangedSubscription {
+    #[cfg(test)]
     fn poll(
         &mut self,
         api_tx: &ApiRequestSender,
@@ -517,11 +611,21 @@ impl ActiveAgentStatusChangedSubscription {
         event_hub: &EventHub,
         sample_due: bool,
     ) -> Result<Option<SubscriptionEventEnvelope>, ErrorResponse> {
-        for (sequence, event) in event_hub.events_after(self.last_sequence) {
-            self.last_sequence = sequence;
-            if let Some(event) = self.event_from_history(event) {
-                return Ok(Some(event));
-            }
+        let event = event_hub
+            .with_history(self.last_sequence, |history| {
+                for (sequence, event) in history.events {
+                    self.last_sequence = *sequence;
+                    if self.is_history_target(event) {
+                        if let Some(event) = self.event_from_history(event) {
+                            return Some(event);
+                        }
+                    }
+                }
+                None
+            })
+            .flatten();
+        if event.is_some() {
+            return Ok(event);
         }
 
         if !sample_due {
@@ -531,14 +635,14 @@ impl ActiveAgentStatusChangedSubscription {
         self.poll_snapshot(api_tx, event_hub, false)
     }
 
-    fn event_from_history(
-        &mut self,
-        event: crate::api::schema::EventEnvelope,
-    ) -> Option<SubscriptionEventEnvelope> {
-        if event.event != EventKind::PaneAgentStatusChanged {
-            return None;
-        }
-        let crate::api::schema::EventData::PaneAgentStatusChanged {
+    fn is_history_target(&self, event: &EventEnvelope) -> bool {
+        event.event == EventKind::PaneAgentStatusChanged
+            && matches!(&event.data, EventData::PaneAgentStatusChanged { pane_id, .. }
+                if pane_id == &self.pane_id)
+    }
+
+    fn event_from_history(&mut self, event: &EventEnvelope) -> Option<SubscriptionEventEnvelope> {
+        let EventData::PaneAgentStatusChanged {
             pane_id,
             workspace_id,
             agent_status,
@@ -546,23 +650,20 @@ impl ActiveAgentStatusChangedSubscription {
             title,
             display_agent,
             state_labels,
-        } = event.data
+        } = &event.data
         else {
             return None;
         };
-        if pane_id != self.pane_id {
-            return None;
-        }
-        self.last_status = Some(agent_status);
+        self.last_status = Some(*agent_status);
         self.last_presentation = Some(PanePresentationSnapshot::from_event(
-            &title,
-            &display_agent,
-            &state_labels,
+            title,
+            display_agent,
+            state_labels,
         ));
         self.initial_event = None;
         if self
             .status_filter
-            .is_some_and(|wanted| wanted != agent_status)
+            .is_some_and(|wanted| wanted != *agent_status)
         {
             return None;
         }
@@ -570,13 +671,13 @@ impl ActiveAgentStatusChangedSubscription {
         Some(SubscriptionEventEnvelope {
             event: SubscriptionEventKind::PaneAgentStatusChanged,
             data: SubscriptionEventData::PaneAgentStatusChanged(PaneAgentStatusChangedEvent {
-                pane_id,
-                workspace_id,
-                agent_status,
-                agent,
-                title,
-                display_agent,
-                state_labels,
+                pane_id: pane_id.clone(),
+                workspace_id: workspace_id.clone(),
+                agent_status: *agent_status,
+                agent: agent.clone(),
+                title: title.clone(),
+                display_agent: display_agent.clone(),
+                state_labels: state_labels.clone(),
             }),
         })
     }
@@ -803,8 +904,8 @@ mod tests {
 
     use super::*;
     use crate::api::schema::{
-        AgentStatus, EventData, EventEnvelope, EventKind, OutputMatch, PaneInfo, ReadIntent,
-        ReadSource, ResponseResult, SuccessResponse,
+        AgentStatus, EventData, EventEnvelope, EventKind, OutputMatch, PaneInfo, PaneReadResult,
+        ReadIntent, ReadSource, ResponseResult, SuccessResponse,
     };
     use crate::api::ApiRequestMessage;
     use crate::pane::{PaneRuntime, TestOutputWatch};
@@ -890,37 +991,29 @@ mod tests {
                                 let Method::PaneRead(params) = message.request.method else {
                                     panic!("expected pane read");
                                 };
+                                let ReadIntent::Watch(slot, reply) = params.intent else {
+                                    panic!("expected a watched read");
+                                };
                                 let response = if let Some(pane) = &pane {
-                                    let ReadIntent::Watch(slot) = params.intent else {
-                                        panic!("expected a watched read");
-                                    };
                                     pane.arm_output_wait(&slot);
-                                    serde_json::to_string(&SuccessResponse {
-                                        id: message.request.id,
-                                        result: ResponseResult::PaneRead {
-                                            read: PaneReadResult {
-                                                pane_id: params.pane_id,
-                                                workspace_id: "workspace_1".into(),
-                                                tab_id: tab_id.into(),
-                                                source: params.source,
-                                                format: params.format,
-                                                text: pane.visible_text(),
-                                                revision: 0,
-                                                truncated: false,
-                                            },
-                                        },
+                                    reply.complete_test(PaneReadResult {
+                                        pane_id: params.pane_id,
+                                        workspace_id: "workspace_1".into(),
+                                        tab_id: tab_id.into(),
+                                        source: params.source,
+                                        format: params.format,
+                                        text: pane.visible_text(),
+                                        revision: 0,
+                                        truncated: false,
                                     })
                                 } else {
-                                    serde_json::to_string(&ErrorResponse {
-                                        id: message.request.id,
-                                        error: ErrorBody {
-                                            code: "pane_not_found".into(),
-                                            message: "pane_1 not found".into(),
-                                        },
-                                    })
+                                    reply.complete(Err(ErrorBody {
+                                        code: "pane_not_found".into(),
+                                        message: "pane_1 not found".into(),
+                                    }))
                                 };
                                 app_reads.fetch_add(1, Ordering::Relaxed);
-                                message.respond_to.send(response.unwrap()).unwrap();
+                                message.respond_to.send(response).unwrap();
                             }
                             else => break,
                         }
@@ -945,6 +1038,7 @@ mod tests {
                 &api_tx,
                 &event_hub,
                 event_hub.current_sequence(),
+                None,
             )
         };
         let mut subscription = subscribe().unwrap();
@@ -1038,27 +1132,21 @@ mod tests {
                     let Method::PaneRead(params) = message.request.method else {
                         panic!("expected pane read");
                     };
-                    let ReadIntent::Watch(slot) = params.intent else {
+                    let ReadIntent::Watch(slot, reply) = params.intent else {
                         panic!("expected a watched read");
                     };
                     app_watch.arm(&slot);
                     let response = if let Some(text) = text {
-                        serde_json::to_string(&SuccessResponse {
-                            id: message.request.id,
-                            result: ResponseResult::PaneRead {
-                                read: PaneReadResult {
-                                    pane_id: params.pane_id,
-                                    workspace_id: "workspace_1".into(),
-                                    tab_id: "tab_1".into(),
-                                    source: params.source,
-                                    format: params.format,
-                                    text: text.into(),
-                                    revision: 0,
-                                    truncated: false,
-                                },
-                            },
+                        reply.complete_test(PaneReadResult {
+                            pane_id: params.pane_id,
+                            workspace_id: "workspace_1".into(),
+                            tab_id: "tab_1".into(),
+                            source: params.source,
+                            format: params.format,
+                            text: text.into(),
+                            revision: 0,
+                            truncated: false,
                         })
-                        .unwrap()
                     } else if let Some(response) = malformed_response {
                         response.to_owned()
                     } else {
@@ -1085,6 +1173,7 @@ mod tests {
                 &api_tx,
                 &event_hub,
                 event_hub.current_sequence(),
+                None,
             )
             .unwrap();
             let mut poll = |due| subscription.poll_batch(&api_tx, &event_hub, due).unwrap();
@@ -1115,6 +1204,7 @@ mod tests {
             &api_tx,
             &event_hub,
             event_start_sequence,
+            None,
         )
         .expect("workspace focus subscription");
 
@@ -1140,6 +1230,7 @@ mod tests {
             &api_tx,
             &event_hub,
             event_hub.current_sequence(),
+            None,
         )
         .expect("workspace metadata subscription");
 
@@ -1166,6 +1257,7 @@ mod tests {
             &api_tx,
             &event_hub,
             start,
+            None,
         )
         .unwrap();
         event_hub.push(presentation_event(None));
@@ -1182,6 +1274,115 @@ mod tests {
             panic!("expected lifecycle subscription");
         };
         assert_eq!(subscription.last_sequence, event_hub.current_sequence());
+    }
+
+    #[test]
+    fn connection_batch_matches_individual_filters_with_distinct_start_cursors() {
+        let hub = EventHub::default();
+        let (api_tx, _api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let start = hub.current_sequence();
+        hub.push(workspace_focused_event("setup"));
+        let later = hub.current_sequence();
+        let event_filter = |last_sequence| {
+            ActiveSubscription::Event(ActiveEventSubscription {
+                event_kind: EventKind::WorkspaceFocused,
+                last_sequence,
+            })
+        };
+        let status_filter = || {
+            ActiveSubscription::AgentStatusChanged(Box::new(ActiveAgentStatusChangedSubscription {
+                pane_id: "pane_1".into(),
+                status_filter: None,
+                last_status: None,
+                last_presentation: None,
+                last_sequence: later,
+                initial_event: None,
+                sampled: SnapshotRevision::new(0),
+                request_prefix: "test".into(),
+            }))
+        };
+        let mut unrelated = presentation_event(Some("not for this pane"));
+        if let EventData::PaneAgentStatusChanged { pane_id, .. } = &mut unrelated.data {
+            *pane_id = "pane_2".into();
+        }
+        hub.push(unrelated);
+        hub.push(presentation_event(Some("momentary")));
+        hub.push(workspace_focused_event("live"));
+        hub.push(presentation_event(None));
+        let make_filters = || [event_filter(start), status_filter(), event_filter(later)];
+        let mut subscriptions = make_filters();
+        let mut batch = SubscriptionBatch::new(&subscriptions);
+        batch.collect(&subscriptions, &hub);
+        let results: Vec<_> = subscriptions
+            .iter_mut()
+            .enumerate()
+            .map(|(index, filter)| batch.poll(index, filter, &api_tx, &hub, false).unwrap())
+            .collect();
+        let individual: Vec<_> = make_filters()
+            .into_iter()
+            .map(|mut filter| filter.poll_batch(&api_tx, &hub, false).unwrap())
+            .collect();
+        assert_eq!(results, individual);
+        assert_eq!(results[0][0]["data"]["workspace_id"], "setup");
+        assert_eq!(results[0][1]["data"]["workspace_id"], "live");
+        assert_eq!(results[1].len(), 2);
+        assert_eq!(results[1][0]["data"]["title"], "momentary");
+        assert!(results[1][1]["data"]["title"].is_null());
+        assert_eq!(results[2].len(), 1);
+        assert_eq!(results[2][0]["data"]["workspace_id"], "live");
+    }
+
+    #[test]
+    fn agent_status_batch_catches_up_between_collection_and_sampling() {
+        for matching_mid_pass in [false, true] {
+            let hub = EventHub::default();
+            let mut subscriptions = [ActiveSubscription::AgentStatusChanged(Box::new(
+                ActiveAgentStatusChangedSubscription {
+                    pane_id: "pane_1".into(),
+                    status_filter: Some(AgentStatus::Working),
+                    last_status: Some(AgentStatus::Working),
+                    last_presentation: None,
+                    last_sequence: hub.current_sequence(),
+                    initial_event: Some(PaneAgentStatusChangedEvent {
+                        pane_id: "pane_1".into(),
+                        workspace_id: "workspace_1".into(),
+                        agent_status: AgentStatus::Working,
+                        agent: Some("pi".into()),
+                        title: Some("initial".into()),
+                        display_agent: None,
+                        state_labels: HashMap::new(),
+                    }),
+                    sampled: SnapshotRevision::new(hub.pane_status_revision()),
+                    request_prefix: "batch".into(),
+                },
+            ))];
+            let (api_tx, _api_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut batch = SubscriptionBatch::new(&subscriptions);
+            batch.collect(&subscriptions, &hub);
+            // Simulate an event published by an earlier subscription's app request.
+            hub.push(workspace_focused_event("during pass"));
+            if matching_mid_pass {
+                hub.push(presentation_event(Some("transition")));
+            }
+            let events = batch
+                .poll(0, &mut subscriptions[0], &api_tx, &hub, true)
+                .unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(
+                events[0]["data"]["title"],
+                if matching_mid_pass {
+                    "transition"
+                } else {
+                    "initial"
+                }
+            );
+
+            batch.collect(&subscriptions, &hub);
+            assert!(batch
+                .poll(0, &mut subscriptions[0], &api_tx, &hub, false)
+                .unwrap()
+                .is_empty());
+        }
     }
 
     #[test]
@@ -1292,6 +1493,7 @@ mod tests {
             &api_tx,
             &hub,
             hub.current_sequence(),
+            None,
         )
         .unwrap();
         let poll = |subscription: &mut ActiveSubscription, sample_due| {
@@ -1357,6 +1559,7 @@ mod tests {
             &api_tx,
             &hub,
             hub.current_sequence(),
+            None,
         )
         .unwrap();
         let poll = |subscription: &mut ActiveSubscription| {

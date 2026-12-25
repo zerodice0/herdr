@@ -67,8 +67,11 @@ impl App {
         cache_updates: Vec<(std::path::PathBuf, crate::workspace::GitStatusCacheEntry)>,
     ) -> bool {
         self.git_refresh_in_flight = false;
-        for (key, entry) in cache_updates {
-            self.git_status_cache.insert(key, entry);
+        if self.state.workspaces.is_empty() {
+            self.git_status_cache.clear();
+            self.git_packed_refs_cache = None;
+        } else {
+            self.git_status_cache = cache_updates.into_iter().collect();
         }
         if self.git_refresh_due_after_in_flight {
             self.mark_git_status_refresh_due(Instant::now());

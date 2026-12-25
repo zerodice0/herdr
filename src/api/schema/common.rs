@@ -104,7 +104,7 @@ pub enum SplitDirection {
     Down,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadSource {
     Visible,
@@ -126,13 +126,13 @@ pub(crate) enum ReadIntent {
     #[default]
     Interactive,
     /// A passive read that arms the caller's output watch before taking the snapshot.
-    Watch(crate::pane::OutputWaitSlot),
+    Watch(crate::pane::OutputWaitSlot, crate::api::WatchReadReply),
     /// The scroll subscriber needs pane metadata, not a formatted terminal read.
     ScrollWatch(crate::pane::OutputWaitSlot),
 }
 
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema, Default,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum ReadFormat {

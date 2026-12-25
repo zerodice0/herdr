@@ -3,6 +3,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::platform::FileStamp;
+
 use super::discovery::{canonicalize_best_effort_path, GitWorktreeInfo};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,23 +15,24 @@ pub(super) struct BranchConfig {
     remote_urls: Vec<(String, String)>,
 }
 
-type FileStamp = Option<(Option<SystemTime>, u64)>;
-pub(super) type FileDep = (PathBuf, FileStamp, bool, Option<PathBuf>);
+pub(super) type FileDep = (PathBuf, Option<FileStamp>, bool, Option<PathBuf>);
 
 pub(super) fn stamp(path: PathBuf, target: Option<PathBuf>) -> FileDep {
-    let meta = std::fs::metadata(&path);
-    let reusable = meta.is_ok() || matches!(&meta, Err(e) if e.kind() == ErrorKind::NotFound);
-    let stamp = meta.ok().map(|m| (m.modified().ok(), m.len()));
-    (path, stamp, reusable, target)
+    let stamp = FileStamp::of(&path);
+    let reusable = stamp.is_ok() || matches!(&stamp, Err(e) if e.kind() == ErrorKind::NotFound);
+    (path, stamp.ok(), reusable, target)
 }
 
 pub(super) fn deps_current(deps: &[FileDep]) -> bool {
-    deps.iter().all(|dep| {
-        let target = dep
-            .3
-            .as_ref()
-            .map(|_| canonicalize_best_effort_path(&dep.0));
-        dep.2 && stamp(dep.0.clone(), target) == *dep
+    deps.iter().all(|(path, old, reusable, target)| {
+        *reusable
+            && target
+                .as_ref()
+                .is_none_or(|target| canonicalize_best_effort_path(path) == *target)
+            && match FileStamp::of(path) {
+                Ok(current) => old.as_ref() == Some(&current),
+                Err(error) => old.is_none() && error.kind() == ErrorKind::NotFound,
+            }
     })
 }
 
@@ -53,6 +56,10 @@ impl ConfigReader {
             .entry(path.clone())
             .or_insert_with(|| {
                 let mut dep = stamp(path.clone(), None);
+                dep.2 &= dep
+                    .1
+                    .as_ref()
+                    .is_none_or(|stamp| stamp.is_file && stamp.is_settled(SystemTime::now()));
                 let r = std::fs::read_to_string(&path);
                 dep.2 &= r.is_ok() || matches!(&r, Err(e) if e.kind() == ErrorKind::NotFound);
                 deps.push(dep);

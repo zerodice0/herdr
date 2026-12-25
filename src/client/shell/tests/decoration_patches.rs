@@ -281,7 +281,7 @@ impl OverlayScript {
         self.input(|| RawInputEvent::Key(crate::input::TerminalKey::new(key, modifiers)))
     }
 
-    fn check_patch(&mut self, outcome: ClientShellInput) {
+    fn check_patch(&mut self, outcome: ClientShellInput) -> FrameData {
         assert!(
             outcome.overlay_only,
             "input was not routed to the overlay patch"
@@ -304,6 +304,7 @@ impl OverlayScript {
             .commit_patch(&patch.rows, patch.cursor, encoded));
         assert!(self.presented.is_current(&full.frame));
         self.assert_hits();
+        full.frame
     }
 }
 
@@ -854,7 +855,7 @@ fn output_on_an_undecorated_row_beside_a_selection_matches_full_composition() {
 }
 
 #[test]
-fn overlay_uses_full_composition_when_link_interner_or_chrome_can_change() {
+fn overlay_uses_full_composition_when_chrome_can_change() {
     let mut state = overlay_shell();
     state.open_navigator_overlay();
     state.compose(OVERLAY_SIZE.0, OVERLAY_SIZE.1).unwrap();
@@ -864,19 +865,74 @@ fn overlay_uses_full_composition_when_link_interner_or_chrome_can_change() {
     assert!(state
         .overlay_patch(OVERLAY_SIZE.0, OVERLAY_SIZE.1)
         .is_none());
-    state.config_diagnostic = None;
+}
 
-    let mut surface = state.pane_surface.clone().unwrap();
-    surface.frame.hyperlinks.push("https://example.com/".into());
-    surface.frame.cells[0].hyperlink = Some(0);
-    state.set_pane_surface(surface);
-    let frame = state.compose(OVERLAY_SIZE.0, OVERLAY_SIZE.1).unwrap().frame;
-    assert_eq!(frame.hyperlinks, vec!["https://example.com/".to_owned()]);
-    let outcome = state.handle_input_bytes(b"j");
-    assert!(outcome.repaint && !outcome.overlay_only);
-    assert!(state
+#[test]
+fn navigator_edit_patches_preserve_links_inside_and_outside_the_overlay() {
+    const PANE_LINK: &str = "https://example.test/pane";
+    const SEARCH_LINK: &str = "https://example.test/search";
+
+    let mut script = OverlayScript::new();
+    for state in [&mut script.patch, &mut script.full] {
+        state.open_navigator_overlay();
+    }
+    script.full();
+    let left = script.patch.hits.navigator_popup.x;
+    let search = script.patch.hits.navigator_search;
+    let outside = (left - 1, search.y);
+    let inside = (search.x + 3, search.y);
+    for state in [&mut script.patch, &mut script.full] {
+        let pane = state.layout(OVERLAY_SIZE.0, OVERLAY_SIZE.1).pane_surface;
+        let mut surface = state.pane_surface.clone().unwrap();
+        surface.frame.hyperlinks = vec![PANE_LINK.into(), SEARCH_LINK.into()];
+        let index = |(x, y): (u16, u16)| {
+            usize::from(y - pane.y) * usize::from(surface.frame.width) + usize::from(x - pane.x)
+        };
+        let edge = index(outside);
+        let edit = index(inside);
+        surface.frame.cells[edge - 1].symbol = " ".into();
+        surface.frame.cells[edge].symbol = "界".into();
+        surface.frame.cells[edge].hyperlink = Some(0);
+        surface.frame.cells[edge + 1].symbol = "".into();
+        surface.frame.cells[edit].symbol = "x".into();
+        surface.frame.cells[edit].hyperlink = Some(1);
+        state.set_pane_surface(surface);
+    }
+    script.full();
+
+    let link_at = |frame: &FrameData, (x, y): (u16, u16)| {
+        let index = usize::from(y) * usize::from(frame.width) + usize::from(x);
+        frame.cells[index]
+            .hyperlink
+            .map(|id| frame.hyperlinks[id as usize].clone())
+    };
+    for (key, expected) in [
+        (KeyCode::Char('/'), None),
+        (KeyCode::Char('x'), Some(SEARCH_LINK)),
+        (KeyCode::Backspace, None),
+        (KeyCode::Esc, None),
+    ] {
+        let outcome = script.key(key, KeyModifiers::NONE);
+        let frame = script.check_patch(outcome);
+        assert_eq!(link_at(&frame, outside).as_deref(), Some(PANE_LINK));
+        assert_eq!(link_at(&frame, inside).as_deref(), expected);
+    }
+
+    let outcome = script.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(!outcome.overlay_only);
+    assert!(script
+        .patch
         .overlay_patch(OVERLAY_SIZE.0, OVERLAY_SIZE.1)
         .is_none());
+    let closed = script
+        .full
+        .compose(OVERLAY_SIZE.0, OVERLAY_SIZE.1)
+        .unwrap()
+        .frame;
+    assert_eq!(link_at(&closed, inside).as_deref(), Some(SEARCH_LINK));
+    let output = script.presented.encode(&closed, false);
+    assert!(String::from_utf8_lossy(&output.bytes).contains(SEARCH_LINK));
+    script.full();
 }
 
 #[test]

@@ -137,10 +137,11 @@ fn assert_graphics_cover(state: &mut ClientShellState, covered: Rect, cols: u16,
 }
 
 #[test]
-fn shrinking_settings_patch_unmasks_images_and_restores_dimmed_cells() {
+fn shrinking_settings_patch_unmasks_images_and_restores_dimmed_links() {
     use crate::api::schema::{IntegrationInfo, IntegrationState, IntegrationTarget};
 
     const SIZE: (u16, u16) = (106, 40);
+    const LINK: &str = "https://example.test/hidden";
     let make_state = || {
         let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
         state.set_snapshot(Box::new(snapshot()));
@@ -166,12 +167,24 @@ fn shrinking_settings_patch_unmasks_images_and_restores_dimmed_cells() {
             layout.pane_surface.width,
             layout.pane_surface.height,
         ));
-        for y in 0..buffer.area.height {
-            buffer.set_string(0, y, "한글 ".repeat(15), Style::default());
-        }
-        surface.frame = FrameData::from_ratatui_buffer(&buffer, surface.frame.cursor.take());
         // The integration list covers this row; the shallower toast settings do not.
         let point = (52, 6);
+        let x = point.0 - 1 - layout.pane_surface.x;
+        let y = point.1 - layout.pane_surface.y;
+        for row in (0..buffer.area.height).filter(|&row| row != y) {
+            buffer.set_string(0, row, "한글 ".repeat(15), Style::default());
+        }
+        let style = Style::default()
+            .fg(ratatui::style::Color::Yellow)
+            .add_modifier(Modifier::ITALIC);
+        buffer.set_string(x, y, "界z", style);
+        surface.frame = FrameData::from_ratatui_buffer(&buffer, surface.frame.cursor.take());
+        // Model a pane table with more entries than fit on the composed screen.
+        let unused = usize::from(SIZE.0) * usize::from(SIZE.1);
+        surface.frame.hyperlinks.resize(unused, String::new());
+        surface.frame.hyperlinks.push(LINK.into());
+        surface.frame.cells[usize::from(y) * usize::from(buffer.area.width) + usize::from(x)]
+            .hyperlink = Some(unused as u32);
         add_main_image(&mut surface, layout, point, 7);
         state.set_pane_surface(surface);
         (state, point)
@@ -182,6 +195,9 @@ fn shrinking_settings_patch_unmasks_images_and_restores_dimmed_cells() {
     let baseline = fast.compose(SIZE.0, SIZE.1).unwrap();
     let reference = full.compose(SIZE.0, SIZE.1).unwrap();
     assert_eq!(baseline.frame, reference.frame);
+    let linked_index = usize::from(point.1) * usize::from(SIZE.0) + usize::from(point.0 - 1);
+    assert_eq!(baseline.frame.hyperlinks, [LINK]);
+    assert_eq!(baseline.frame.cells[linked_index].hyperlink, None);
     assert!(!is_placed(&baseline.graphics.into_inline_bytes(), point));
     let taller = fast.hits.settings_popup.height;
     for state in [&mut fast, &mut full] {
@@ -198,10 +214,20 @@ fn shrinking_settings_patch_unmasks_images_and_restores_dimmed_cells() {
     assert!(fast.hits.settings_popup.height < taller);
     assert_eq!(fast.hits.settings_popup, full.hits.settings_popup);
     assert_eq!(fast.hits.settings_choices, full.hits.settings_choices);
-    assert_eq!(
-        apply_composed_surface_patch(&baseline.frame, patch).unwrap(),
-        expected.frame
-    );
+    let mut encoder = crate::protocol::render_ansi::BlitEncoder::new();
+    let encoded = encoder.encode(&baseline.frame, false);
+    encoder.commit(baseline.frame, encoded);
+    let encoded = encoder
+        .encode_patch(&patch.rows, patch.cursor.clone(), false)
+        .unwrap();
+    assert_eq!(encoded.bytes, encoder.encode(&expected.frame, false).bytes);
+    assert!(String::from_utf8_lossy(&encoded.bytes).contains(LINK));
+    assert!(encoder.commit_patch(&patch.rows, patch.cursor, encoded));
+    assert!(encoder.is_current(&expected.frame));
+    let restored = &expected.frame.cells[linked_index];
+    assert_eq!(restored.symbol.as_str(), "界");
+    assert_eq!(restored.hyperlink, Some(0));
+    assert_eq!(restored.modifier, (Modifier::DIM | Modifier::ITALIC).bits());
     let graphics = fast.retained_graphics_output().into_inline_bytes();
     assert!(is_placed(&graphics, point));
     assert_eq!(graphics, expected.graphics.into_inline_bytes());

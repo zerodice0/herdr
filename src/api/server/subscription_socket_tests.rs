@@ -218,14 +218,14 @@ fn arm_read_watch(request: &ApiRequestMessage, watch: &TestOutputWatch) {
     let Method::PaneRead(params) = &request.request.method else {
         panic!("expected pane read");
     };
-    let ReadIntent::Watch(slot) = &params.intent else {
+    let ReadIntent::Watch(slot, _) = &params.intent else {
         panic!("expected a watched read");
     };
     watch.arm(slot);
 }
 
 fn reply_to_probe(request: ApiRequestMessage) {
-    let result = match request.request.method {
+    let result = match &request.request.method {
         Method::PaneGet(_) => ResponseResult::PaneInfo {
             pane: PaneInfo {
                 pane_id: "pane_1".into(),
@@ -250,19 +250,26 @@ fn reply_to_probe(request: ApiRequestMessage) {
                 revision: 0,
             },
         },
-        Method::PaneRead(_) => ResponseResult::PaneRead {
-            read: PaneReadResult {
-                pane_id: "pane_1".into(),
-                workspace_id: "workspace_1".into(),
-                tab_id: "tab_1".into(),
-                source: ReadSource::RecentUnwrapped,
-                format: ReadFormat::Text,
-                text: String::new(),
-                revision: 0,
-                truncated: false,
-            },
-        },
-        ref other => panic!("unexpected subscription probe: {other:?}"),
+        Method::PaneRead(params) => {
+            let ReadIntent::Watch(_, reply) = &params.intent else {
+                panic!("expected a watched read");
+            };
+            request
+                .respond_to
+                .send(reply.complete_test(PaneReadResult {
+                    pane_id: "pane_1".into(),
+                    workspace_id: "workspace_1".into(),
+                    tab_id: "tab_1".into(),
+                    source: ReadSource::RecentUnwrapped,
+                    format: ReadFormat::Text,
+                    text: String::new(),
+                    revision: 0,
+                    truncated: false,
+                }))
+                .unwrap();
+            return;
+        }
+        other => panic!("unexpected subscription probe: {other:?}"),
     };
     reply(request, result);
 }

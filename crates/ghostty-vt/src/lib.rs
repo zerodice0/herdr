@@ -18,7 +18,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::mem;
-use std::ops::RangeInclusive;
+use std::ops::{ControlFlow, Range, RangeInclusive};
 use std::os::raw::c_char;
 use std::ptr;
 use std::slice;
@@ -500,6 +500,60 @@ impl ScreenTextCells<'_> {
     }
 }
 
+pub struct ScreenRowView<'a> {
+    grid_ref: ffi::GhosttyGridRef,
+    cells: &'a [ffi::GhosttyCell],
+    pub soft_wrapped: bool,
+}
+
+impl ScreenRowView<'_> {
+    #[inline]
+    pub fn cols(&self) -> u16 {
+        self.cells.len() as u16
+    }
+
+    #[inline]
+    pub fn cell(&self, col: u16) -> RawRenderCell {
+        RawRenderCell(self.cells[usize::from(col)])
+    }
+
+    #[inline]
+    pub fn cells(
+        &self,
+        cols: Range<u16>,
+    ) -> impl DoubleEndedIterator<Item = (u16, RawRenderCell)> + '_ {
+        let raw = &self.cells[usize::from(cols.start)..usize::from(cols.end)];
+        cols.zip(raw.iter().copied().map(RawRenderCell))
+    }
+
+    /// Empty cells and Kitty placeholders represent whitespace in copied text.
+    pub fn is_text_blank(&self) -> Result<bool, Error> {
+        let mut grid_ref = self.grid_ref;
+        let mut graphemes = Vec::new();
+        for (col, cell) in self.cells(0..self.cols()) {
+            let codepoint = cell.codepoint();
+            if codepoint == 0 || codepoint == KITTY_UNICODE_PLACEHOLDER {
+                continue;
+            }
+            if !char::from_u32(codepoint).is_some_and(char::is_whitespace) {
+                return Ok(false);
+            }
+            // Only a cluster with a whitespace base can change the result.
+            if cell.has_grapheme() {
+                grid_ref.x = col;
+                grid_ref_graphemes_into(&grid_ref, &mut graphemes)?;
+                if graphemes
+                    .iter()
+                    .any(|&cp| !char::from_u32(cp).is_some_and(char::is_whitespace))
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
 impl CellWide {
     fn from_raw(value: ffi::GhosttyCellWide) -> Self {
         match value {
@@ -872,6 +926,7 @@ pub struct Terminal {
     search_anchor: ffi::GhosttyTrackedGridRef,
     callback_state: Box<TerminalCallbackState>,
     kitty_fingerprints: Mutex<HashMap<u32, KittyImageFingerprintEntry>>,
+    kitty_fingerprint_generation: Cell<Option<u64>>,
     kitty_empty_generation: Cell<Option<u64>>,
     kitty_png_forwarding: bool,
 }
@@ -899,6 +954,7 @@ impl Terminal {
                 ..Default::default()
             }),
             kitty_fingerprints: Mutex::new(HashMap::new()),
+            kitty_fingerprint_generation: Cell::new(None),
             kitty_empty_generation: Cell::new(None),
             kitty_png_forwarding: false,
         };
@@ -1431,6 +1487,78 @@ impl Terminal {
             },
         )?;
         Ok(rows)
+    }
+
+    /// Walk screen rows between two inclusive bounds, in either direction.
+    /// Each row is borrowed only for its callback; `Break` stops the scan.
+    pub fn visit_screen_row_views(
+        &mut self,
+        mut row: u32,
+        last: u32,
+        mut visit: impl FnMut(u32, ScreenRowView<'_>) -> Result<ControlFlow<()>, Error>,
+    ) -> Result<(), Error> {
+        let active_start = self.scrollback_rows()?;
+        let cols = self.cols()?;
+        let last_col = cols - 1;
+        let (mut grid_ref, mut offset) = match (row as usize).checked_sub(active_start) {
+            Some(active_row) => (
+                self.grid_ref(active_grid_point(last_col, active_row as u32))?,
+                0,
+            ),
+            None => {
+                // Resolve the starting row from the nearer end of history.
+                let from_active = active_start - row as usize;
+                match i32::try_from(from_active) {
+                    Ok(distance) if from_active <= row as usize => {
+                        (self.grid_ref(active_grid_point(last_col, 0))?, -distance)
+                    }
+                    _ => (self.grid_ref(ghostty_screen_point(last_col, row))?, 0),
+                }
+            }
+        };
+        let direction = if row <= last { 1 } else { -1 };
+        loop {
+            let mut cells = ptr::null();
+            let mut page_cols = 0;
+            let mut soft_wrapped = false;
+            // SAFETY: self owns the page list exclusively; all outputs are
+            // live and the ref was resolved against this same page list.
+            unsafe {
+                ffi::ghostty_grid_ref_row_view(
+                    &mut grid_ref,
+                    offset,
+                    &mut cells,
+                    &mut page_cols,
+                    &mut soft_wrapped,
+                )
+                .into_result()?;
+            }
+            if page_cols < cols {
+                return Err(Error(ffi::GhosttyResult_GHOSTTY_INVALID_VALUE));
+            }
+            // SAFETY: the native view supplied at least cols valid cells, and
+            // the slice cannot escape the callback or overlap a mutation.
+            let cells = unsafe { slice::from_raw_parts(cells, usize::from(cols)) };
+            if visit(
+                row,
+                ScreenRowView {
+                    grid_ref,
+                    cells,
+                    soft_wrapped,
+                },
+            )?
+            .is_break()
+                || row == last
+            {
+                return Ok(());
+            }
+            offset = direction;
+            if direction > 0 {
+                row += 1;
+            } else {
+                row -= 1;
+            }
+        }
     }
 
     /// Walk a range in page order, borrowing cell text until each callback returns.
@@ -2090,34 +2218,51 @@ impl Terminal {
         unsafe {
             ffi::ghostty_kitty_graphics_placement_iterator_new(ptr::null(), &mut iterator)
                 .into_result()?;
-            ffi::ghostty_kitty_graphics_get(
-                graphics,
-                ffi::GhosttyKittyGraphicsData_GHOSTTY_KITTY_GRAPHICS_DATA_PLACEMENT_ITERATOR,
-                (&mut iterator as *mut ffi::GhosttyKittyGraphicsPlacementIterator).cast(),
-            )
-            .into_result()?;
         }
         let _guard = KittyPlacementIteratorGuard { raw: iterator };
+        let result =
+            unsafe { ffi::ghostty_kitty_graphics_placement_iterator_render(iterator, self.raw) };
+        if result == ffi::GhosttyResult_GHOSTTY_NO_VALUE {
+            self.kitty_empty_generation.set(Some(generation));
+            self.prune_kitty_fingerprints(graphics, generation);
+            return Ok(Vec::new());
+        }
+        result.into_result()?;
 
         let mut placements = Vec::new();
-        let mut storage_has_placements = false;
+        let mut virtual_specs = Vec::new();
         while unsafe { ffi::ghostty_kitty_graphics_placement_next(iterator) } {
-            storage_has_placements = true;
-            if let Some(placement) =
+            if kitty_placement_bool(iterator, KITTY_PLACEMENT_DATA_IS_VIRTUAL)? {
+                virtual_specs.push(KittyVirtualPlacementSpec {
+                    image_id: kitty_placement_u32(
+                        iterator,
+                        ffi::GhosttyKittyGraphicsPlacementData_GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IMAGE_ID,
+                    )?,
+                    placement_id: kitty_placement_u32(
+                        iterator,
+                        ffi::GhosttyKittyGraphicsPlacementData_GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_PLACEMENT_ID,
+                    )?,
+                    columns: kitty_placement_u32(iterator, KITTY_PLACEMENT_DATA_COLUMNS)?,
+                    rows: kitty_placement_u32(iterator, KITTY_PLACEMENT_DATA_ROWS)?,
+                    z: kitty_placement_i32(
+                        iterator,
+                        ffi::GhosttyKittyGraphicsPlacementData_GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Z,
+                    )?,
+                });
+            } else if let Some(placement) =
                 self.kitty_image_placement(graphics, iterator, &mut needs_data)?
             {
                 placements.push(placement);
             }
         }
-        if !storage_has_placements {
-            self.kitty_empty_generation.set(Some(generation));
-            self.prune_kitty_fingerprints(graphics);
-            return Ok(Vec::new());
-        }
 
-        placements.extend(self.kitty_virtual_image_placements(graphics, &mut needs_data)?);
+        placements.extend(self.kitty_virtual_image_placements(
+            graphics,
+            &virtual_specs,
+            &mut needs_data,
+        )?);
         placements.sort_by_key(|placement| placement.z);
-        self.prune_kitty_fingerprints(graphics);
+        self.prune_kitty_fingerprints(graphics, generation);
         Ok(placements)
     }
 
@@ -2164,11 +2309,16 @@ impl Terminal {
 
     /// Keeps fingerprints for hidden images so scrolling them back into view
     /// does not re-hash their pixels; generation checks catch replacements.
-    fn prune_kitty_fingerprints(&self, graphics: ffi::GhosttyKittyGraphics) {
+    fn prune_kitty_fingerprints(&self, graphics: ffi::GhosttyKittyGraphics, generation: u64) {
+        // Geometry-only changes cannot remove any images from storage.
+        if self.kitty_fingerprint_generation.get() == Some(generation) {
+            return;
+        }
         if let Ok(mut cache) = self.kitty_fingerprints.lock() {
             cache.retain(|image_id, _| {
                 !unsafe { ffi::ghostty_kitty_graphics_image(graphics, *image_id) }.is_null()
             });
+            self.kitty_fingerprint_generation.set(Some(generation));
         }
     }
 
@@ -2244,9 +2394,6 @@ impl Terminal {
             iterator,
             ffi::GhosttyKittyGraphicsPlacementData_GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IMAGE_ID,
         )?;
-        if kitty_placement_bool(iterator, KITTY_PLACEMENT_DATA_IS_VIRTUAL)? {
-            return Ok(None);
-        }
         let image = unsafe { ffi::ghostty_kitty_graphics_image(graphics, image_id) };
         if image.is_null() {
             return Ok(None);
@@ -2264,9 +2411,6 @@ impl Terminal {
                 &mut raw_info,
             )
             .into_result()?;
-        }
-        if !raw_info.viewport_visible {
-            return Ok(None);
         }
 
         let image_width = kitty_image_u32(
@@ -2345,12 +2489,12 @@ impl Terminal {
     fn kitty_virtual_image_placements<F>(
         &self,
         graphics: ffi::GhosttyKittyGraphics,
+        specs: &[KittyVirtualPlacementSpec],
         needs_data: &mut F,
     ) -> Result<Vec<KittyImagePlacement>, Error>
     where
         F: FnMut(KittyImageDescriptor) -> bool,
     {
-        let specs = kitty_virtual_placement_specs(graphics)?;
         if specs.is_empty() {
             return Ok(Vec::new());
         }
@@ -2390,7 +2534,7 @@ impl Terminal {
         let mut placements = Vec::new();
         for run in runs {
             let image_id = run.image_id();
-            let Some(spec) = find_virtual_placement_spec(&specs, image_id, run.placement_id())
+            let Some(spec) = find_virtual_placement_spec(specs, image_id, run.placement_id())
             else {
                 continue;
             };
@@ -2696,47 +2840,6 @@ fn kitty_placement_bool(
             .into_result()?;
     }
     Ok(out)
-}
-
-fn kitty_virtual_placement_specs(
-    graphics: ffi::GhosttyKittyGraphics,
-) -> Result<Vec<KittyVirtualPlacementSpec>, Error> {
-    let mut iterator: ffi::GhosttyKittyGraphicsPlacementIterator = ptr::null_mut();
-    unsafe {
-        ffi::ghostty_kitty_graphics_placement_iterator_new(ptr::null(), &mut iterator)
-            .into_result()?;
-        ffi::ghostty_kitty_graphics_get(
-            graphics,
-            ffi::GhosttyKittyGraphicsData_GHOSTTY_KITTY_GRAPHICS_DATA_PLACEMENT_ITERATOR,
-            (&mut iterator as *mut ffi::GhosttyKittyGraphicsPlacementIterator).cast(),
-        )
-        .into_result()?;
-    }
-    let _guard = KittyPlacementIteratorGuard { raw: iterator };
-
-    let mut specs = Vec::new();
-    while unsafe { ffi::ghostty_kitty_graphics_placement_next(iterator) } {
-        if !kitty_placement_bool(iterator, KITTY_PLACEMENT_DATA_IS_VIRTUAL)? {
-            continue;
-        }
-        specs.push(KittyVirtualPlacementSpec {
-            image_id: kitty_placement_u32(
-                iterator,
-                ffi::GhosttyKittyGraphicsPlacementData_GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IMAGE_ID,
-            )?,
-            placement_id: kitty_placement_u32(
-                iterator,
-                ffi::GhosttyKittyGraphicsPlacementData_GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_PLACEMENT_ID,
-            )?,
-            columns: kitty_placement_u32(iterator, KITTY_PLACEMENT_DATA_COLUMNS)?,
-            rows: kitty_placement_u32(iterator, KITTY_PLACEMENT_DATA_ROWS)?,
-            z: kitty_placement_i32(
-                iterator,
-                ffi::GhosttyKittyGraphicsPlacementData_GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_Z,
-            )?,
-        });
-    }
-    Ok(specs)
 }
 
 fn find_virtual_placement_spec(
@@ -3751,8 +3854,23 @@ impl RawRenderCell {
         }
     }
 
+    /// The base codepoint, or zero for a cell without text.
+    #[inline]
+    pub fn codepoint(self) -> u32 {
+        if self.0 & 2 != 0 {
+            0
+        } else {
+            ((self.0 >> 2) & ((1 << 21) - 1)) as u32
+        }
+    }
+
+    #[inline]
     pub fn wide(self) -> CellWide {
         CellWide::from_raw(((self.0 >> 42) & 3) as ffi::GhosttyCellWide)
+    }
+
+    fn has_grapheme(self) -> bool {
+        self.0 & 3 == 1
     }
 
     pub fn has_hyperlink(self) -> bool {
@@ -3761,15 +3879,10 @@ impl RawRenderCell {
 
     /// None means this cell needs the existing grapheme/inexact-width path.
     pub fn simple_char(self) -> Option<char> {
-        if self.0 & ((3 << 42) | (1 << 45)) != 0 || self.0 & 3 == 1 {
+        if self.0 & ((3 << 42) | (1 << 45)) != 0 || self.has_grapheme() {
             return None;
         }
-        let cp = if self.0 & 3 == 0 {
-            ((self.0 >> 2) & ((1 << 21) - 1)) as u32
-        } else {
-            0
-        };
-        match cp {
+        match self.codepoint() {
             KITTY_UNICODE_PLACEHOLDER => None,
             0 => Some(' '),
             cp => char::from_u32(cp),
@@ -4122,6 +4235,37 @@ mod test_allocations;
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn borrowed_rows_match_the_per_cell_api_in_both_directions() {
+        let mut terminal = Terminal::new(5, 5, 200).unwrap();
+        terminal.write("abcd界e\u{301}\r\n\x1b[48;2;72;31;19m\x1b[K\x1b[0m".as_bytes());
+        let last = terminal.total_rows().unwrap() as u32 - 1;
+        let expected = (0..=last)
+            .map(|y| {
+                (0..5)
+                    .map(|x| terminal.screen_cell(x, y).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let wrapped = terminal.screen_text_rows().unwrap();
+
+        for (start, end) in [(0, last), (last, 0)] {
+            terminal
+                .visit_screen_row_views(start, end, |y, row| {
+                    assert_eq!(row.soft_wrapped, wrapped[y as usize].soft_wrapped);
+                    assert_eq!(usize::from(row.cols()), expected[y as usize].len());
+                    for (x, cell) in row.cells(0..row.cols()) {
+                        let (wide, graphemes) = &expected[y as usize][usize::from(x)];
+                        assert_eq!(cell.wide(), *wide);
+                        assert_eq!(cell.codepoint(), graphemes.first().copied().unwrap_or(0));
+                        assert_eq!(cell.has_grapheme(), graphemes.len() > 1);
+                    }
+                    Ok(ControlFlow::Continue(()))
+                })
+                .unwrap();
+        }
+    }
 
     fn write_numbered_lines(terminal: &mut Terminal, count: usize) {
         for i in 0..count {

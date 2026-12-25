@@ -228,7 +228,7 @@ pub fn format_buf(
         formatSelection(t, opts, &discarding.writer) catch |err| return switch (err) {
             error.InvalidValue => .invalid_value,
             error.NoValue => .no_value,
-            error.WriteFailed => unreachable,
+            error.WriteFailed => .out_of_memory,
         };
         out_written.* = @intCast(discarding.count);
         return .out_of_space;
@@ -240,7 +240,11 @@ pub fn format_buf(
         error.NoValue => return .no_value,
         error.WriteFailed => {
             var discarding: std.Io.Writer.Discarding = .init(&.{});
-            formatSelection(t, opts, &discarding.writer) catch unreachable;
+            formatSelection(t, opts, &discarding.writer) catch |count_err| return switch (count_err) {
+                error.InvalidValue => .invalid_value,
+                error.NoValue => .no_value,
+                error.WriteFailed => .out_of_memory,
+            };
             out_written.* = @intCast(discarding.count);
             return .out_of_space;
         },

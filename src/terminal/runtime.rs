@@ -741,6 +741,15 @@ impl TerminalRuntime {
         self.0.arm_output_wait(slot);
     }
 
+    pub(crate) fn watch_output_snapshot(
+        &self,
+        slot: &crate::pane::OutputWaitSlot,
+        options: crate::pane::OutputReadOptions,
+        extract: impl FnOnce() -> crate::pane::TerminalReadSnapshot,
+    ) -> Arc<crate::pane::TerminalReadSnapshot> {
+        self.0.watch_output_snapshot(slot, options, extract)
+    }
+
     pub(crate) fn content_seq(&self) -> u64 {
         self.0.content_seq()
     }

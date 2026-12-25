@@ -1,9 +1,11 @@
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use tracing::warn;
 
 use crate::api::schema::InstalledPluginInfo;
+use crate::platform::FileStamp;
 
 pub const MANIFEST_UNAVAILABLE_WARNING_PREFIX: &str = "manifest unavailable: ";
 const REGISTRY_LOCK_FILE: &str = ".plugins.lock";
@@ -93,6 +95,48 @@ pub fn try_load() -> std::io::Result<Vec<InstalledPluginInfo>> {
     read(Ok)
 }
 
+#[derive(Default)]
+pub(crate) struct CachedRegistry {
+    stamp: Option<FileStamp>,
+    entries: Vec<InstalledPluginInfo>,
+}
+
+impl CachedRegistry {
+    pub(crate) fn entries(&self) -> &[InstalledPluginInfo] {
+        &self.entries
+    }
+
+    pub(crate) fn refresh(
+        &mut self,
+        now: SystemTime,
+        retain_installations: impl FnOnce(&[InstalledPluginInfo]),
+    ) -> std::io::Result<bool> {
+        with_registry_lock(|| {
+            let changed = self.reload_at(&registry_path(), now)?;
+            retain_installations(&self.entries);
+            Ok(changed)
+        })
+    }
+
+    fn reload_at(&mut self, path: &Path, now: SystemTime) -> std::io::Result<bool> {
+        // Never reuse a read made with unsettled metadata or after a failed read.
+        let stamp = FileStamp::of(path)
+            .ok()
+            .filter(|stamp| stamp.is_file && stamp.is_settled(now));
+        if stamp.is_some() && stamp == self.stamp {
+            return Ok(false);
+        }
+        self.stamp = None;
+        let entries = load_from_path_strict(path)?;
+        self.stamp = stamp;
+        if entries == self.entries {
+            return Ok(false);
+        }
+        self.entries = entries;
+        Ok(true)
+    }
+}
+
 pub(crate) fn read<T>(
     operation: impl FnOnce(Vec<InstalledPluginInfo>) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
@@ -173,6 +217,39 @@ mod tests {
                 std::process::id()
             ))
             .join("plugins.json")
+    }
+
+    #[test]
+    fn cached_registry_observes_external_replacement_error_and_removal() {
+        let path = temp_registry_path("cache");
+        let mut entry = sample_plugin("example.plugin");
+        let mut cached = CachedRegistry::default();
+        let now = || SystemTime::now() + std::time::Duration::from_secs(5);
+
+        save_to_path(&path, std::slice::from_ref(&entry)).unwrap();
+        assert!(cached.reload_at(&path, now()).unwrap());
+        assert_eq!(cached.entries(), std::slice::from_ref(&entry));
+
+        entry.enabled = false;
+        save_to_path(&path, std::slice::from_ref(&entry)).unwrap();
+        assert!(cached.reload_at(&path, now()).unwrap());
+        assert_eq!(cached.entries(), std::slice::from_ref(&entry));
+
+        std::fs::write(&path, "{ invalid").unwrap();
+        assert_eq!(
+            cached.reload_at(&path, now()).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        entry.enabled = true;
+        save_to_path(&path, std::slice::from_ref(&entry)).unwrap();
+        assert!(cached.reload_at(&path, now()).unwrap());
+        assert_eq!(cached.entries(), std::slice::from_ref(&entry));
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(cached.reload_at(&path, now()).unwrap());
+        assert!(cached.entries().is_empty());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     fn sample_plugin(id: &str) -> InstalledPluginInfo {

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -96,6 +96,8 @@ struct HistoryLayout {
     // Workspace/tab boundaries cannot be inferred from the flattened pane order.
     pane_counts: Vec<Vec<usize>>,
     panes: HashMap<TerminalId, HistoryEntry>,
+    // Compact separators written by this index's file, excluding alignment spaces.
+    syntax: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -162,7 +164,21 @@ struct HistoryEntry {
     ordinal: usize,
     pane_id: u32,
     // Stable empty history has no serialized value, but is still a cache hit.
-    range: Option<Range<u64>>,
+    value: Option<HistoryValue>,
+}
+
+struct HistoryValue {
+    encoded: Range<u64>,
+    prefix: Range<usize>,
+    padding: u64,
+}
+
+struct CachedHistoryValue<'a> {
+    pane: &'a HistoryPane,
+    entry: &'a HistoryEntry,
+    source: &'a HistoryValue,
+    prefix: Range<usize>,
+    ordinal: usize,
 }
 
 struct PreviousHistory<'a> {
@@ -174,6 +190,7 @@ impl<'a> PreviousHistory<'a> {
     fn open(path: &Path, index: &'a HistoryIndex) -> Option<Self> {
         let file = File::open(path).ok()?;
         let stamp = HistoryFileStamp::from_file(&file).ok()?;
+        // A new identity, length, or mtime invalidates both offsets and syntax.
         (stamp == index.stamp).then_some(Self { index, file })
     }
 
@@ -206,16 +223,26 @@ struct ClonedHistory {
     alignment: Option<u64>,
 }
 
-struct HistoryStream {
+const HISTORY_PADDING_RATIO: u64 = 128;
+const HISTORY_VERSION_PREFIX: &str = "{\"version\":";
+const HISTORY_FINGERPRINT_PREFIX: &str = ",\"layout_fingerprint\":";
+const HISTORY_WORKSPACES_PREFIX: &str = ",\"workspaces\":[";
+
+struct HistoryStream<'a> {
     output: BufWriter<File>,
     offset: u64,
     fingerprint_offset: Option<u64>,
     ordinal: usize,
     panes: HashMap<TerminalId, HistoryEntry>,
+    previous: Option<PreviousHistory<'a>>,
     cloned: Option<ClonedHistory>,
+    syntax: Vec<u8>,
+    syntax_start: usize,
+    cached: Vec<CachedHistoryValue<'a>>,
+    cached_padding: u64,
 }
 
-impl Write for HistoryStream {
+impl Write for HistoryStream<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let written = self.output.write(bytes)?;
         self.offset += written as u64;
@@ -245,29 +272,22 @@ fn format_history_pane(
     (history, revision)
 }
 
-impl HistoryStream {
+impl<'a> HistoryStream<'a> {
     fn write_snapshot(
         &mut self,
         fingerprint: Option<&str>,
-        sources: &SessionHistorySources,
-        mut previous: Option<&mut PreviousHistory<'_>>,
+        sources: &'a SessionHistorySources,
         parallelism: usize,
     ) -> io::Result<()> {
         if parallelism > 1 {
-            if let Some(result) = self.write_parallel_snapshot(
-                fingerprint,
-                sources,
-                previous.as_deref_mut(),
-                parallelism,
-            ) {
+            if let Some(result) = self.write_parallel_snapshot(fingerprint, sources, parallelism) {
                 return result;
             }
         }
+        let index = self.previous.as_ref().map(|previous| previous.index);
         self.write_layout(fingerprint, sources, |stream, pane, first| {
-            if let Some(previous) = previous.as_deref_mut() {
-                if let Some(entry) = previous.index.layout.reusable_entry(pane) {
-                    return stream.copy_pane(pane, first, entry, &mut previous.file);
-                }
+            if let Some(entry) = index.and_then(|index| index.layout.reusable_entry(pane)) {
+                return stream.queue_cached_pane(pane, first, entry);
             }
             stream.format_pane(pane, first)
         })
@@ -276,19 +296,23 @@ impl HistoryStream {
     fn write_parallel_snapshot(
         &mut self,
         fingerprint: Option<&str>,
-        sources: &SessionHistorySources,
-        mut previous: Option<&mut PreviousHistory<'_>>,
+        sources: &'a SessionHistorySources,
         parallelism: usize,
     ) -> Option<io::Result<()>> {
         // Plan reuse before dispatch; revisions saved in this file are checked again
         // on the next save, including for panes that change while workers run.
-        let index = previous.as_ref().map(|previous| &previous.index.layout);
+        let index = self.previous.as_ref().map(|previous| previous.index);
         let plan: Vec<_> = sources
             .0
             .iter()
             .flatten()
             .flatten()
-            .map(|pane| (pane, index.and_then(|index| index.reusable_entry(pane))))
+            .map(|pane| {
+                (
+                    pane,
+                    index.and_then(|index| index.layout.reusable_entry(pane)),
+                )
+            })
             .collect();
         let misses = || {
             plan.iter()
@@ -337,8 +361,8 @@ impl HistoryStream {
             self.write_layout(fingerprint, sources, |stream, pane, first| {
                 let (_, cached) = plan[planned];
                 planned += 1;
-                if let (Some(entry), Some(previous)) = (cached, previous.as_deref_mut()) {
-                    return stream.copy_pane(pane, first, entry, &mut previous.file);
+                if let Some(entry) = cached {
+                    return stream.queue_cached_pane(pane, first, entry);
                 }
                 let slot = formatted % workers;
                 formatted += 1;
@@ -358,101 +382,194 @@ impl HistoryStream {
     fn write_layout(
         &mut self,
         fingerprint: Option<&str>,
-        sources: &SessionHistorySources,
-        mut write_pane: impl FnMut(&mut Self, &HistoryPane, &mut bool) -> io::Result<()>,
+        sources: &'a SessionHistorySources,
+        mut write_pane: impl FnMut(&mut Self, &'a HistoryPane, &mut bool) -> io::Result<()>,
     ) -> io::Result<()> {
-        write!(self, "{{\"version\":{SNAPSHOT_VERSION}")?;
+        write!(self, "{HISTORY_VERSION_PREFIX}{SNAPSHOT_VERSION}")?;
         if let Some(fingerprint) = fingerprint {
-            self.write_all(b",\"layout_fingerprint\":")?;
+            self.write_all(HISTORY_FINGERPRINT_PREFIX.as_bytes())?;
             self.fingerprint_offset = Some(self.offset + 1); // Skip the opening quote.
             serde_json::to_writer(&mut *self, fingerprint)?;
         }
-        self.write_all(b",\"workspaces\":[")?;
+        self.syntax
+            .extend_from_slice(HISTORY_WORKSPACES_PREFIX.as_bytes());
         for (workspace_idx, tabs) in sources.0.iter().enumerate() {
             if workspace_idx > 0 {
-                self.write_all(b",")?;
+                self.syntax.push(b',');
             }
-            self.write_all(b"{\"tabs\":[")?;
+            self.syntax.extend_from_slice(b"{\"tabs\":[");
             for (tab_idx, panes) in tabs.iter().enumerate() {
                 if tab_idx > 0 {
-                    self.write_all(b",")?;
+                    self.syntax.push(b',');
                 }
-                self.write_all(b"{\"panes\":{")?;
+                self.syntax.extend_from_slice(b"{\"panes\":{");
                 let mut first = true;
                 for pane in panes {
                     write_pane(self, pane, &mut first)?;
                 }
-                self.write_all(b"}}")?;
+                self.syntax.extend_from_slice(b"}}");
             }
-            self.write_all(b"]}")?;
+            self.syntax.extend_from_slice(b"]}");
         }
-        self.write_all(b"]}")
+        self.syntax.extend_from_slice(b"]}");
+        self.flush_cached()?;
+        self.write_syntax(self.syntax_start..self.syntax.len())
     }
 
-    fn copy_pane(
+    fn queue_cached_pane(
         &mut self,
-        pane: &HistoryPane,
+        pane: &'a HistoryPane,
         first: &mut bool,
-        entry: &HistoryEntry,
-        previous: &mut File,
+        entry: &'a HistoryEntry,
     ) -> io::Result<()> {
-        let range = if let Some(range) = &entry.range {
-            self.start_value(pane.pane_id, first)?;
-            let offset = self.copy_cached_value(previous, range)?;
-            Some(offset..self.offset)
-        } else {
-            None
+        let Some(source) = &entry.value else {
+            self.record_pane(pane, None, Some(entry.revision.clone()));
+            return Ok(());
         };
-        self.record_pane(pane, range, Some(entry.revision.clone()));
+        let prefix = self.start_value(pane.pane_id, first)?;
+        if let Some(last) = self.cached.last() {
+            let previous = self.previous_index();
+            // Verify the whole gap, not just pane IDs: it can contain a different
+            // tab/workspace structure, or refer to a pane moved from elsewhere.
+            if last.source.encoded.end + source.prefix.len() as u64 + source.padding
+                == source.encoded.start
+                && self.syntax[prefix.clone()] == previous.layout.syntax[source.prefix.clone()]
+            {
+                self.cached_padding += source.padding;
+            } else {
+                self.flush_cached()?;
+            }
+        }
+        self.cached.push(CachedHistoryValue {
+            pane,
+            entry,
+            source,
+            prefix,
+            ordinal: self.ordinal,
+        });
+        self.ordinal += 1;
         Ok(())
     }
 
-    fn copy_cached_value(&mut self, previous: &mut File, range: &Range<u64>) -> io::Result<u64> {
-        let offset = self.offset;
-        let len = range.end - range.start;
-        if let Some(cloned) = &self.cloned {
-            if offset == range.start {
-                // The sequential writer has not touched these bytes in the clone.
-                self.skip_shared_bytes(len)?;
-                return Ok(offset);
+    fn previous_index(&self) -> &'a HistoryIndex {
+        self.previous
+            .as_ref()
+            .expect("cached values require a source")
+            .index
+    }
+
+    fn flush_cached(&mut self) -> io::Result<()> {
+        if self.cached.is_empty() {
+            return Ok(());
+        }
+        let mut cached = std::mem::take(&mut self.cached);
+        let inherited = std::mem::take(&mut self.cached_padding);
+        self.write_cached(&cached, inherited)?;
+        cached.clear();
+        self.cached = cached;
+        Ok(())
+    }
+
+    fn write_cached(
+        &mut self,
+        cached: &[CachedHistoryValue<'_>],
+        inherited: u64,
+    ) -> io::Result<()> {
+        let Some((first, rest)) = cached.split_first() else {
+            return Ok(());
+        };
+        self.write_syntax(first.prefix.clone())?;
+        let start = first.source.encoded.start;
+        let end = rest.last().unwrap_or(first).source.encoded.end;
+        let budget = (end - start - inherited) / HISTORY_PADDING_RATIO;
+        // Count inherited spaces as well as those added this save. If reuse
+        // would retain too much padding, rewrite the run without any spaces.
+        // Across all runs the file grows by at most 1/128 of its compact size.
+        if inherited > budget {
+            for (index, value) in cached.iter().enumerate() {
+                if index != 0 {
+                    self.write_syntax(value.prefix.clone())?;
+                }
+                let offset = self.offset;
+                self.copy_cached_range(value.source.encoded.clone(), 0)?;
+                self.record_cached(value, offset..self.offset, 0);
             }
-            if let Some(alignment) = cloned.alignment.filter(|&block| len / block >= 128) {
-                let clone_range = cloned.range;
-                let start = range.start.next_multiple_of(alignment);
-                let end = range.end - range.end % alignment;
-                let lead = start - range.start;
-                let destination = (offset + lead).next_multiple_of(alignment);
-                let padding = destination - (offset + lead);
-                // One block of JSON whitespace per 128 blocks of pane data
-                // bounds total file growth below 1%, without changing the schema.
-                const SPACES: &[u8] = &[b' '; 4096];
-                let mut remaining = padding;
-                while remaining > 0 {
-                    let count = remaining.min(SPACES.len() as u64) as usize;
-                    self.write_all(&SPACES[..count])?;
-                    remaining -= count as u64;
-                }
-                let value_offset = self.offset;
-                self.flush()?;
-                let extent =
-                    NonZeroU64::new(end - start).expect("large pane contains an aligned interior");
-                if clone_range(previous, self.output.get_ref(), start, extent, destination)? {
-                    self.copy_bytes(previous, range.start, lead)?;
-                    self.skip_shared_bytes(extent.get())?;
-                    self.copy_bytes(previous, end, range.end - end)?;
-                } else {
-                    if let Some(cloned) = &mut self.cloned {
-                        cloned.alignment = None;
-                    }
-                    // Keep the padding even on failure so the byte copy covers the
-                    // whole attempted destination if the filesystem wrote part of it.
-                    self.copy_bytes(previous, range.start, len)?;
-                }
-                return Ok(value_offset);
+        } else {
+            let offset = self.offset;
+            let padding = self.copy_cached_range(start..end, budget - inherited)?;
+            let destination = offset + padding;
+            for (index, value) in cached.iter().enumerate() {
+                let range = &value.source.encoded;
+                self.record_cached(
+                    value,
+                    destination + (range.start - start)..destination + (range.end - start),
+                    if index == 0 {
+                        padding
+                    } else {
+                        value.source.padding
+                    },
+                );
             }
         }
-        self.copy_bytes(previous, range.start, len)?;
-        Ok(offset)
+        Ok(())
+    }
+
+    fn copy_cached_range(&mut self, range: Range<u64>, padding_budget: u64) -> io::Result<u64> {
+        if let Some(cloned) = &self.cloned {
+            if self.offset == range.start {
+                // The sequential writer has not touched these bytes in the clone.
+                self.skip_shared_bytes(range.end - range.start)?;
+                return Ok(0);
+            }
+            if let Some(block) = cloned
+                .alignment
+                .filter(|&block| (range.end - range.start) / block >= 2)
+            {
+                let start = range.start.next_multiple_of(block);
+                let end = range.end - range.end % block;
+                let lead = start - range.start;
+                let destination = (self.offset + lead).next_multiple_of(block);
+                let padding = destination - (self.offset + lead);
+                if let Some(extent) =
+                    NonZeroU64::new(end - start).filter(|_| padding <= padding_budget)
+                {
+                    let clone_range = cloned.range;
+                    // Padding lies before the first value, outside every JSON string.
+                    const SPACES: &[u8] = &[b' '; 4096];
+                    let mut remaining = padding;
+                    while remaining > 0 {
+                        let count = remaining.min(SPACES.len() as u64) as usize;
+                        self.write_all(&SPACES[..count])?;
+                        remaining -= count as u64;
+                    }
+                    self.flush()?;
+                    let previous = self
+                        .previous
+                        .as_ref()
+                        .expect("cached values require a source");
+                    if clone_range(
+                        &previous.file,
+                        self.output.get_ref(),
+                        start,
+                        extent,
+                        destination,
+                    )? {
+                        self.copy_bytes(range.start..start)?;
+                        self.skip_shared_bytes(extent.get())?;
+                        self.copy_bytes(end..range.end)?;
+                    } else {
+                        if let Some(cloned) = &mut self.cloned {
+                            cloned.alignment = None;
+                        }
+                        // Keep padding so the copy covers the entire attempted destination.
+                        self.copy_bytes(range)?;
+                    }
+                    return Ok(padding);
+                }
+            }
+        }
+        self.copy_bytes(range)?;
+        Ok(0)
     }
 
     fn skip_shared_bytes(&mut self, len: u64) -> io::Result<()> {
@@ -464,15 +581,30 @@ impl HistoryStream {
         Ok(())
     }
 
-    fn copy_bytes(&mut self, previous: &mut File, offset: u64, len: u64) -> io::Result<()> {
-        if len != 0 {
-            previous.seek(SeekFrom::Start(offset))?;
-            if io::copy(&mut previous.take(len), self)? != len {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "session history changed while copying pane",
-                ));
-            }
+    fn copy_bytes(&mut self, range: Range<u64>) -> io::Result<()> {
+        let len = range.end - range.start;
+        if len == 0 {
+            return Ok(());
+        }
+        let previous = self
+            .previous
+            .as_mut()
+            .expect("cached values require a source");
+        previous.file.seek(SeekFrom::Start(range.start))?;
+        let mut source = (&mut previous.file).take(len);
+        let written = if len >= self.output.capacity() as u64 {
+            // Keep the File endpoints visible to io::copy for kernel-assisted copies.
+            self.output.flush()?;
+            io::copy(&mut source, self.output.get_mut())?
+        } else {
+            io::copy(&mut source, &mut self.output)?
+        };
+        self.offset += written;
+        if written != len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "session history changed while copying pane",
+            ));
         }
         Ok(())
     }
@@ -495,21 +627,28 @@ impl HistoryStream {
     ) -> io::Result<()> {
         #[cfg(test)]
         HISTORY_FORMATS.set(HISTORY_FORMATS.get() + 1);
-        let range = if let Some(value) = value {
-            let offset = self.start_value(pane.pane_id, first)?;
+        let value = if let Some(value) = value {
+            self.flush_cached()?;
+            let prefix = self.start_value(pane.pane_id, first)?;
+            self.write_syntax(prefix.clone())?;
+            let offset = self.offset;
             write_value(self, value)?;
-            Some(offset..self.offset)
+            Some(HistoryValue {
+                encoded: offset..self.offset,
+                prefix,
+                padding: 0,
+            })
         } else {
             None
         };
-        self.record_pane(pane, range, revision);
+        self.record_pane(pane, value, revision);
         Ok(())
     }
 
     fn record_pane(
         &mut self,
         pane: &HistoryPane,
-        range: Option<Range<u64>>,
+        value: Option<HistoryValue>,
         revision: Option<PaneHistoryRevision>,
     ) {
         if let Some(revision) = revision {
@@ -519,20 +658,49 @@ impl HistoryStream {
                     revision,
                     ordinal: self.ordinal,
                     pane_id: pane.pane_id,
-                    range,
+                    value,
                 },
             );
         }
         self.ordinal += 1;
     }
 
-    fn start_value(&mut self, pane_id: u32, first: &mut bool) -> io::Result<u64> {
+    fn record_cached(
+        &mut self,
+        cached: &CachedHistoryValue<'_>,
+        encoded: Range<u64>,
+        padding: u64,
+    ) {
+        self.panes.insert(
+            cached.pane.terminal_id.clone(),
+            HistoryEntry {
+                revision: cached.entry.revision.clone(),
+                ordinal: cached.ordinal,
+                pane_id: cached.pane.pane_id,
+                value: Some(HistoryValue {
+                    encoded,
+                    prefix: cached.prefix.clone(),
+                    padding,
+                }),
+            },
+        );
+    }
+
+    fn start_value(&mut self, pane_id: u32, first: &mut bool) -> io::Result<Range<usize>> {
         if !*first {
-            self.write_all(b",")?;
+            self.syntax.push(b',');
         }
         *first = false;
-        write!(self, "\"{pane_id}\":")?;
-        Ok(self.offset)
+        write!(self.syntax, "\"{pane_id}\":")?;
+        let end = self.syntax.len();
+        Ok(std::mem::replace(&mut self.syntax_start, end)..end)
+    }
+
+    fn write_syntax(&mut self, range: Range<usize>) -> io::Result<()> {
+        let bytes = &self.syntax[range];
+        self.output.write_all(bytes)?;
+        self.offset += bytes.len() as u64;
+        Ok(())
     }
 }
 
@@ -606,7 +774,7 @@ fn save_history(
                     old.index
                         .layout
                         .reusable_entry(pane)
-                        .is_some_and(|entry| entry.range.is_some())
+                        .is_some_and(|entry| entry.value.is_some())
                 })
             {
                 if let Some(mut file) = (cloner.file)(&old.file, tmp_path)? {
@@ -645,15 +813,15 @@ fn save_history(
             fingerprint_offset: None,
             ordinal: 0,
             panes: HashMap::new(),
+            previous,
             cloned,
+            syntax: Vec::new(),
+            syntax_start: 0,
+            cached: Vec::new(),
+            cached_padding: 0,
         };
-        stream.write_snapshot(
-            fingerprint.as_deref(),
-            sources,
-            previous.as_mut(),
-            parallelism,
-        )?;
-        if let Some(previous) = previous {
+        stream.write_snapshot(fingerprint.as_deref(), sources, parallelism)?;
+        if let Some(previous) = &stream.previous {
             previous.verify()?;
         }
         let file = stream
@@ -679,6 +847,7 @@ fn save_history(
                     .map(|tabs| tabs.iter().map(Vec::len).collect())
                     .collect(),
                 panes: stream.panes,
+                syntax: stream.syntax,
             }),
             clone_unsupported,
         }))
@@ -745,21 +914,73 @@ pub fn load() -> Option<SessionSnapshot> {
     }
 }
 
-pub fn load_history() -> Option<SessionHistorySnapshot> {
-    load_history_from_path(&session_history_path())
+pub fn load_history(snapshot: &SessionSnapshot) -> Option<SessionHistorySnapshot> {
+    let expected = layout_fingerprint(snapshot);
+    load_history_from_path(&session_history_path(), expected.as_deref())
 }
 
-pub(super) fn load_history_from_path(path: &Path) -> Option<SessionHistorySnapshot> {
-    if !path.exists() {
+const HISTORY_HEADER_LIMIT: usize = 128;
+
+fn history_header_fingerprint(prefix: &[u8]) -> Option<&[u8]> {
+    let rest = prefix.strip_prefix(HISTORY_VERSION_PREFIX.as_bytes())?;
+    let version_end = rest.iter().position(|&byte| byte == b',')?;
+    let version = serde_json::from_slice::<u32>(&rest[..version_end]).ok()?;
+    if version != SNAPSHOT_VERSION {
         return None;
     }
-    let content = match std::fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(err) => {
-            warn!(err = %err, "failed to read session history file");
-            return None;
+    let rest = rest[version_end..].strip_prefix(HISTORY_FINGERPRINT_PREFIX.as_bytes())?;
+    let rest = rest.strip_prefix(b"\"")?;
+    let fingerprint = rest.get(..LAYOUT_FINGERPRINT_LEN)?;
+    if !fingerprint
+        .iter()
+        .all(|&byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    rest[LAYOUT_FINGERPRINT_LEN..]
+        .strip_prefix(b"\"")?
+        .strip_prefix(HISTORY_WORKSPACES_PREFIX.as_bytes())?;
+    Some(fingerprint)
+}
+
+fn read_history_content(file: &mut File, expected: Option<&str>) -> io::Result<Option<String>> {
+    let mut file = BufReader::with_capacity(HISTORY_HEADER_LIMIT, file);
+    if let Some(expected) = expected {
+        // Recognize only our writer's header. For any other order, encoding,
+        // version, or incomplete prefix, leave interpretation to the full parser.
+        if history_header_fingerprint(file.fill_buf()?)
+            .is_some_and(|fingerprint| fingerprint != expected.as_bytes())
+        {
+            return Ok(None);
         }
-    };
+    }
+    let mut content = String::new();
+    if let Ok(metadata) = file.get_ref().metadata() {
+        if let Ok(len) = usize::try_from(metadata.len()) {
+            content.try_reserve_exact(len).map_err(io::Error::other)?;
+        }
+    }
+    file.read_to_string(&mut content)?;
+    Ok(Some(content))
+}
+
+pub(super) fn load_history_from_path(
+    path: &Path,
+    expected: Option<&str>,
+) -> Option<SessionHistorySnapshot> {
+    let content =
+        match File::open(path).and_then(|mut file| read_history_content(&mut file, expected)) {
+            Ok(Some(content)) => content,
+            Ok(None) => {
+                warn!("Ignoring pane history without a matching session layout");
+                return None;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+            Err(err) => {
+                warn!(err = %err, "failed to read session history file");
+                return None;
+            }
+        };
     match parse_history_snapshot(&content) {
         Ok(snapshot) => Some(snapshot),
         Err(err) => {
@@ -971,14 +1192,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_shares_a_shifted_pane_after_one_pane_grows() {
+    async fn history_compacts_inherited_padding_when_it_outgrows_the_run() {
         let path = temp_session_path("history-shift");
-        let prefix = history_runtime(b"prefix\r\n");
-        let changed = history_runtime(b"short\r\n");
+        let changed = history_runtime(b"a\r\n");
+        let stable = history_runtime(b"b\r\n");
         let long = history_runtime(&b"0123456789012345678901234567890123456789\r\n".repeat(300));
-        let sources = SessionHistorySources(vec![vec![vec![
-            history_pane(1, &prefix),
-            history_pane(2, &changed),
+        let mut sources = SessionHistorySources(vec![vec![vec![
+            history_pane(1, &changed),
+            history_pane(2, &stable),
             history_pane(3, &long),
         ]]]);
         let snapshot = empty_snapshot();
@@ -986,8 +1207,29 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        changed.test_process_pty_bytes(b"longer, with \"quotes\" and \\slashes\r\n");
+        let grown = history_runtime(b"ac\r\n");
+        sources.0[0][0][0].source = grown.history_source();
         let before = HISTORY_SHARED_BYTES.get();
+        let index = save_history(
+            &path,
+            &snapshot,
+            &sources,
+            Some(&index),
+            1,
+            &TEST_HISTORY_CLONE,
+        )
+        .unwrap()
+        .unwrap();
+        let actual = std::fs::read(&path).unwrap();
+        let expected = full_history(&path, &snapshot, &sources);
+        assert_eq!(parsed_history(&actual), parsed_history(&expected));
+        assert!(actual.len() > expected.len());
+        assert!((actual.len() - expected.len()) * 100 < expected.len());
+        assert!(HISTORY_SHARED_BYTES.get() - before > 8192);
+
+        // The former shifted suffix is now short enough that its inherited
+        // space would break the size limit, even without adding new padding.
+        sources.0[0][0].pop();
         save_history(
             &path,
             &snapshot,
@@ -997,11 +1239,154 @@ mod tests {
             &TEST_HISTORY_CLONE,
         )
         .unwrap();
-        let actual = std::fs::read(&path).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            full_history(&path, &snapshot, &sources)
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn history_shares_runs_across_tabs_and_workspaces_with_bounded_padding() {
+        let path = temp_session_path("history-runs");
+        let bulk = history_runtime(&b"0123456789012345678901234567890123456789\r\n".repeat(64));
+        let short = history_runtime(b"short\r\n");
+        let grown = history_runtime(b"a different length with \"quotes\" and \\slashes\r\n");
+        let mut sources = SessionHistorySources(
+            (0..2)
+                .map(|workspace| {
+                    (0..8)
+                        .map(|tab| {
+                            let id = workspace * 8 + tab;
+                            let runtime = if [0, 7, 11, 15].contains(&id) {
+                                &short
+                            } else {
+                                &bulk
+                            };
+                            vec![history_pane(id + 1, runtime)]
+                        })
+                        .collect()
+                })
+                .collect(),
+        );
+        sources.0.insert(1, vec![vec![], vec![]]);
+        let snapshot = empty_snapshot();
+        let mut index = save_history_to_path(&path, &snapshot, Some(&sources), None, 1)
+            .unwrap()
+            .unwrap();
+
+        for (position, replacement) in [
+            (0, &grown),
+            (7, &grown),
+            (11, &grown),
+            (15, &grown),
+            (7, &short),
+            (0, &short),
+            (15, &short),
+            (11, &short),
+        ] {
+            let pane = sources
+                .0
+                .iter_mut()
+                .flatten()
+                .flatten()
+                .nth(position)
+                .unwrap();
+            pane.source = replacement.history_source();
+            let before = HISTORY_SHARED_BYTES.get();
+            index = save_history(
+                &path,
+                &snapshot,
+                &sources,
+                Some(&index),
+                1,
+                &TEST_HISTORY_CLONE,
+            )
+            .unwrap()
+            .unwrap();
+            let actual = std::fs::read(&path).unwrap();
+            let expected = full_history(&path, &snapshot, &sources);
+            assert_eq!(parsed_history(&actual), parsed_history(&expected));
+            assert!(
+                actual.len() - expected.len() <= expected.len() / HISTORY_PADDING_RATIO as usize
+            );
+            // No single unchanged pane is large enough to account for this much sharing.
+            assert!(HISTORY_SHARED_BYTES.get() - before > expected.len() as u64 - 4096);
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn history_copies_shifted_runs_when_range_cloning_fails() {
+        let path = temp_session_path("history-no-range-clone");
+        let short = history_runtime(b"short\r\n");
+        let bulk = history_runtime(&b"cached payload\r\n".repeat(300));
+        let mut sources = SessionHistorySources(vec![vec![
+            vec![history_pane(1, &short)],
+            vec![history_pane(2, &bulk)],
+            vec![history_pane(3, &bulk)],
+        ]]);
+        let snapshot = empty_snapshot();
+        let index = save_history_to_path(&path, &snapshot, Some(&sources), None, 1)
+            .unwrap()
+            .unwrap();
+        let grown = history_runtime(b"this changed pane is longer\r\n");
+        sources.0[0][0][0].source = grown.history_source();
         let expected = full_history(&path, &snapshot, &sources);
-        assert_eq!(parsed_history(&actual), parsed_history(&expected));
-        assert!((actual.len() - expected.len()) * 100 < expected.len());
-        assert!(HISTORY_SHARED_BYTES.get() - before > 8192);
+        let unsupported = HistoryClone {
+            range: |_, _, _, _, _| Ok(false),
+            ..TEST_HISTORY_CLONE
+        };
+        let before = HISTORY_SHARED_BYTES.get();
+        let index = save_history(&path, &snapshot, &sources, Some(&index), 1, &unsupported)
+            .unwrap()
+            .unwrap();
+        assert_eq!(HISTORY_SHARED_BYTES.get(), before);
+        assert_eq!(
+            parsed_history(&std::fs::read(&path).unwrap()),
+            parsed_history(&expected)
+        );
+
+        // Without a whole-file clone, copy the shifted range to a fresh
+        // destination without retaining its obsolete leading padding.
+        sources.0[0][0][0].source = short.history_source();
+        let no_clone = HistoryClone {
+            file: |_, _| Ok(None),
+            ..TEST_HISTORY_CLONE
+        };
+        save_history(&path, &snapshot, &sources, Some(&index), 1, &no_clone).unwrap();
+        let expected = full_history(&path, &snapshot, &sources);
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn history_header_rejects_a_mismatch_without_reading_the_body() {
+        let path = temp_session_path("history-header");
+        let snapshot = empty_snapshot();
+        let sources = SessionHistorySources(vec![]);
+        save_history_to_path(&path, &snapshot, Some(&sources), None, 1).unwrap();
+        let compact = std::fs::read_to_string(&path).unwrap();
+        let expected = layout_fingerprint(&snapshot).unwrap();
+        let other = layout_fingerprint(&SessionSnapshot {
+            selected: 1,
+            ..snapshot
+        })
+        .unwrap();
+        let content = compact.replace("[]", &format!("[{}]", " ".repeat(1024)));
+        std::fs::write(&path, &content).unwrap();
+
+        let mut file = File::open(&path).unwrap();
+        assert!(read_history_content(&mut file, Some(&other))
+            .unwrap()
+            .is_none());
+        assert!(file.stream_position().unwrap() <= HISTORY_HEADER_LIMIT as u64);
+        drop(file);
+
+        assert!(load_history_from_path(&path, Some(&expected)).is_some());
+        // An unrecognized, but valid, header must reach the normal parser.
+        std::fs::write(&path, format!(" {content}")).unwrap();
+        assert!(load_history_from_path(&path, Some(&other)).is_some());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

@@ -856,18 +856,18 @@ async fn run_client_loop(
                     write_stream.active_surface_available(),
                 );
                 if state.shell.is_some() {
-                    if will_query_host_cell_size {
-                        let events = crate::raw_input::parse_framed_input(&data);
-                        if let Some((width_px, height_px)) = reported_cell_size_from_events(&events)
-                        {
-                            store_reported_cell_size(&reported_cell_size, width_px, height_px);
-                        }
+                    let events = will_query_host_cell_size
+                        .then(|| crate::raw_input::parse_framed_input(&data));
+                    if let Some((width_px, height_px)) =
+                        events.as_deref().and_then(reported_cell_size_from_events)
+                    {
+                        store_reported_cell_size(&reported_cell_size, width_px, height_px);
                     }
                     let image_target = state
                         .shell
                         .as_ref()
                         .and_then(|shell| shell.clipboard_image_target());
-                    if let Some(target) = image_target.clone() {
+                    if let Some(target) = image_target.filter(|_| image_bridge_active) {
                         if should_bridge_clipboard_image_paste(
                             &data,
                             image_bridge_active,
@@ -898,7 +898,8 @@ async fn run_client_loop(
                             continue;
                         }
                     }
-                    let events = crate::raw_input::parse_framed_input(&data);
+                    let events =
+                        events.unwrap_or_else(|| crate::raw_input::parse_framed_input(&data));
                     if events.iter().any(|event| {
                         matches!(
                             event,

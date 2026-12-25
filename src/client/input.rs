@@ -92,7 +92,8 @@ fn unix_stdin_reader_loop(
 ) {
     let stdin = io::stdin();
     let mut reader = stdin.lock();
-    let mut scratch = [0u8; 4096];
+    // A full-size read lets StdinLock bypass its internal buffer when empty.
+    let mut scratch = [0u8; 8 * 1024];
     let mut framer = crate::raw_input::RawInputByteFramer::for_host_input();
     framer.set_host_escape_disambiguation_active(host_escape_disambiguation_active);
     if host_color_query_sent {
@@ -306,8 +307,12 @@ fn send_unix_input_chunks(
     geometry: Option<crate::input::mouse::HostGeometry>,
 ) -> bool {
     for data in chunks {
-        let palette_response = std::str::from_utf8(&data)
-            .ok()
+        let color_response = if data.starts_with(b"\x1b]") {
+            std::str::from_utf8(&data).ok()
+        } else {
+            None
+        };
+        let palette_response = color_response
             .and_then(crate::terminal_theme::parse_palette_color_response)
             .is_some();
         if palette_response {
@@ -318,8 +323,7 @@ fn send_unix_input_chunks(
             }
             continue;
         }
-        let default_color_response = std::str::from_utf8(&data)
-            .ok()
+        let default_color_response = color_response
             .and_then(crate::terminal_theme::parse_default_color_response)
             .is_some();
         if !default_color_response && !flush_unix_palette_input(event_tx, pending_palette) {

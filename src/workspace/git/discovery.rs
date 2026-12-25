@@ -1,7 +1,14 @@
-use std::io::Read;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use crate::platform::FileStamp;
 
 const MAX_GIT_REF_FILE_BYTES: usize = 64 * 1024;
+const MAX_CACHED_PACKED_REFS: usize = 4096;
+const MAX_CACHED_PACKED_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitSpaceMetadata {
@@ -329,39 +336,190 @@ pub(super) fn git_repo_root(start: &Path) -> Option<PathBuf> {
 }
 
 pub(super) fn read_ref_oid(common_dir: &Path, full_ref: &str) -> Option<String> {
-    let loose_ref = common_dir.join(full_ref);
-    match read_git_ref_file_state(&loose_ref) {
-        RefFileRead::Content(contents) => {
-            let oid = contents.trim();
-            if oid.is_empty() {
-                // An empty loose ref is present but broken. Git does not fall
-                // back to an older same-name packed ref in this case.
-                return None;
-            }
-            return Some(oid.to_string());
-        }
-        // A loose ref that exists — or whose existence cannot be ruled out
-        // because of a metadata or I/O error — must not fall back to
-        // packed-refs: that could resurrect a stale same-name OID into the
-        // status fingerprint. Report the ref as unavailable instead.
+    match read_git_ref_file_state(&common_dir.join(full_ref)) {
+        RefFileRead::Content(contents) => return loose_oid(&contents),
         RefFileRead::Unavailable => return None,
         RefFileRead::Absent => {}
     }
 
     let packed_refs = std::fs::read_to_string(common_dir.join("packed-refs")).ok()?;
-    for line in packed_refs.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
-            continue;
+    let oid = packed_entries(&packed_refs)
+        .find_map(|(name, oid)| (name == full_ref).then(|| oid.to_string()));
+    oid
+}
+
+fn loose_oid(contents: &str) -> Option<String> {
+    let oid = contents.trim();
+    (!oid.is_empty()).then(|| oid.to_string())
+}
+
+fn packed_entries(contents: &str) -> impl Iterator<Item = (&str, &str)> {
+    contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with(['#', '^']))
+        .map_while(|line| {
+            let mut parts = line.split_whitespace();
+            let oid = parts.next()?;
+            Some((parts.next()?, oid))
+        })
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) enum RefInput {
+    #[default]
+    Uncached,
+    Loose(FileStamp),
+    Packed,
+}
+
+pub(super) fn prepare_ref_oid(
+    common_dir: &Path,
+    name: &str,
+    previous: Option<(&RefInput, Option<&str>)>,
+    now: SystemTime,
+    requests: &mut PackedRefRequests,
+) -> (RefInput, Option<String>) {
+    let path = common_dir.join(name);
+    let stamp = match FileStamp::of(&path) {
+        Ok(stamp) => {
+            if let Some((RefInput::Loose(_), oid)) =
+                previous.filter(|(input, _)| matches!(input, RefInput::Loose(old) if *old == stamp))
+            {
+                return (RefInput::Loose(stamp), oid.map(str::to_string));
+            }
+            Some(stamp)
         }
-        let mut parts = line.split_whitespace();
-        let oid = parts.next()?;
-        let name = parts.next()?;
-        if name == full_ref {
-            return Some(oid.to_string());
+        Err(error)
+            if missing_ref(error.kind())
+                && std::fs::symlink_metadata(&path).is_err_and(|e| missing_ref(e.kind())) =>
+        {
+            requests.add(common_dir, name);
+            return (RefInput::Packed, None);
+        }
+        Err(_) => None,
+    };
+
+    match read_git_ref_file_state(&path) {
+        RefFileRead::Content(contents) => {
+            let input = stamp
+                .filter(|stamp| stamp.is_file && stamp.is_settled(now))
+                .filter(|stamp| FileStamp::of(&path).is_ok_and(|after| after == *stamp))
+                .map_or(RefInput::Uncached, RefInput::Loose);
+            (input, loose_oid(&contents))
+        }
+        // Broken loose refs must not fall back to an older packed OID.
+        RefFileRead::Unavailable => (RefInput::Uncached, None),
+        RefFileRead::Absent => {
+            requests.add(common_dir, name);
+            (RefInput::Packed, None)
         }
     }
-    None
+}
+
+fn missing_ref(kind: ErrorKind) -> bool {
+    matches!(kind, ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+type PackedOids = HashMap<String, Option<String>>;
+
+#[derive(Default)]
+pub(super) struct PackedRefRequests(HashMap<PathBuf, PackedOids>);
+
+impl PackedRefRequests {
+    fn add(&mut self, common_dir: &Path, name: &str) {
+        let refs = if let Some(refs) = self.0.get_mut(common_dir) {
+            refs
+        } else {
+            self.0.entry(common_dir.to_path_buf()).or_default()
+        };
+        if !refs.contains_key(name) {
+            refs.insert(name.to_string(), None);
+        }
+    }
+}
+
+struct PackedRefView {
+    stamp: Option<FileStamp>,
+    refs: PackedOids,
+}
+
+#[derive(Default)]
+pub(crate) struct PackedRefsCache(HashMap<PathBuf, PackedRefView>);
+
+impl PackedRefsCache {
+    pub(super) fn resolve(&mut self, requests: PackedRefRequests, now: SystemTime) {
+        let mut old = std::mem::take(&mut self.0);
+        // Keep only requested names (including misses) for common directories
+        // touched this poll. Reuse requires the same settled file identity and
+        // a successful open; new names are collected in one scan, not per ref.
+        self.0 = requests
+            .0
+            .into_iter()
+            .filter_map(|(dir, mut refs)| {
+                let path = dir.join("packed-refs");
+                let mut file = File::open(&path).ok()?;
+                let stamp = FileStamp::from_file(&file).ok().filter(|stamp| {
+                    stamp.is_file
+                        && stamp.is_settled(now)
+                        && std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+                });
+                if let Some(mut previous) = old.remove(&dir).filter(|view| {
+                    stamp.is_some()
+                        && view.stamp == stamp
+                        && refs.keys().all(|name| view.refs.contains_key(name))
+                }) {
+                    previous.refs.retain(|name, _| refs.contains_key(name));
+                    return Some((dir, previous));
+                }
+
+                let mut contents = String::new();
+                file.read_to_string(&mut contents).ok()?;
+                let mut remaining = refs.len();
+                for (name, oid) in packed_entries(&contents) {
+                    if let Some(value) = refs.get_mut(name).filter(|value| value.is_none()) {
+                        *value = Some(oid.to_string());
+                        remaining -= 1;
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                }
+
+                let stamp = stamp.filter(|before| {
+                    FileStamp::from_file(&file).is_ok_and(|after| after == *before)
+                        && FileStamp::of(&path).is_ok_and(|after| after == *before)
+                });
+                Some((dir, PackedRefView { stamp, refs }))
+            })
+            .collect();
+    }
+
+    pub(super) fn oid(&self, common_dir: &Path, name: &str) -> Option<&str> {
+        self.0.get(common_dir)?.refs.get(name)?.as_deref()
+    }
+
+    pub(super) fn retain_reusable(&mut self) {
+        let mut remaining = MAX_CACHED_PACKED_REFS;
+        let mut bytes = MAX_CACHED_PACKED_BYTES;
+        self.0.retain(|dir, view| {
+            if view.stamp.is_none() || view.refs.len() > remaining {
+                return false;
+            }
+            let size = view
+                .refs
+                .iter()
+                .fold(dir.as_os_str().len(), |size, (name, oid)| {
+                    size.saturating_add(name.len() + oid.as_ref().map_or(0, String::len))
+                });
+            if size > bytes {
+                return false;
+            }
+            bytes -= size;
+            remaining -= view.refs.len();
+            true
+        });
+    }
 }
 
 #[cfg(test)]
@@ -547,6 +705,96 @@ mod tests {
             oid.as_deref(),
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         );
+    }
+
+    #[test]
+    fn packed_batch_matches_individual_lookup_with_malformed_and_duplicate_lines() {
+        let root = temp_test_dir("packed-batch");
+        std::fs::write(
+            root.join("packed-refs"),
+            "# header\none refs/heads/first\n^peeled\ntwo refs/heads/second\n\
+             duplicate refs/heads/first\nmalformed\nafter refs/heads/after\n",
+        )
+        .unwrap();
+        let names = [
+            "refs/heads/first",
+            "refs/heads/second",
+            "refs/heads/after",
+            "refs/heads/absent",
+        ];
+        let mut requests = PackedRefRequests::default();
+        for name in names {
+            requests.add(&root, name);
+        }
+
+        let mut cache = PackedRefsCache::default();
+        cache.resolve(requests, SystemTime::now());
+        for name in names {
+            assert_eq!(cache.oid(&root, name), read_ref_oid(&root, name).as_deref());
+        }
+        assert_eq!(cache.oid(&root, names[0]), Some("one"));
+        assert_eq!(cache.oid(&root, names[2]), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn packed_view_reloads_same_mtime_replacement_and_drops_failed_or_closed_repos() {
+        let root = temp_test_dir("packed-replaced");
+        let path = root.join("packed-refs");
+        let name = "refs/heads/main";
+        std::fs::write(&path, format!("one {name}\n")).unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let mut cache = PackedRefsCache::default();
+        let mut refresh = |now| {
+            let mut requests = PackedRefRequests::default();
+            requests.add(&root, name);
+            cache.resolve(requests, now);
+            let result = cache.oid(&root, name).map(str::to_string);
+            cache.retain_reusable();
+            result
+        };
+        let settled = || SystemTime::now() + std::time::Duration::from_secs(10);
+        assert_eq!(refresh(settled()).as_deref(), Some("one"));
+
+        let replacement = root.join("replacement");
+        std::fs::write(&replacement, format!("two {name}\n")).unwrap();
+        File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        assert_eq!(refresh(settled()).as_deref(), Some("two"));
+
+        std::fs::write(&path, [0xff]).unwrap();
+        assert_eq!(refresh(settled()), None);
+
+        std::fs::write(&path, format!("two {name}\n")).unwrap();
+        assert_eq!(refresh(settled()).as_deref(), Some("two"));
+        cache.resolve(PackedRefRequests::default(), settled());
+        assert_eq!(cache.oid(&root, name), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recent_packed_file_is_usable_for_this_poll_only() {
+        let root = temp_test_dir("packed-recent");
+        let name = "refs/heads/main";
+        std::fs::write(root.join("packed-refs"), format!("one {name}\n")).unwrap();
+        let now = std::fs::metadata(root.join("packed-refs"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let mut requests = PackedRefRequests::default();
+        requests.add(&root, name);
+
+        let mut cache = PackedRefsCache::default();
+        cache.resolve(requests, now);
+        assert_eq!(cache.oid(&root, name), Some("one"));
+        cache.retain_reusable();
+        assert_eq!(cache.oid(&root, name), None);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

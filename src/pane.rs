@@ -49,10 +49,10 @@ use self::background_agent::{AgentJobStatus, AgentJobTracker};
 use self::detection_schedule::{
     DetectionActivity, DetectionTimer, ForegroundGroupProbe, TimerSignal, QUIET_SAMPLE,
 };
-pub(crate) use self::output_watch::OutputWaitSlot;
 use self::output_watch::OutputWatch;
 #[cfg(test)]
 pub(crate) use self::output_watch::TestOutputWatch;
+pub(crate) use self::output_watch::{OutputReadOptions, OutputWaitSlot};
 pub(crate) use self::resize::BackgroundPaneResizer;
 use self::resize::{pane_size, PaneSize, ResizeEffects, ResizeTarget};
 #[cfg(unix)]
@@ -2070,7 +2070,7 @@ impl Drop for PaneRuntime {
         if self.shutdown_state != PaneShutdownState::Finished {
             Self::prepare_shutdown_batch(std::slice::from_mut(self), |runtime| runtime).terminate();
         }
-        self.output_watch.notify();
+        self.output_watch.viewport_changed();
     }
 }
 
@@ -3953,6 +3953,25 @@ impl PaneRuntime {
         slot.arm(&self.output_watch);
     }
 
+    pub(crate) fn watch_output_snapshot(
+        &self,
+        slot: &OutputWaitSlot,
+        options: OutputReadOptions,
+        extract: impl FnOnce() -> TerminalReadSnapshot,
+    ) -> Arc<TerminalReadSnapshot> {
+        let _content_guard = self
+            .content_write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.arm_output_wait(slot);
+        #[cfg(windows)]
+        let fallback_pending = || self.terminal.recent_fallback_pending();
+        #[cfg(not(windows))]
+        let fallback_pending = || false;
+        self.output_watch
+            .read(self.content_seq(), options, fallback_pending, extract)
+    }
+
     pub(crate) fn content_seq(&self) -> u64 {
         self.content_seq.load(Ordering::Acquire)
     }
@@ -4020,14 +4039,14 @@ impl PaneRuntime {
     /// Scroll up by N lines (into scrollback history).
     pub fn scroll_up(&self, lines: usize) {
         self.terminal.scroll_up(lines);
-        self.output_watch.notify();
+        self.output_watch.viewport_changed();
         self.compression.wake();
     }
 
     /// Scroll down by N lines (toward live output).
     pub fn scroll_down(&self, lines: usize) {
         self.terminal.scroll_down(lines);
-        self.output_watch.notify();
+        self.output_watch.viewport_changed();
         self.compression.wake();
     }
 
@@ -4049,14 +4068,14 @@ impl PaneRuntime {
     /// Reset scroll to live view (offset = 0).
     pub fn scroll_reset(&self) {
         self.terminal.scroll_reset();
-        self.output_watch.notify();
+        self.output_watch.viewport_changed();
         self.compression.wake();
     }
 
     /// Set scrollback offset measured from the live bottom of the terminal.
     pub fn set_scroll_offset_from_bottom(&self, lines: usize) {
         self.terminal.set_scroll_offset_from_bottom(lines);
-        self.output_watch.notify();
+        self.output_watch.viewport_changed();
         self.compression.wake();
     }
 

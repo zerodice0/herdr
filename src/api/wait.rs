@@ -1,6 +1,3 @@
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
-
 use regex::Regex;
 
 use crate::api::schema::{
@@ -9,8 +6,8 @@ use crate::api::schema::{
     SubscriptionEventEnvelope, SuccessResponse,
 };
 use crate::api::server::{
-    dispatch_to_app_with_caller_timeout, dispatch_to_app_with_timeout, should_stop_connection,
-    APP_RESPONSE_TIMEOUT, CONNECTION_POLL_INTERVAL,
+    dispatch_to_app_with_caller_timeout, dispatch_to_app_with_timeout, dispatch_watched_read,
+    ConnectionContext, APP_RESPONSE_TIMEOUT, CONNECTION_POLL_INTERVAL,
 };
 use crate::api::subscriptions::ActiveSubscription;
 use crate::api::subscriptions::{match_output, output_match_read_source};
@@ -30,7 +27,7 @@ pub(super) fn wait_for_output(
     params: crate::api::schema::PaneWaitForOutputParams,
     stream: &mut LocalStream,
     api_tx: &ApiRequestSender,
-    running: &Arc<AtomicBool>,
+    connection: ConnectionContext<'_>,
 ) -> std::io::Result<Option<String>> {
     crate::logging::api_wait_started(&request_id, &params.pane_id, params.timeout_ms);
     let deadline = params
@@ -49,73 +46,62 @@ pub(super) fn wait_for_output(
                             message: err.to_string(),
                         },
                     })
-                    .unwrap(),
+                    .map_err(std::io::Error::other)?,
                 ));
             }
         },
         crate::api::schema::OutputMatch::Substring { .. } => None,
     };
 
-    let output = crate::pane::OutputWaitSlot::default();
+    let connection = connection.watch(stream);
+    let output = crate::pane::OutputWaitSlot::new(connection.signal());
     let mut recheck_delay = OUTPUT_RECHECK_MIN_DELAY;
-    if should_stop_connection(stream, running)? {
+    if connection.should_stop(stream)? {
         crate::logging::api_wait_completed(&request_id, &params.pane_id, "client_disconnected");
         return Ok(None);
     }
 
     loop {
-        let read_request = Request {
-            id: format!("{request_id}:read"),
-            method: Method::PaneRead(crate::api::schema::PaneReadParams {
+        let read = match dispatch_watched_read(
+            format!("{request_id}:read"),
+            crate::api::schema::PaneReadParams {
                 pane_id: params.pane_id.clone(),
                 source: output_match_read_source(&params.source),
                 lines: params.lines,
                 format: crate::api::schema::ReadFormat::Text,
                 strip_ansi: params.strip_ansi,
-                intent: crate::api::schema::ReadIntent::Watch(output.clone()),
-            }),
-        };
-        let response =
-            dispatch_to_app_with_timeout(read_request, api_tx, Some(APP_RESPONSE_TIMEOUT));
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&response) else {
-            return Ok(Some(response));
-        };
-        if value.get("error").is_some() {
-            let mut value = value;
-            value["id"] = serde_json::Value::String(request_id.clone());
-            return Ok(Some(serde_json::to_string(&value).unwrap()));
-        }
-
-        let read_value = value["result"]["read"].clone();
-        let Ok(read) = serde_json::from_value::<crate::api::schema::PaneReadResult>(read_value)
-        else {
-            return Ok(Some(
-                serde_json::to_string(&ErrorResponse {
-                    id: request_id,
-                    error: ErrorBody {
-                        code: "internal_error".into(),
-                        message: "failed to decode pane read result".into(),
-                    },
-                })
-                .unwrap(),
-            ));
+                intent: crate::api::schema::ReadIntent::Interactive,
+            },
+            &output,
+            api_tx,
+        ) {
+            Ok(read) => read,
+            Err(mut error) => {
+                error.id = request_id;
+                // This wait historically re-encoded application errors as a JSON value.
+                return serde_json::to_value(error)
+                    .and_then(|value| serde_json::to_string(&value))
+                    .map(Some)
+                    .map_err(std::io::Error::other);
+            }
         };
 
-        let matched_line = match_output(&read.text, &params.r#match, regex.as_ref());
-        if matched_line.is_some() {
-            let revision = read.revision;
+        if let Some(matched_line) =
+            match_output(&read.snapshot.text, &params.r#match, regex.as_ref())
+        {
+            let revision = read.read.revision;
             crate::logging::api_wait_completed(&request_id, &params.pane_id, "matched");
             return Ok(Some(
                 serde_json::to_string(&SuccessResponse {
                     id: request_id,
                     result: ResponseResult::OutputMatched {
-                        pane_id: read.pane_id.clone(),
+                        pane_id: read.read.pane_id.clone(),
                         revision,
-                        matched_line,
-                        read,
+                        matched_line: Some(matched_line.to_owned()),
+                        read: read.into_wire(),
                     },
                 })
-                .unwrap(),
+                .map_err(std::io::Error::other)?,
             ));
         }
 
@@ -130,20 +116,29 @@ pub(super) fn wait_for_output(
                             message: "timed out waiting for output match".into(),
                         },
                     })
-                    .unwrap(),
+                    .map_err(std::io::Error::other)?,
                 ));
             }
 
+            let seen = connection.signal().generation();
             let waiting_since = std::time::Instant::now();
-            let changed = output.wait(poll_wait(deadline));
+            if !output.has_changed() && !connection.should_stop(stream)? {
+                connection.wait_after(seen, deadline);
+            }
+            let changed = output.has_changed();
             if waiting_since.elapsed() >= OUTPUT_QUIET_INTERVAL {
                 recheck_delay = OUTPUT_RECHECK_MIN_DELAY;
             }
             if changed {
-                std::thread::sleep(recheck_delay.min(poll_wait(deadline)));
+                let seen = connection.signal().generation();
+                if !connection.should_stop(stream)? {
+                    let check_at = std::time::Instant::now() + recheck_delay;
+                    let check_at = deadline.map_or(check_at, |deadline| deadline.min(check_at));
+                    connection.wait_after(seen, Some(check_at));
+                }
                 recheck_delay = (recheck_delay * 2).min(CONNECTION_POLL_INTERVAL);
             }
-            if should_stop_connection(stream, running)? {
+            if connection.should_stop(stream)? {
                 crate::logging::api_wait_completed(
                     &request_id,
                     &params.pane_id,
@@ -164,7 +159,7 @@ pub(super) fn wait_for_agent(
     stream: &mut LocalStream,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
-    running: &Arc<AtomicBool>,
+    connection: ConnectionContext<'_>,
 ) -> std::io::Result<Option<String>> {
     let last_event_sequence = event_hub.current_sequence();
     let initial = match agent_get(&request_id, &params.target, api_tx) {
@@ -195,7 +190,7 @@ pub(super) fn wait_for_agent(
         stream,
         api_tx,
         event_hub,
-        running,
+        connection,
     )? {
         Some(AgentWaitOutcome::Matched(agent)) => agent_wait_success(request_id, *agent).map(Some),
         Some(AgentWaitOutcome::Response(response)) => Ok(Some(response)),
@@ -209,7 +204,7 @@ pub(super) fn prompt_agent(
     stream: &mut LocalStream,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
-    running: &Arc<AtomicBool>,
+    connection: ConnectionContext<'_>,
 ) -> std::io::Result<Option<String>> {
     let Some(wait) = params.wait.clone() else {
         return Ok(Some(dispatch_to_app_with_timeout(
@@ -307,7 +302,7 @@ pub(super) fn prompt_agent(
             stream,
             api_tx,
             event_hub,
-            running,
+            connection,
         )?
         else {
             return Ok(None);
@@ -338,7 +333,7 @@ pub(super) fn prompt_agent(
         stream,
         api_tx,
         event_hub,
-        running,
+        connection,
     )?
     else {
         return Ok(None);
@@ -396,7 +391,7 @@ fn wait_for_resolved_agent(
     stream: &mut LocalStream,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
-    running: &Arc<AtomicBool>,
+    connection: ConnectionContext<'_>,
 ) -> std::io::Result<Option<AgentWaitOutcome>> {
     let deadline = wait
         .timeout_ms
@@ -409,27 +404,27 @@ fn wait_for_resolved_agent(
         .filter(|name| name.as_str() == wait.target)
         .cloned();
     let expected_agent = wait.initial.agent.clone();
-    let pane_id = wait.initial.pane_id.clone();
+    let connection = connection.watch(stream);
+    let events = event_hub.agent_events(&wait.initial.pane_id, connection.signal());
     let mut last_event_sequence = wait.last_event_sequence;
 
     loop {
-        if should_stop_connection(stream, running)? {
+        let seen = connection.signal().generation();
+        if connection.should_stop(stream)? {
             return Ok(None);
         }
 
         let mut should_probe = false;
         let mut matched_event_status = None;
-        for (sequence, event) in event_hub.events_after(last_event_sequence) {
-            last_event_sequence = sequence;
-            match event.data {
+        for (_, event) in events.events_after(&mut last_event_sequence) {
+            match &event.data {
                 EventData::PaneAgentDetected {
-                    pane_id: event_pane,
                     agent,
                     released,
                     final_status,
                     ..
-                } if event_pane == pane_id => {
-                    if released {
+                } => {
+                    if *released {
                         if let Some(status) = final_status
                             .filter(|status| wait.until.contains(status))
                             .or(matched_event_status)
@@ -442,39 +437,23 @@ fn wait_for_resolved_agent(
                             .map(AgentWaitOutcome::Response)
                             .map(Some);
                     }
-                    if agent.is_some() && expected_agent.is_some() && agent != expected_agent {
+                    if agent.is_some() && expected_agent.is_some() && agent != &expected_agent {
                         return agent_wait_not_running(request_id)
                             .map(AgentWaitOutcome::Response)
                             .map(Some);
                     }
                     should_probe = true;
                 }
-                EventData::PaneAgentStatusChanged {
-                    pane_id: event_pane,
-                    agent_status,
-                    ..
-                } if event_pane == pane_id => {
-                    if wait.accept_transient_status && wait.until.contains(&agent_status) {
-                        matched_event_status = Some(agent_status);
+                EventData::PaneAgentStatusChanged { agent_status, .. } => {
+                    if wait.accept_transient_status && wait.until.contains(agent_status) {
+                        matched_event_status = Some(*agent_status);
                     }
                     should_probe = true;
                 }
-                EventData::PaneUpdated { pane } if pane.pane_id == pane_id => should_probe = true,
-                EventData::PaneMoved {
-                    previous_pane_id, ..
-                } if previous_pane_id == pane_id => {
-                    return agent_wait_not_running(request_id)
-                        .map(AgentWaitOutcome::Response)
-                        .map(Some);
-                }
-                EventData::PaneClosed {
-                    pane_id: event_pane,
-                    ..
-                }
-                | EventData::PaneExited {
-                    pane_id: event_pane,
-                    ..
-                } if event_pane == pane_id => {
+                EventData::PaneUpdated { .. } => should_probe = true,
+                EventData::PaneMoved { .. }
+                | EventData::PaneClosed { .. }
+                | EventData::PaneExited { .. } => {
                     return agent_wait_not_running(request_id)
                         .map(AgentWaitOutcome::Response)
                         .map(Some);
@@ -538,17 +517,8 @@ fn wait_for_resolved_agent(
                 .map(AgentWaitOutcome::Response)
                 .map(Some);
         }
-        event_hub.wait_after(last_event_sequence, poll_wait(deadline));
+        connection.wait_after(seen, deadline);
     }
-}
-
-/// How long to wait for the next event before rechecking the connection and deadline.
-fn poll_wait(deadline: Option<std::time::Instant>) -> std::time::Duration {
-    deadline.map_or(CONNECTION_POLL_INTERVAL, |deadline| {
-        deadline
-            .saturating_duration_since(std::time::Instant::now())
-            .min(CONNECTION_POLL_INTERVAL)
-    })
 }
 
 fn prompt_activity_statuses() -> Vec<crate::api::schema::AgentStatus> {
@@ -738,7 +708,7 @@ pub(super) fn wait_for_event(
     stream: &mut LocalStream,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
-    running: &Arc<AtomicBool>,
+    connection: ConnectionContext<'_>,
 ) -> std::io::Result<Option<String>> {
     let deadline = params
         .timeout_ms
@@ -746,7 +716,11 @@ pub(super) fn wait_for_event(
 
     let subscription = match event_match_subscription(&request_id, params.match_event) {
         Ok(subscription) => subscription,
-        Err(response) => return Ok(Some(serde_json::to_string(&response).unwrap())),
+        Err(response) => {
+            return serde_json::to_string(&response)
+                .map(Some)
+                .map_err(std::io::Error::other);
+        }
     };
     let mut active = match ActiveSubscription::new(
         subscription,
@@ -755,18 +729,24 @@ pub(super) fn wait_for_event(
         api_tx,
         event_hub,
         event_hub.current_sequence(),
+        None,
     ) {
         Ok(active) => active,
-        Err(response) => return Ok(Some(serde_json::to_string(&response).unwrap())),
+        Err(response) => {
+            return serde_json::to_string(&response)
+                .map(Some)
+                .map_err(std::io::Error::other);
+        }
     };
 
+    let connection = connection.watch(stream);
+    let _listener = event_hub.listen(connection.signal(), false);
     let mut next_sample = std::time::Instant::now();
     loop {
-        if should_stop_connection(stream, running)? {
+        let seen = connection.signal().generation();
+        if connection.should_stop(stream)? {
             return Ok(None);
         }
-
-        let seen_sequence = event_hub.current_sequence();
         let now = std::time::Instant::now();
         // The last pass before a timeout also samples, so it reports current state.
         let sample_due = now >= next_sample || deadline.is_some_and(|deadline| now >= deadline);
@@ -774,7 +754,7 @@ pub(super) fn wait_for_event(
             next_sample = now + CONNECTION_POLL_INTERVAL;
         }
         match active.poll_for_wait(api_tx, event_hub, sample_due) {
-            Ok(Some(event)) => return Ok(Some(wait_matched_response(&request_id, event))),
+            Ok(Some(event)) => return wait_matched_response(&request_id, event).map(Some),
             Ok(None) => {}
             Err(mut response) if response.error.code == "pane_not_found" => {
                 response.id = request_id;
@@ -794,14 +774,13 @@ pub(super) fn wait_for_event(
                         message: "timed out waiting for event match".into(),
                     },
                 })
-                .unwrap(),
+                .map_err(std::io::Error::other)?,
             ));
         }
 
-        event_hub.wait_after(
-            seen_sequence,
-            poll_wait(deadline)
-                .min(next_sample.saturating_duration_since(std::time::Instant::now())),
+        connection.wait_after(
+            seen,
+            Some(deadline.map_or(next_sample, |d| d.min(next_sample))),
         );
     }
 }
@@ -828,18 +807,10 @@ fn event_match_subscription(
     }
 }
 
-fn wait_matched_response(request_id: &str, event: serde_json::Value) -> String {
-    let Ok(event) = serde_json::from_value::<SubscriptionEventEnvelope>(event) else {
-        return serde_json::to_string(&ErrorResponse {
-            id: request_id.into(),
-            error: ErrorBody {
-                code: "internal_error".into(),
-                message: "failed to decode matched event".into(),
-            },
-        })
-        .unwrap();
-    };
-
+fn wait_matched_response(
+    request_id: &str,
+    event: SubscriptionEventEnvelope,
+) -> std::io::Result<String> {
     let SubscriptionEventData::PaneAgentStatusChanged(data) = event.data else {
         return serde_json::to_string(&ErrorResponse {
             id: request_id.into(),
@@ -848,7 +819,7 @@ fn wait_matched_response(request_id: &str, event: serde_json::Value) -> String {
                 message: "events.wait currently supports pane agent status matches".into(),
             },
         })
-        .unwrap();
+        .map_err(std::io::Error::other);
     };
 
     serde_json::to_string(&SuccessResponse {
@@ -868,7 +839,7 @@ fn wait_matched_response(request_id: &str, event: serde_json::Value) -> String {
             },
         },
     })
-    .unwrap()
+    .map_err(std::io::Error::other)
 }
 
 #[cfg(test)]

@@ -84,6 +84,56 @@ fn copy_buffer_region(buffer: &Buffer, area: Rect) -> Buffer {
     Buffer { area, content }
 }
 
+fn bound_overlay_hyperlinks(frame: &mut FrameData) {
+    // Keep the table stable for the lifetime of the overlay base, including links
+    // currently hidden by the modal. Only a new base can introduce other links.
+    // A clipped pane can supply more entries than there are screen cells.
+    if frame.hyperlinks.len() <= frame.cells.len() {
+        return;
+    }
+    let mut old = std::mem::take(&mut frame.hyperlinks);
+    let mut remapped = std::collections::HashMap::new();
+    for cell in &mut frame.cells {
+        if let Some(id) = cell.hyperlink {
+            cell.hyperlink = Some(*remapped.entry(id).or_insert_with(|| {
+                let next = frame.hyperlinks.len() as u32;
+                frame.hyperlinks.push(std::mem::take(&mut old[id as usize]));
+                next
+            }));
+        }
+    }
+}
+
+fn copy_overlay_hyperlinks(frame: &FrameData, base: &Buffer) -> Vec<Option<u32>> {
+    let mut links = Vec::new();
+    if frame.hyperlinks.is_empty() {
+        return links;
+    }
+    let width = usize::from(base.area.width);
+    for (row, (y, cells)) in (base.area.y..base.area.bottom())
+        .zip(base.content.chunks_exact(width))
+        .enumerate()
+    {
+        let start = usize::from(y) * usize::from(frame.width) + usize::from(base.area.x);
+        for (col, (cell, source)) in cells
+            .iter()
+            .zip(&frame.cells[start..start + width])
+            .enumerate()
+        {
+            if let Some(id) = source
+                .hyperlink
+                .filter(|_| source.symbol.as_str() == cell.symbol())
+            {
+                if links.is_empty() {
+                    links.resize(base.content.len(), None);
+                }
+                links[row * width + col] = Some(id);
+            }
+        }
+    }
+    links
+}
+
 struct OverlayBase {
     kind: ClientShellOverlayKind,
     mode: ClientShellMode,
@@ -125,6 +175,8 @@ impl OverlayBase {
 pub(super) struct RetainedOverlay {
     stamp: OverlayBase,
     base: Buffer,
+    // Indices into the presented frame's table, empty for an unlinked base region.
+    base_hyperlinks: Vec<Option<u32>>,
     scratch: Buffer,
     cover: Rect,
     #[cfg(test)]
@@ -142,11 +194,14 @@ impl RetainedOverlay {
         {
             self.cells_visited = 0;
         }
-        for (y, after) in (area.y..area.bottom()).zip(self.scratch.content.chunks_exact(width)) {
+        for (row, (y, after)) in (area.y..area.bottom())
+            .zip(self.scratch.content.chunks_exact(width))
+            .enumerate()
+        {
             let start = buffer_row_start(displayed, area.x, y);
             let before = &displayed.content[start..start + width];
             let mut repaint_tail = 0usize;
-            for (x, (old, new)) in (area.x..area.right()).zip(before.iter().zip(after)) {
+            for (col, (old, new)) in before.iter().zip(after).enumerate() {
                 #[cfg(test)]
                 {
                     self.cells_visited += 1;
@@ -154,7 +209,15 @@ impl RetainedOverlay {
                 if old == new && repaint_tail == 0 {
                     continue;
                 }
-                let cell = CellData::from_ratatui_cell(new);
+                let mut cell = CellData::from_ratatui_cell(new);
+                let index = row * width + col;
+                // As in a full composition, styling alone does not remove a link.
+                cell.hyperlink = self
+                    .base_hyperlinks
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .filter(|_| self.base.content[index].symbol() == new.symbol());
                 repaint_tail = repaint_tail.saturating_sub(1);
                 if old.symbol() != new.symbol()
                     && (!old.symbol().is_ascii() || old.symbol().len() > 1)
@@ -166,7 +229,7 @@ impl RetainedOverlay {
                         repaint_tail = repaint_tail.max(old_width - 1);
                     }
                 }
-                push_cell(&mut patch, x, y, cell);
+                push_cell(&mut patch, area.x + col as u16, y, cell);
             }
             if repaint_tail != 0 && area.right() != displayed.area.right() {
                 return None;
@@ -1437,8 +1500,6 @@ impl ClientShellState {
                 .filter(|_| {
                     layout.mobile_header.is_empty()
                     && self.hits.popup.is_none()
-                    // OSC 8 URI interning can reorder links outside the changed rectangle.
-                    && frame.hyperlinks.is_empty()
                     // Keep the full path for layouts where narrow widgets clip content.
                     && cols >= 48
                     && rows >= 16
@@ -1470,15 +1531,19 @@ impl ClientShellState {
                             })
                             .collect(),
                     };
-                    (stamp, copy_buffer_region(composed, area))
+                    bound_overlay_hyperlinks(&mut frame);
+                    let base = copy_buffer_region(composed, area);
+                    let links = copy_overlay_hyperlinks(&frame, &base);
+                    (stamp, base, links)
                 });
             let rendered = view.paint(composed, overlay_layout)?;
             occlusion.cover(rendered.area);
-            if let Some((stamp, base)) = retained {
+            if let Some((stamp, base, base_hyperlinks)) = retained {
                 self.retained_overlay = Some(RetainedOverlay {
                     stamp,
                     scratch: Buffer::empty(base.area),
                     base,
+                    base_hyperlinks,
                     cover: rendered.area,
                     #[cfg(test)]
                     cells_visited: 0,
@@ -1487,10 +1552,11 @@ impl ClientShellState {
             frame.cursor = self.hits.install_overlay(overlay.kind(), rendered);
         }
         if buffered {
-            if frame.hyperlinks.is_empty() {
+            if frame.hyperlinks.is_empty() || self.retained_overlay.is_some() {
                 for (target, source) in frame.cells.iter_mut().zip(&buffer.content) {
                     if target.symbol.as_str() != source.symbol() {
                         target.symbol = source.symbol().into();
+                        target.hyperlink = None;
                     }
                     target.write_ratatui_style(source);
                     target.skip = source.skip;

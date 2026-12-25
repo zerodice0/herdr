@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::collections::{hash_map::Entry, HashMap};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::api::schema::{
@@ -5,6 +8,7 @@ use crate::api::schema::{
     WorktreeSourceInfo,
 };
 use crate::app::App;
+use crate::workspace::{git_space_metadata, GitSpaceMetadata, Workspace};
 
 use super::responses::{encode_error, encode_success};
 
@@ -45,16 +49,141 @@ struct WorktreeSource {
     repo_name: String,
 }
 
+struct CheckoutPath {
+    canonical: PathBuf,
+    // The outer Option distinguishes a skipped Git lookup from a cached miss.
+    git: Option<Option<GitSpaceMetadata>>,
+}
+
+// Filesystem observations are local to one synchronous API phase; discard them
+// before workspaces are mutated or control returns to the event loop.
+#[derive(Default)]
+struct CheckoutPaths(HashMap<OsString, CheckoutPath>);
+
+impl CheckoutPaths {
+    fn resolve(&mut self, path: OsString, discover_git: bool) -> &CheckoutPath {
+        match self.0.entry(path) {
+            Entry::Occupied(mut entry) => {
+                if discover_git && entry.get().git.is_none() {
+                    let git = git_space_metadata(Path::new(entry.key()));
+                    entry.get_mut().git = Some(git);
+                }
+                entry.into_mut()
+            }
+            Entry::Vacant(entry) => {
+                let path = Path::new(entry.key());
+                let resolved = CheckoutPath {
+                    canonical: crate::worktree::canonical_or_original(path),
+                    git: discover_git.then(|| git_space_metadata(path)),
+                };
+                entry.insert(resolved)
+            }
+        }
+    }
+
+    fn canonical(&self, path: &Path) -> Cow<'_, Path> {
+        self.0.get(path.as_os_str()).map_or_else(
+            || Cow::Owned(crate::worktree::canonical_or_original(path)),
+            |resolved| Cow::Borrowed(resolved.canonical.as_path()),
+        )
+    }
+
+    fn workspace<'a>(
+        &'a mut self,
+        app: &App,
+        workspace: &'a Workspace,
+    ) -> Option<(&'a Path, Option<&'a str>)> {
+        if let Some(space) = workspace.worktree_space() {
+            // Explicit checkout provenance must not be overridden by shell navigation.
+            let resolved = self.resolve(space.checkout_path.as_os_str().to_owned(), false);
+            return Some((&resolved.canonical, None));
+        }
+
+        let cwd =
+            workspace.resolved_identity_cwd_from(&app.state.terminals, &app.terminal_runtimes)?;
+        let cached_git = workspace.git_space();
+        let resolved = self.resolve(cwd.into_os_string(), cached_git.is_none());
+        let git = cached_git.or_else(|| resolved.git.as_ref().and_then(Option::as_ref));
+        Some((
+            &resolved.canonical,
+            git.map(|space| space.checkout_key.as_str()),
+        ))
+    }
+}
+
+#[derive(Default)]
+struct OpenCheckoutIndex {
+    by_path: HashMap<PathBuf, usize>,
+    // Git metadata uses a display key; exact path matches still use Path equality.
+    by_git_key: HashMap<String, usize>,
+}
+
+impl OpenCheckoutIndex {
+    fn insert(&mut self, path: &Path, git_key: Option<&str>, idx: usize) {
+        if !self.by_path.contains_key(path) {
+            self.by_path.insert(path.to_path_buf(), idx);
+        }
+        if let Some(key) = git_key {
+            if !self.by_git_key.contains_key(key) {
+                self.by_git_key.insert(key.to_owned(), idx);
+            }
+        }
+    }
+
+    fn get(&self, checkout: &Path) -> Option<usize> {
+        self.by_path
+            .get(checkout)
+            .into_iter()
+            .chain(self.by_git_key.get(checkout.to_string_lossy().as_ref()))
+            .min()
+            .copied()
+    }
+}
+
 impl App {
     fn finish_worktree_list(
         &self,
         id: String,
-        source: WorktreeSource,
+        mut source: WorktreeSource,
         entries: Vec<crate::worktree::ExistingWorktree>,
     ) -> String {
+        let mut paths = CheckoutPaths::default();
+        let mut open = OpenCheckoutIndex::default();
+        for (idx, workspace) in self.state.workspaces.iter().enumerate() {
+            if source.workspace_idx.is_none()
+                && matches_parent_workspace(workspace, &source.repo_key)
+            {
+                source.workspace_idx = Some(idx);
+            }
+            if let Some((path, git_key)) = paths.workspace(self, workspace) {
+                open.insert(path, git_key, idx);
+            }
+        }
+        let source_repo_root = &source.source_repo_root;
+        let repo_root = paths.canonical(source_repo_root);
+        let canonical_checkout = |path: &Path| {
+            if path.as_os_str() == source_repo_root.as_os_str() {
+                Cow::Borrowed(repo_root.as_ref())
+            } else {
+                paths.canonical(path)
+            }
+        };
+        if source.workspace_idx.is_none() {
+            source.workspace_idx = open.get(&canonical_checkout(&source.source_checkout_path));
+        }
         let worktrees = entries
             .into_iter()
-            .map(|entry| self.worktree_info_for_entry(&source, entry))
+            .map(|entry| {
+                let path = canonical_checkout(&entry.path);
+                let is_linked_worktree = path.as_ref() != repo_root.as_ref();
+                let open_workspace_id = open.get(&path).map(|idx| self.public_workspace_id(idx));
+                worktree_info_for_entry(
+                    entry,
+                    &source.repo_name,
+                    is_linked_worktree,
+                    open_workspace_id,
+                )
+            })
             .collect();
 
         encode_success(
@@ -76,11 +205,15 @@ impl App {
         if entry.is_bare || entry.is_prunable {
             return encode_error(id, "worktree_not_found", "worktree cannot be opened");
         }
-        let canonical_path = crate::worktree::canonical_or_original(&entry.path);
-        let target_matches =
-            crate::workspace::git_space_metadata(&entry.path).is_some_and(|space| {
+        let mut paths = CheckoutPaths::default();
+        let target = paths.resolve(entry.path.as_os_str().to_owned(), true);
+        let target_matches = target
+            .git
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_some_and(|space| {
                 space.key == source.repo_key
-                    && space.checkout_key == canonical_path.display().to_string()
+                    && space.checkout_key.as_str() == target.canonical.to_string_lossy().as_ref()
             });
         if !target_matches {
             return encode_error(
@@ -89,9 +222,32 @@ impl App {
                 "worktree checkout changed during discovery; retry the request",
             );
         }
-        let canonical_source = crate::worktree::canonical_or_original(&source.source_checkout_path);
+        let canonical_path = target.canonical.clone();
+        let canonical_source = paths.canonical(&source.source_checkout_path).into_owned();
         let target_is_source = canonical_path == canonical_source;
-        let already_open = self.open_workspace_idx_for_checkout(&canonical_path);
+        let is_linked_worktree =
+            if source.source_repo_root.as_os_str() == source.source_checkout_path.as_os_str() {
+                !target_is_source
+            } else {
+                canonical_path.as_path() != paths.canonical(&source.source_repo_root).as_ref()
+            };
+        source.workspace_idx = source
+            .workspace_idx
+            .or_else(|| self.find_parent_workspace_by_key(&source.repo_key));
+        let already_open = if source.workspace_idx.is_some() {
+            self.open_workspace_idxs_for_checkouts(&mut paths, [&canonical_path])[0]
+        } else if target_is_source {
+            let [idx] = self.open_workspace_idxs_for_checkouts(&mut paths, [&canonical_path]);
+            source.workspace_idx = idx;
+            idx
+        } else {
+            let [parent, target] = self.open_workspace_idxs_for_checkouts(
+                &mut paths,
+                [&canonical_source, &canonical_path],
+            );
+            source.workspace_idx = parent;
+            target
+        };
         let defer_source_created_event = target_is_source && already_open.is_none();
         let created_source_workspace =
             match self.ensure_source_parent_membership(&mut source, !defer_source_created_event) {
@@ -121,7 +277,7 @@ impl App {
             &source,
             ws_idx,
             entry.path.clone(),
-            canonical_path != crate::worktree::canonical_or_original(&source.source_repo_root),
+            is_linked_worktree,
             !created_workspace,
         );
         if let Some(label) = params.label {
@@ -146,7 +302,21 @@ impl App {
         }
 
         let tab_idx = self.state.workspaces[ws_idx].active_tab;
-        let worktree = self.worktree_info_for_entry(&source, entry);
+        // Assigning explicit parent membership can add an earlier match when
+        // the requested checkout is the parent itself.
+        let open_idx = if target_is_source {
+            source
+                .workspace_idx
+                .map_or(ws_idx, |parent| parent.min(ws_idx))
+        } else {
+            ws_idx
+        };
+        let worktree = worktree_info_for_entry(
+            entry,
+            &source.repo_name,
+            is_linked_worktree,
+            Some(self.public_workspace_id(open_idx)),
+        );
         self.emit_worktree_opened_event(ws_idx, worktree.clone(), already_open.is_some());
         encode_success(
             id,
@@ -311,9 +481,6 @@ impl App {
         source: &mut WorktreeSource,
         emit_created_event: bool,
     ) -> Result<bool, ApiFailure> {
-        if source.workspace_idx.is_none() {
-            source.workspace_idx = self.find_parent_workspace_by_key(&source.repo_key);
-        }
         let mut created_parent = false;
         if source.workspace_idx.is_none() {
             let ws_idx = self
@@ -342,13 +509,10 @@ impl App {
     }
 
     fn find_parent_workspace_by_key(&self, repo_key: &str) -> Option<usize> {
-        self.state.workspaces.iter().position(|ws| {
-            ws.worktree_space()
-                .is_some_and(|space| space.key == repo_key && !space.is_linked_worktree)
-                || ws
-                    .git_space()
-                    .is_some_and(|space| space.key == repo_key && !space.is_linked_worktree)
-        })
+        self.state
+            .workspaces
+            .iter()
+            .position(|workspace| matches_parent_workspace(workspace, repo_key))
     }
 
     fn mark_worktree_membership(
@@ -399,27 +563,6 @@ impl App {
         }
     }
 
-    fn worktree_info_for_entry(
-        &self,
-        source: &WorktreeSource,
-        entry: crate::worktree::ExistingWorktree,
-    ) -> WorktreeInfo {
-        let canonical_path = crate::worktree::canonical_or_original(&entry.path);
-        let repo_root = crate::worktree::canonical_or_original(&source.source_repo_root);
-        WorktreeInfo {
-            path: entry.path.display().to_string(),
-            branch: entry.branch,
-            is_bare: entry.is_bare,
-            is_detached: entry.is_detached,
-            is_prunable: entry.is_prunable,
-            is_linked_worktree: canonical_path != repo_root,
-            open_workspace_id: self
-                .open_workspace_idx_for_checkout(&canonical_path)
-                .map(|idx| self.public_workspace_id(idx)),
-            label: source.repo_name.clone(),
-        }
-    }
-
     pub(crate) fn worktree_info_for_membership(
         &self,
         membership: &crate::workspace::WorktreeSpaceMembership,
@@ -439,34 +582,33 @@ impl App {
         }
     }
 
-    pub(crate) fn open_workspace_idx_for_checkout(&self, checkout_path: &Path) -> Option<usize> {
-        let canonical_checkout = crate::worktree::canonical_or_original(checkout_path);
-        let checkout_key = canonical_checkout.display().to_string();
-        self.state.workspaces.iter().position(|ws| {
-            if let Some(space) = ws.worktree_space() {
-                // Explicit checkout provenance must not be overridden by shell navigation.
-                return crate::worktree::canonical_or_original(&space.checkout_path)
-                    == canonical_checkout;
-            }
+    fn open_workspace_idx_for_checkout(&self, checkout_path: &Path) -> Option<usize> {
+        let canonical = crate::worktree::canonical_or_original(checkout_path);
+        self.open_workspace_idxs_for_checkouts(&mut CheckoutPaths::default(), [&canonical])[0]
+    }
 
-            let git_space = ws.git_space().cloned().or_else(|| {
-                ws.resolved_identity_cwd_from(&self.state.terminals, &self.terminal_runtimes)
-                    .as_deref()
-                    .and_then(crate::workspace::git_space_metadata)
-            });
-            if git_space
-                .as_ref()
-                .is_some_and(|metadata| metadata.checkout_key == checkout_key)
-            {
-                return true;
+    fn open_workspace_idxs_for_checkouts<const N: usize>(
+        &self,
+        paths: &mut CheckoutPaths,
+        checkouts: [&Path; N],
+    ) -> [Option<usize>; N] {
+        let keys = checkouts.map(Path::to_string_lossy);
+        let mut matches = [None; N];
+        let mut remaining = N;
+        for (idx, workspace) in self.state.workspaces.iter().enumerate() {
+            if let Some((path, git_key)) = paths.workspace(self, workspace) {
+                for ((matched, checkout), key) in matches.iter_mut().zip(checkouts).zip(&keys) {
+                    if matched.is_none() && (checkout == path || git_key == Some(key.as_ref())) {
+                        *matched = Some(idx);
+                        remaining -= 1;
+                    }
+                }
+                if remaining == 0 {
+                    break;
+                }
             }
-
-            ws.resolved_identity_cwd_from(&self.state.terminals, &self.terminal_runtimes)
-                .as_deref()
-                .is_some_and(|cwd| {
-                    crate::worktree::canonical_or_original(cwd) == canonical_checkout
-                })
-        })
+        }
+        matches
     }
 
     pub(crate) fn worktree_info_for_workspace(&self, ws_idx: usize) -> Option<WorktreeInfo> {
@@ -528,6 +670,33 @@ impl App {
     }
 }
 
+fn matches_parent_workspace(workspace: &Workspace, repo_key: &str) -> bool {
+    workspace
+        .worktree_space()
+        .is_some_and(|space| space.key == repo_key && !space.is_linked_worktree)
+        || workspace
+            .git_space()
+            .is_some_and(|space| space.key == repo_key && !space.is_linked_worktree)
+}
+
+fn worktree_info_for_entry(
+    entry: crate::worktree::ExistingWorktree,
+    label: &str,
+    is_linked_worktree: bool,
+    open_workspace_id: Option<String>,
+) -> WorktreeInfo {
+    WorktreeInfo {
+        path: entry.path.display().to_string(),
+        branch: entry.branch,
+        is_bare: entry.is_bare,
+        is_detached: entry.is_detached,
+        is_prunable: entry.is_prunable,
+        is_linked_worktree,
+        open_workspace_id,
+        label: label.to_owned(),
+    }
+}
+
 fn find_worktree_entry(
     entries: Vec<crate::worktree::ExistingWorktree>,
     path: Option<String>,
@@ -541,26 +710,22 @@ fn find_worktree_entry(
             .find(|entry| crate::worktree::canonical_or_original(&entry.path) == expected)
             .ok_or_else(|| ApiFailure::new("worktree_not_found", "worktree path not found"))
     } else if let Some(branch) = branch {
-        let matches = entries
-            .into_iter()
-            .filter(|entry| {
-                !entry.is_bare
-                    && !entry.is_prunable
-                    && !entry.is_detached
-                    && entry.branch.as_deref() == Some(branch.as_str())
-            })
-            .collect::<Vec<_>>();
-        match matches.len() {
-            0 => Err(ApiFailure::new(
-                "worktree_not_found",
-                "worktree branch not found",
-            )),
-            1 => Ok(matches.into_iter().next().expect("one match should exist")),
-            _ => Err(ApiFailure::new(
+        let mut matches = entries.into_iter().filter(|entry| {
+            !entry.is_bare
+                && !entry.is_prunable
+                && !entry.is_detached
+                && entry.branch.as_deref() == Some(branch.as_str())
+        });
+        let entry = matches
+            .next()
+            .ok_or_else(|| ApiFailure::new("worktree_not_found", "worktree branch not found"))?;
+        if matches.next().is_some() {
+            return Err(ApiFailure::new(
                 "ambiguous_worktree_branch",
                 "multiple worktrees matched branch",
-            )),
+            ));
         }
+        Ok(entry)
     } else {
         Err(ApiFailure::new(
             "invalid_request",
@@ -1886,7 +2051,7 @@ mod tests {
     }
 
     #[test]
-    fn api_worktree_list_reports_open_workspace_ids() {
+    fn api_worktree_list_reports_first_open_workspace_after_shell_cd() {
         let repo = create_committed_repo("api-worktree-list-repo");
         let checkout = unique_temp_path("api-worktree-list-checkout");
         run_git(
@@ -1902,40 +2067,108 @@ mod tests {
             ],
         );
         let mut app = app_with_parent(&repo);
-        let mut child = Workspace::test_new("child");
-        child.identity_cwd = checkout.clone();
-        app.state.workspaces.push(child);
+        let mut first = Workspace::test_new("child-subdir");
+        first.identity_cwd = checkout.join("src");
+        std::fs::create_dir(&first.identity_cwd).unwrap();
+        let first_terminal = first.tabs[0]
+            .terminal_id(first.tabs[0].root_pane)
+            .unwrap()
+            .clone();
+        let mut second = Workspace::test_new("child-root");
+        #[cfg(unix)]
+        {
+            let alias = repo.join("checkout-alias");
+            std::os::unix::fs::symlink(&checkout, &alias).unwrap();
+            second.identity_cwd = alias;
+        }
+        #[cfg(not(unix))]
+        {
+            second.identity_cwd = checkout.clone();
+        }
+        app.state.workspaces.extend([first, second]);
         app.state.ensure_test_terminals();
 
         let workspace_id = app.state.workspaces[0].id.clone();
-        let response = run_deferred_api_request(
-            &mut app,
-            Request {
-                id: "req".into(),
-                method: crate::api::schema::Method::WorktreeList(WorktreeListParams {
-                    workspace_id: Some(workspace_id),
-                    cwd: None,
-                    trust_repository: false,
-                }),
-            },
-        );
-
-        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
-        let ResponseResult::WorktreeList { worktrees, .. } = success.result else {
-            panic!("expected worktree_list response");
-        };
-        let entry = worktrees
-            .iter()
-            .find(|entry| entry.branch.as_deref() == Some("worktree/api-list"))
-            .unwrap();
-        assert_eq!(
-            entry.open_workspace_id.as_deref(),
-            Some(app.state.workspaces[1].id.as_str())
-        );
-        assert!(entry.is_linked_worktree);
+        for (expected, cwd) in [(1, checkout.join("src")), (2, repo.clone())] {
+            app.state.terminals.get_mut(&first_terminal).unwrap().cwd = cwd;
+            let response = run_deferred_api_request(
+                &mut app,
+                Request {
+                    id: "req".into(),
+                    method: crate::api::schema::Method::WorktreeList(WorktreeListParams {
+                        workspace_id: Some(workspace_id.clone()),
+                        ..WorktreeListParams::default()
+                    }),
+                },
+            );
+            let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+            let ResponseResult::WorktreeList { worktrees, .. } = success.result else {
+                panic!("expected worktree_list response");
+            };
+            let entry = worktrees
+                .iter()
+                .find(|entry| entry.branch.as_deref() == Some("worktree/api-list"))
+                .unwrap();
+            assert_eq!(
+                entry.open_workspace_id.as_deref(),
+                Some(app.state.workspaces[expected].id.as_str())
+            );
+            assert!(entry.is_linked_worktree);
+        }
 
         let remove = crate::worktree::build_worktree_remove_command(&repo, &checkout, false, false);
         crate::worktree::run_worktree_command(&remove).unwrap();
+        let _ = std::fs::remove_dir_all(repo);
+    }
+
+    #[test]
+    fn api_worktree_open_reports_earlier_parent_after_assigning_membership() {
+        let repo = create_committed_repo("api-worktree-open-earlier-parent");
+        let mut app = app_with_parent(&repo);
+        let mut other = Workspace::test_new("already-open");
+        other.identity_cwd = repo.clone();
+        let other_id = other.id.clone();
+        app.state.workspaces.push(other);
+        app.state.ensure_test_terminals();
+
+        let parent = &mut app.state.workspaces[0];
+        let parent_id = parent.id.clone();
+        let mut metadata = crate::workspace::git_space_metadata(&repo).unwrap();
+        let other_cwd = repo.join("shell-working-directory");
+        metadata.checkout_key = other_cwd.display().to_string();
+        parent.cached_git_space = Some(metadata);
+        let terminal_id = parent.tabs[0]
+            .terminal_id(parent.tabs[0].root_pane)
+            .unwrap();
+        app.state.terminals.get_mut(terminal_id).unwrap().cwd = other_cwd;
+
+        let response = run_deferred_api_request(
+            &mut app,
+            Request {
+                id: "open-parent".into(),
+                method: crate::api::schema::Method::WorktreeOpen(WorktreeOpenParams {
+                    workspace_id: Some(parent_id.clone()),
+                    path: Some(repo.display().to_string()),
+                    ..WorktreeOpenParams::default()
+                }),
+            },
+        );
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        let ResponseResult::WorktreeOpened {
+            workspace,
+            worktree,
+            already_open,
+            ..
+        } = success.result
+        else {
+            panic!("expected worktree_opened response");
+        };
+        assert!(already_open);
+        assert_eq!(workspace.workspace_id, other_id);
+        assert_eq!(
+            worktree.open_workspace_id.as_deref(),
+            Some(parent_id.as_str())
+        );
         let _ = std::fs::remove_dir_all(repo);
     }
 
@@ -2021,8 +2254,19 @@ mod tests {
                 "HEAD",
             ],
         );
+        let git_path = crate::worktree::list_existing_worktrees(&repo, false)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.branch.as_deref() == Some("worktree/api-list-prunable"))
+            .unwrap()
+            .path;
         std::fs::remove_dir_all(&checkout).unwrap();
         let mut app = app_with_parent(&repo);
+        let mut child = Workspace::test_new("missing-checkout");
+        child.identity_cwd = git_path;
+        let child_id = child.id.clone();
+        app.state.workspaces.push(child);
+        app.state.ensure_test_terminals();
 
         let workspace_id = app.state.workspaces[0].id.clone();
         let response = run_deferred_api_request(
@@ -2047,6 +2291,7 @@ mod tests {
             .unwrap();
         assert!(entry.is_prunable);
         assert!(entry.is_linked_worktree);
+        assert_eq!(entry.open_workspace_id.as_deref(), Some(child_id.as_str()));
 
         run_git(&repo, &["worktree", "prune"]);
         let _ = std::fs::remove_dir_all(repo);
